@@ -1,0 +1,1812 @@
+/* Quiddre Kernel 0.2 b22 —— ring3 桌面壳（第三代外观 + 中文）
+ *
+ * 只干一件事：把内核交出来的那块帧缓冲画成一个像样的桌面。
+ * 屏幕、输入都来自内核；文件走 fsd.qe 的 fs.req/fs.rep；内核里没有一行 UI 代码。
+ *
+ * 这一版换掉的东西：
+ *   - 字体：8x16 ASCII（DejaVu 点阵）+ 16x16 GB2312 汉字（GNU Unifont），同一行混排
+ *   - 文本：UTF-8 解码，中文按双列宽走
+ *   - 视觉：竖向渐变背景、圆角窗口、投影、渐变标题栏、圆形按钮、圆角图标卡
+ */
+#include "libc.h"
+#include "font8x16.h"
+#include "cjk16.h"
+
+struct screen_info {
+    int w, h, pitch_px, off_px, pages;
+};
+
+#define SCR_VA 0x8000000
+
+/* ---------------- 主题 ---------------- */
+
+#define C_TEXT     0xE4ECF8u
+#define C_TEXT_DIM 0x8FA6C4u
+#define C_ACCENT   0x5AA9FFu
+#define C_GREEN    0x5BD99Au
+#define C_YELLOW   0xF0C879u
+#define C_RED      0xE2685Fu
+#define C_BG_TOP   0x1B2C4Eu
+#define C_BG_BOT   0x080D18u
+#define C_PANEL    0x0E1728u
+#define C_PANEL_2  0x13203A
+#define C_LINE     0x27405Fu
+#define C_TITLE_A  0x20375Eu
+#define C_TITLE_B  0x172848u
+#define C_BAR      0x0C1424u
+
+static int W, H, PT, OF;
+static unsigned *base;
+static unsigned *cv;
+static int cx, cy;
+static int cbtn, prev_btn;
+static unsigned long g_admin;
+
+/* ---------------- 基础绘制 ---------------- */
+
+static void fill_rect(int x, int y, int w, int h, unsigned c) {
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > W) { w = W - x; }
+    if (y + h > H) { h = H - y; }
+    if (w <= 0 || h <= 0) {
+        return;
+    }
+    for (int j = 0; j < h; j++) {
+        unsigned *row = cv + (unsigned long)(y + j) * W;
+        for (int i = 0; i < w; i++) {
+            row[x + i] = c;
+        }
+    }
+}
+
+static void blend_rect(int x, int y, int w, int h, unsigned c, int a) {
+    if (a <= 0) {
+        return;
+    }
+    if (a > 255) {
+        a = 255;
+    }
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > W) { w = W - x; }
+    if (y + h > H) { h = H - y; }
+    if (w <= 0 || h <= 0) {
+        return;
+    }
+    unsigned sr = (c >> 16) & 0xFF, sg = (c >> 8) & 0xFF, sb = c & 0xFF;
+    for (int j = 0; j < h; j++) {
+        unsigned *row = cv + (unsigned long)(y + j) * W;
+        for (int i = 0; i < w; i++) {
+            unsigned d = row[x + i];
+            unsigned dr = (d >> 16) & 0xFF, dg = (d >> 8) & 0xFF, db = d & 0xFF;
+            dr = (dr * (255 - a) + sr * a) / 255;
+            dg = (dg * (255 - a) + sg * a) / 255;
+            db = (db * (255 - a) + sb * a) / 255;
+            row[x + i] = (dr << 16) | (dg << 8) | db;
+        }
+    }
+}
+
+/* 一像素的圆角判断：离最近角圆心超过 r 就不画 */
+static int corner_in(int i, int j, int w, int h, int r) {
+    int dx = 0, dy = 0;
+    if (i < r) {
+        dx = r - i;
+    } else if (i >= w - r) {
+        dx = i - (w - r - 1);
+    }
+    if (j < r) {
+        dy = r - j;
+    } else if (j >= h - r) {
+        dy = j - (h - r - 1);
+    }
+    if (dx == 0 || dy == 0) {
+        return 1;
+    }
+    return dx * dx + dy * dy <= r * r;
+}
+
+static void round_fill(int x, int y, int w, int h, int r, unsigned c) {
+    if (r > w / 2) { r = w / 2; }
+    if (r > h / 2) { r = h / 2; }
+    if (r <= 0) {
+        fill_rect(x, y, w, h, c);
+        return;
+    }
+    for (int j = 0; j < h; j++) {
+        int yy = y + j;
+        if (yy < 0 || yy >= H) {
+            continue;
+        }
+        int inset = 0;
+        if (j < r) {
+            inset = r - j;
+        } else if (j >= h - r) {
+            inset = j - (h - r) + 1;
+        }
+        int left, right;
+        if (inset <= 0) {
+            left = x;
+            right = x + w - 1;
+        } else {
+            int dx = 0;
+            while ((dx + 1) * (dx + 1) + inset * inset <= r * r) {
+                dx++;
+            }
+            left = x + r - dx;
+            right = x + w - r + dx - 1;
+        }
+        unsigned *row = cv + (unsigned long)yy * W;
+        int a = left < 0 ? 0 : left;
+        int b = right >= W ? W - 1 : right;
+        for (int k = a; k <= b; k++) {
+            row[k] = c;
+        }
+    }
+}
+
+static unsigned mix(unsigned a, unsigned b, int t) { /* t 0..255，0 = a */
+    int r = (int)((a >> 16) & 0xFF) + (((int)((b >> 16) & 0xFF) - (int)((a >> 16) & 0xFF)) * t) / 255;
+    int g = (int)((a >> 8) & 0xFF) + (((int)((b >> 8) & 0xFF) - (int)((a >> 8) & 0xFF)) * t) / 255;
+    int bl = (int)(a & 0xFF) + (((int)(b & 0xFF) - (int)(a & 0xFF)) * t) / 255;
+    return ((unsigned)r << 16) | ((unsigned)g << 8) | (unsigned)bl;
+}
+
+/* 圆角内做竖直渐变：标题栏靠它才不会把角画成直角 */
+static void round_vgrad(int x, int y, int w, int h, int r, unsigned top, unsigned bot) {
+    for (int j = 0; j < h; j++) {
+        int yy = y + j;
+        if (yy < 0 || yy >= H) {
+            continue;
+        }
+        int inset = 0;
+        if (j < r) {
+            inset = r - j;
+        } else if (j >= h - r) {
+            inset = j - (h - r) + 1;
+        }
+        int left, right;
+        if (inset <= 0) {
+            left = x;
+            right = x + w - 1;
+        } else {
+            int dx = 0;
+            while ((dx + 1) * (dx + 1) + inset * inset <= r * r) {
+                dx++;
+            }
+            left = x + r - dx;
+            right = x + w - r + dx - 1;
+        }
+        unsigned c = mix(top, bot, h > 1 ? (j * 255) / (h - 1) : 0);
+        unsigned *row = cv + (unsigned long)yy * W;
+        for (int k = left; k <= right; k++) {
+            if (k < 0 || k >= W) {
+                continue;
+            }
+            row[k] = c;
+        }
+    }
+}
+
+/* 竖向渐变 */
+static void vgrad(int x, int y, int w, int h, unsigned top, unsigned bot) {
+    if (h <= 0) {
+        return;
+    }
+    for (int j = 0; j < h; j++) {
+        unsigned c = mix(top, bot, h > 1 ? (j * 255) / (h - 1) : 0);
+        fill_rect(x, y + j, w, 1, c);
+    }
+}
+
+/* 圆角描边：画外圈 */
+static void round_stroke(int x, int y, int w, int h, int r, unsigned c, int th) {
+    for (int k = 0; k < th; k++) {
+        int xx = x + k, yy = y + k, ww = w - 2 * k, hh = h - 2 * k;
+        int rr = r - k;
+        if (ww <= 0 || hh <= 0) {
+            return;
+        }
+        if (rr < 1) {
+            rr = 1;
+        }
+        for (int j = 0; j < hh; j++) {
+            int py = yy + j;
+            if (py < 0 || py >= H) {
+                continue;
+            }
+            unsigned *row = cv + (unsigned long)py * W;
+            for (int i = 0; i < ww; i++) {
+                int px = xx + i;
+                if (px < 0 || px >= W) {
+                    continue;
+                }
+                int in = corner_in(i, j, ww, hh, rr);
+                int in_inner = 0;
+                if (i > 0 && i < ww - 1 && j > 0 && j < hh - 1) {
+                    in_inner = corner_in(i - 1, j - 1, ww - 2, hh - 2, rr > 1 ? rr - 1 : 1);
+                }
+                if (in && !in_inner) {
+                    row[px] = c;
+                }
+            }
+        }
+    }
+}
+
+/* 投影：三层向外扩的暗色矩形，够用且便宜 */
+static void shadow(int x, int y, int w, int h, int r) {
+    (void)r;
+    for (int k = 6; k >= 2; k -= 2) {
+        blend_rect(x - k, y - k + 7, w + 2 * k, h + 2 * k, 0x000000u, 18);
+    }
+}
+
+/* ---------------- 文本（UTF-8，中文双宽） ---------------- */
+
+static int utf8_next(const char *s, unsigned int *cp) {
+    unsigned char c = (unsigned char)s[0];
+    if (c < 0x80) {
+        *cp = c;
+        return 1;
+    }
+    if ((c & 0xE0) == 0xC0 && s[1]) {
+        *cp = ((unsigned)(c & 0x1F) << 6) | ((unsigned char)s[1] & 0x3F);
+        return 2;
+    }
+    if ((c & 0xF0) == 0xE0 && s[1] && s[2]) {
+        *cp = ((unsigned)(c & 0x0F) << 12) | (((unsigned char)s[1] & 0x3F) << 6) |
+              ((unsigned char)s[2] & 0x3F);
+        return 3;
+    }
+    if ((c & 0xF8) == 0xF0 && s[1] && s[2] && s[3]) {
+        *cp = ((unsigned)(c & 0x07) << 18) | (((unsigned char)s[1] & 0x3F) << 12) |
+              (((unsigned char)s[2] & 0x3F) << 6) | ((unsigned char)s[3] & 0x3F);
+        return 4;
+    }
+    *cp = '?';
+    return 1;
+}
+
+static void glyph_ascii(int x, int y, unsigned cp, unsigned fg) {
+    const unsigned char *g = font8x16[cp - FONT_FIRST];
+    for (int j = 0; j < FONT_H; j++) {
+        int yy = y + j;
+        if (yy < 0 || yy >= H) {
+            continue;
+        }
+        unsigned *row = cv + (unsigned long)yy * W;
+        unsigned char bits = g[j];
+        for (int i = 0; i < FONT_W; i++) {
+            int xx = x + i;
+            if (xx < 0 || xx >= W) {
+                continue;
+            }
+            if (bits & (0x80u >> i)) {
+                row[xx] = fg;
+            }
+        }
+    }
+}
+
+static void glyph_cjk(int x, int y, const unsigned char *g, unsigned fg) {
+    for (int j = 0; j < CJK_H; j++) {
+        int yy = y + j;
+        if (yy < 0 || yy >= H) {
+            continue;
+        }
+        unsigned *row = cv + (unsigned long)yy * W;
+        unsigned char hi = g[j * 2], lo = g[j * 2 + 1];
+        for (int i = 0; i < 8; i++) {
+            int xx = x + i;
+            if (xx >= 0 && xx < W && (hi & (0x80u >> i))) {
+                row[xx] = fg;
+            }
+            int x2 = x + 8 + i;
+            if (x2 >= 0 && x2 < W && (lo & (0x80u >> i))) {
+                row[x2] = fg;
+            }
+        }
+    }
+}
+
+/* 返回画完后的 x */
+static int draw_text(int x, int y, const char *s, unsigned fg) {
+    while (*s) {
+        unsigned int cp = 0;
+        int n = utf8_next(s, &cp);
+        s += n;
+        if (cp == '\n') {
+            continue;
+        }
+        if (cp < 0x80) {
+            if (cp == ' ') {
+                x += FONT_W;
+                continue;
+            }
+            if (cp >= FONT_FIRST && cp < FONT_LAST) {
+                glyph_ascii(x, y, cp, fg);
+            }
+            x += FONT_W;
+        } else {
+            const unsigned char *g = cjk_find(cp);
+            if (g) {
+                glyph_cjk(x, y, g, fg);
+            } else {
+                /* 没有这个字：画一个空心框，别让界面留白成谜 */
+                round_stroke(x + 2, y + 2, 12, 12, 2, fg, 1);
+            }
+            x += CJK_W;
+        }
+    }
+    return x;
+}
+
+static int text_width(const char *s) {
+    int w = 0;
+    while (*s) {
+        unsigned int cp = 0;
+        int n = utf8_next(s, &cp);
+        s += n;
+        w += (cp < 0x80) ? FONT_W : CJK_W;
+    }
+    return w;
+}
+
+/* 按像素宽折行显示，返回下一行的 y */
+static int draw_wrapped(int x, int y, int maxw, const char *s, unsigned fg, int lineh) {
+    int px = 0;
+    while (*s) {
+        unsigned int cp = 0;
+        int n = utf8_next(s, &cp);
+        int cw = (cp < 0x80) ? FONT_W : CJK_W;
+        if (px + cw > maxw) {
+            y += lineh;
+            px = 0;
+            if (cp == ' ') {
+                s += n;
+                continue;
+            }
+        }
+        char one[8];
+        for (int i = 0; i < n; i++) {
+            one[i] = s[i];
+        }
+        one[n] = 0;
+        draw_text(x + px, y, one, fg);
+        px += cw;
+        s += n;
+    }
+    return y + lineh;
+}
+
+/* ---------------- fs 服务客户端 ---------------- */
+
+struct fsreq {
+    unsigned int op, off, len, flags;
+    char name[40];
+    unsigned int pad;
+};
+struct fsrep {
+    int status;
+    unsigned int len, files, total, used;
+    char model[41];
+    unsigned char pad[3];
+};
+enum { FS_OP_INFO = 1, FS_OP_LIST = 2, FS_OP_READ = 3, FS_OP_WRITE = 4, FS_OP_DEL = 5 };
+
+static int g_frq = -1, g_frp = -1;
+static struct fsrep g_last;
+static char lbuf[2048];
+static char fbuf[4096];
+static char g_img[65536];
+
+static int fs_svc(void) {
+    if (g_frq >= 0) {
+        return 0;
+    }
+    int a = (int)sys_connect("fs.req");
+    int b = (int)sys_connect("fs.rep");
+    if (a < 0 || b < 0) {
+        return -1;
+    }
+    g_frq = a;
+    g_frp = b;
+    sys_set_nonblock(g_frp, 1);
+    return 0;
+}
+
+static int fs_wait(void *dst, int len) {
+    unsigned char *p = (unsigned char *)dst;
+    int got = 0;
+    for (int t = 0; t < 500 && got < len; t++) {
+        long n = sys_read(g_frp, p + got, len - got);
+        if (n > 0) {
+            got += (int)n;
+            t = 0;
+        } else {
+            sys_sleep(2);
+        }
+    }
+    return got == len ? 0 : -1;
+}
+
+static int fs_call2(int op, const char *name, unsigned int off, unsigned int len,
+                    unsigned int flags, const char *body, char *o, int omax) {
+    if (fs_svc() != 0) {
+        return -9;
+    }
+    struct fsreq q;
+    unsigned char *qp = (unsigned char *)&q;
+    for (unsigned i = 0; i < sizeof(q); i++) {
+        qp[i] = 0;
+    }
+    q.op = (unsigned int)op;
+    q.off = off;
+    q.len = len;
+    q.flags = flags;
+    if (name) {
+        int k = 0;
+        for (; name[k] && k < 39; k++) {
+            q.name[k] = name[k];
+        }
+        q.name[k] = 0;
+    }
+    if (sys_write(g_frq, &q, sizeof(q)) != (long)sizeof(q)) {
+        return -8;
+    }
+    if (body && len) {
+        unsigned int o2 = 0;
+        while (o2 < len) {
+            unsigned int chunk = len - o2;
+            if (chunk > 1024) {
+                chunk = 1024;
+            }
+            long w = sys_write(g_frq, body + o2, chunk);
+            if (w <= 0) {
+                return -8;
+            }
+            o2 += (unsigned int)w;
+            sys_sleep(1);
+        }
+    }
+    struct fsrep r;
+    if (fs_wait(&r, sizeof(r)) != 0) {
+        return -7;
+    }
+    g_last = r;
+    if (r.status != 0) {
+        return r.status;
+    }
+    if (r.len && o) {
+        unsigned int want = r.len;
+        if (want > (unsigned int)omax) {
+            want = (unsigned int)omax;
+        }
+        if (fs_wait(o, (int)want) != 0) {
+            return -6;
+        }
+        return (int)want;
+    }
+    return 0;
+}
+
+static int fs_call(int op, const char *name, unsigned int off, unsigned int len,
+                   char *o, int omax) {
+    return fs_call2(op, name, off, len, 0, 0, o, omax);
+}
+
+/* ---------------- 终端缓冲 ---------------- */
+
+#define TERM_LINES 420
+#define TERM_LINE_BYTES 160
+
+static char tline[TERM_LINES][TERM_LINE_BYTES];
+static int tcount;
+static char tinput[96];
+static int tlen;
+
+static void term_push(const char *s) {
+    if (tcount == TERM_LINES) {
+        for (int i = 1; i < TERM_LINES; i++) {
+            for (int k = 0; k < TERM_LINE_BYTES; k++) {
+                tline[i - 1][k] = tline[i][k];
+            }
+        }
+        tcount = TERM_LINES - 1;
+    }
+    int i = 0;
+    for (; s[i] && i < TERM_LINE_BYTES - 1; i++) {
+        tline[tcount][i] = s[i];
+    }
+    tline[tcount][i] = 0;
+    tcount++;
+}
+
+/* 按像素宽折行后入缓冲 */
+static void term_out(const char *s, int maxw) {
+    if (!s[0]) {
+        term_push("");
+        return;
+    }
+    char one[TERM_LINE_BYTES];
+    int px = 0, j = 0;
+    while (*s) {
+        unsigned int cp = 0;
+        int n = utf8_next(s, &cp);
+        int cw = (cp < 0x80) ? FONT_W : CJK_W;
+        if (px + cw > maxw && j > 0) {
+            one[j] = 0;
+            term_push(one);
+            j = 0;
+            px = 0;
+        }
+        if (j + n < TERM_LINE_BYTES - 1) {
+            for (int i = 0; i < n; i++) {
+                one[j++] = s[i];
+            }
+        }
+        px += cw;
+        s += n;
+    }
+    one[j] = 0;
+    term_push(one);
+}
+
+static void term_clear(void) {
+    tcount = 0;
+    for (int i = 0; i < TERM_LINES; i++) {
+        tline[i][0] = 0;
+    }
+}
+
+/* ---------------- 桌面状态 ---------------- */
+
+struct win {
+    int x, y, w, h;
+    char title[48];
+    unsigned accent;
+    int shown;
+};
+
+#define WIN_TERM 0
+#define WIN_SYS  1
+static struct win wins[2];
+static int order[2] = { 1, 0 };
+static int g_menu;
+static int g_drag;
+static int drag_dx, drag_dy;
+static int g_start_hover = -1;
+static int g_hover_icon = -1;
+static int g_quit;
+static unsigned g_clock;
+
+static const int TB = 44;          /* 顶栏 */
+static const int TASKBAR = 48;     /* 任务栏 */
+
+#define ICON_N 4
+static const char *icon_label[ICON_N] = { "终端", "文件", "系统", "关于" };
+static const char *icon_mark[ICON_N] = { ">_", "F", "i", "Q" };
+static unsigned icon_color[ICON_N] = { 0x3E7BD6u, 0x2F8F6Du, 0x8A6AD6u, 0xC28A3Eu };
+static int ICON_X = 28, ICON_Y0 = TB + 28, ICON_DY = 108, ICON_S = 76;
+
+#define MENU_N 5
+static const char *menu_label[MENU_N] = { "打开终端", "系统信息", "文件列表", "重新启动", "关机" };
+static int MENU_W = 210, MENU_ITEM = 38;
+
+static void raise_win(int i) {
+    if (order[1] == i) {
+        return;
+    }
+    order[0] = order[1];
+    order[1] = i;
+}
+
+static int hit_title(struct win *w, int x, int y) {
+    return w->shown && x >= w->x && x < w->x + w->w && y >= w->y && y < w->y + 38;
+}
+
+static int hit_body(struct win *w, int x, int y) {
+    return w->shown && x >= w->x && x < w->x + w->w && y >= w->y && y < w->y + w->h;
+}
+
+static void clock_str(char *out) {
+    int v[7];
+    unsigned hh = 0, mm = 0;
+    if (sys_time(v) >= 0) {
+        hh = (unsigned)v[3];
+        mm = (unsigned)v[4];
+        g_clock = (unsigned)(v[3] * 60 + v[4]);
+    } else {
+        g_clock = (unsigned)(sys_clock() / 60000000000ull);
+        hh = (g_clock / 60) % 24;
+        mm = g_clock % 60;
+    }
+    int k = 0;
+    out[k++] = (char)('0' + (hh / 10) % 10);
+    out[k++] = (char)('0' + hh % 10);
+    out[k++] = ':';
+    out[k++] = (char)('0' + (mm / 10) % 10);
+    out[k++] = (char)('0' + mm % 10);
+    out[k] = 0;
+}
+
+/* ---------------- 命令 ---------------- */
+
+static int same(const char *a, const char *b) {
+    int i = 0;
+    for (; a[i] && b[i]; i++) {
+        if (a[i] != b[i]) {
+            return 0;
+        }
+    }
+    return a[i] == b[i];
+}
+
+static int starts(const char *s, const char *p) {
+    while (*p) {
+        if (*s++ != *p++) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void utoa10(unsigned v, char *d) {
+    char t[16];
+    int n = 0;
+    if (v == 0) {
+        t[n++] = '0';
+    }
+    while (v) {
+        t[n++] = (char)('0' + (v % 10));
+        v /= 10;
+    }
+    int i = 0;
+    while (n) {
+        d[i++] = t[--n];
+    }
+    d[i] = 0;
+}
+
+static int term_cols(void) {
+    return (wins[WIN_TERM].w - 40) / FONT_W;
+}
+
+static void cmd_ls(void) {
+    int n = fs_call(FS_OP_LIST, 0, 0, 0, lbuf, (int)sizeof(lbuf));
+    if (n <= 0) {
+        term_out(n == -4 || n == -9 ? "文件服务未就绪" : "没有文件系统", term_cols() * FONT_W);
+        return;
+    }
+    int i = 0;
+    char one[96];
+    int j = 0;
+    while (i < n) {
+        char ch = lbuf[i++];
+        if (ch == '\n' || j >= 88) {
+            one[j] = 0;
+            term_push(one);
+            j = 0;
+            continue;
+        }
+        one[j++] = ch;
+    }
+    if (j) {
+        one[j] = 0;
+        term_push(one);
+    }
+    if (fs_call(FS_OP_INFO, 0, 0, 0, 0, 0) >= 0) {
+        char b[64];
+        int k = 0;
+        const char *p = "共 ";
+        while (*p) { b[k++] = *p++; }
+        char num[12];
+        utoa10(g_last.files, num);
+        for (int q = 0; num[q]; q++) { b[k++] = num[q]; }
+        const char *p2 = " 个文件";
+        while (*p2) { b[k++] = *p2++; }
+        b[k] = 0;
+        term_out(b, term_cols() * FONT_W);
+    }
+}
+
+static void cmd_cat(const char *nm) {
+    if (!nm[0]) {
+        term_out("用法：cat 文件名", term_cols() * FONT_W);
+        return;
+    }
+    int total = 0, j = 0;
+    char one[TERM_LINE_BYTES];
+    int px = 0, maxw = term_cols() * FONT_W;
+    for (unsigned int off = 0; off < 65536; off += 1000) {
+        int n = fs_call(FS_OP_READ, nm, off, 1000, fbuf, (int)sizeof(fbuf));
+        if (n == -4) {
+            term_out("没有这个文件", maxw);
+            return;
+        }
+        if (n < 0) {
+            term_out("文件服务未就绪", maxw);
+            return;
+        }
+        total += n;
+        for (int i = 0; i < n; i++) {
+            char ch = fbuf[i];
+            if (ch == '\r') {
+                continue;
+            }
+            if (ch == '\n') {
+                one[j] = 0;
+                term_push(j ? one : "");
+                j = 0;
+                px = 0;
+                continue;
+            }
+            if (ch < 32) {
+                ch = ' ';
+            }
+            /* 中文按两字节算宽度：粗略判断高位 */
+            int cw = ((unsigned char)ch >= 0xE0) ? CJK_W : FONT_W;
+            if (px + cw > maxw && j > 0) {
+                one[j] = 0;
+                term_push(one);
+                j = 0;
+                px = 0;
+            }
+            if (j < TERM_LINE_BYTES - 2) {
+                one[j++] = ch;
+            }
+            px += cw;
+        }
+        if (n < 1000) {
+            break;
+        }
+    }
+    if (j) {
+        one[j] = 0;
+        term_push(one);
+    }
+    if (total == 0) {
+        term_out("空文件", maxw);
+    }
+}
+
+static void cmd_write(const char *rest) {
+    char nm[41];
+    int k = 0;
+    while (rest[k] && rest[k] != ' ' && k < 39) {
+        nm[k] = rest[k];
+        k++;
+    }
+    nm[k] = 0;
+    const char *txt = rest[k] ? rest + k + 1 : "";
+    if (!nm[0]) {
+        term_out("用法：write 文件名 文本", term_cols() * FONT_W);
+        return;
+    }
+    unsigned int len = (unsigned int)strlen(txt);
+    int rc = fs_call2(FS_OP_WRITE, nm, 0, len, (unsigned int)g_admin, txt, 0, 0);
+    if (rc == 0) {
+        term_out("已写入", term_cols() * FONT_W);
+    } else if (rc == -13) {
+        term_out("没有写盘权限", term_cols() * FONT_W);
+    } else {
+        term_out("写入失败", term_cols() * FONT_W);
+    }
+}
+
+static void cmd_rm(const char *nm) {
+    if (!nm[0]) {
+        term_out("用法：rm 文件名", term_cols() * FONT_W);
+        return;
+    }
+    int rc = fs_call2(FS_OP_DEL, nm, 0, 0, (unsigned int)g_admin, 0, 0, 0);
+    term_out(rc == 0 ? "已删除" : (rc == -13 ? "没有删除权限" : "删除失败"), term_cols() * FONT_W);
+}
+
+static void cmd_run(const char *rest) {
+    char nm[41];
+    int k = 0;
+    while (rest[k] && rest[k] != ' ' && k < 39) {
+        nm[k] = rest[k];
+        k++;
+    }
+    nm[k] = 0;
+    const char *args = (rest[k] == ' ') ? rest + k + 1 : "";
+    if (!nm[0]) {
+        term_out("用法：run 文件名 [参数]", term_cols() * FONT_W);
+        return;
+    }
+    int total = 0;
+    for (int off = 0; off + 2000 <= (int)sizeof(g_img); off += 2000) {
+        int n = fs_call(FS_OP_READ, nm, (unsigned int)off, 2000, g_img + off, 2000);
+        if (n <= 0) {
+            break;
+        }
+        total += n;
+        if (n < 2000) {
+            break;
+        }
+    }
+    if (total <= 0) {
+        term_out("读不到这个镜像", term_cols() * FONT_W);
+        return;
+    }
+    long t = sys_spawn_image(g_img, (unsigned)total, args);
+    if (t < 0) {
+        term_out("内核拒绝加载", term_cols() * FONT_W);
+        return;
+    }
+    char b[64];
+    int j = 0;
+    const char *p = "已在后台启动，任务号 ";
+    while (*p) { b[j++] = *p++; }
+    char num[12];
+    utoa10((unsigned)t, num);
+    for (int q = 0; num[q]; q++) { b[j++] = num[q]; }
+    b[j] = 0;
+    term_out(b, term_cols() * FONT_W);
+}
+
+static void cmd_tasks(void) {
+    int n = (int)sys_tasks(lbuf, (int)sizeof(lbuf));
+    if (n <= 0) {
+        term_out("没有任务", term_cols() * FONT_W);
+        return;
+    }
+    int i = 0;
+    char one[96];
+    int j = 0;
+    while (i < n) {
+        char ch = lbuf[i++];
+        if (ch == '\n') {
+            one[j] = 0;
+            term_push(one);
+            j = 0;
+            continue;
+        }
+        if (j < 88) {
+            one[j++] = ch;
+        }
+    }
+    if (j) {
+        one[j] = 0;
+        term_push(one);
+    }
+}
+
+static void cmd_time(void) {
+    int v[7];
+    if (sys_time(v) < 0) {
+        term_out("读不到实时时钟", term_cols() * FONT_W);
+        return;
+    }
+    char b[96];
+    int k = 0;
+    const char *p = "现在是 ";
+    while (*p) { b[k++] = *p++; }
+    char n1[8];
+    utoa10((unsigned)v[0], n1);
+    for (int i = 0; n1[i]; i++) { b[k++] = n1[i]; }
+    const char *p2 = " 年 ";
+    while (*p2) { b[k++] = *p2++; }
+    if (v[1] < 10) { b[k++] = '0'; }
+    utoa10((unsigned)v[1], n1);
+    for (int i = 0; n1[i]; i++) { b[k++] = n1[i]; }
+    const char *p3 = " 月 ";
+    while (*p3) { b[k++] = *p3++; }
+    if (v[2] < 10) { b[k++] = '0'; }
+    utoa10((unsigned)v[2], n1);
+    for (int i = 0; n1[i]; i++) { b[k++] = n1[i]; }
+    const char *p4 = " 日  ";
+    while (*p4) { b[k++] = *p4++; }
+    if (v[3] < 10) { b[k++] = '0'; }
+    utoa10((unsigned)v[3], n1);
+    for (int i = 0; n1[i]; i++) { b[k++] = n1[i]; }
+    b[k++] = ':';
+    if (v[4] < 10) { b[k++] = '0'; }
+    utoa10((unsigned)v[4], n1);
+    for (int i = 0; n1[i]; i++) { b[k++] = n1[i]; }
+    b[k++] = ':';
+    if (v[5] < 10) { b[k++] = '0'; }
+    utoa10((unsigned)v[5], n1);
+    for (int i = 0; n1[i]; i++) { b[k++] = n1[i]; }
+    b[k] = 0;
+    term_out(b, term_cols() * FONT_W);
+}
+
+static void cmd_disk(void) {
+    if (fs_call(FS_OP_INFO, 0, 0, 0, 0, 0) < 0) {
+        term_out("文件服务未就绪", term_cols() * FONT_W);
+        return;
+    }
+    char b[96];
+    int k = 0;
+    const char *p = "磁盘：";
+    while (*p) { b[k++] = *p++; }
+    for (int i = 0; i < 40 && g_last.model[i]; i++) {
+        b[k++] = g_last.model[i];
+    }
+    b[k] = 0;
+    term_out(b, term_cols() * FONT_W);
+
+    char c[96];
+    k = 0;
+    const char *p2 = "文件：";
+    while (*p2) { c[k++] = *p2++; }
+    char n1[12];
+    utoa10(g_last.files, n1);
+    for (int i = 0; n1[i]; i++) { c[k++] = n1[i]; }
+    const char *p3 = " 个，占用 ";
+    while (*p3) { c[k++] = *p3++; }
+    utoa10(g_last.used, n1);
+    for (int i = 0; n1[i]; i++) { c[k++] = n1[i]; }
+    c[k++] = '/';
+    utoa10(g_last.total, n1);
+    for (int i = 0; n1[i]; i++) { c[k++] = n1[i]; }
+    const char *p4 = " 扇区";
+    while (*p4) { c[k++] = *p4++; }
+    c[k] = 0;
+    term_out(c, term_cols() * FONT_W);
+}
+
+static void cmd_help(void) {
+    int mw = term_cols() * FONT_W;
+    term_out("可用命令：", mw);
+    term_out("  help          这份帮助", mw);
+    term_out("  ls            列出磁盘上的文件", mw);
+    term_out("  cat 文件名    查看文件内容（支持中文）", mw);
+    term_out("  write 文件 文本  写入文件", mw);
+    term_out("  rm 文件名     删除文件", mw);
+    term_out("  run 文件名    从磁盘加载程序并运行", mw);
+    term_out("  tasks         任务表", mw);
+    term_out("  disk          磁盘与文件系统信息", mw);
+    term_out("  time          读取实时时钟", mw);
+    term_out("  pci           设备列表", mw);
+    term_out("  dmesg         内核日志", mw);
+    term_out("  clear         清屏", mw);
+    term_out("  ver           版本", mw);
+    term_out("  power off / reboot  关机 / 重启", mw);
+}
+
+static void run_line(void) {
+    int mw = term_cols() * FONT_W;
+    if (tlen == 0) {
+        return;
+    }
+    tinput[tlen] = 0;
+    /* 回显：提示符 + 命令 */
+    char echo[128];
+    int k = 0;
+    const char *p = "qk> ";
+    while (*p) { echo[k++] = *p++; }
+    for (int i = 0; i < tlen && k < 120; i++) { echo[k++] = tinput[i]; }
+    echo[k] = 0;
+    term_push(echo);
+
+    if (same(tinput, "help") || same(tinput, "？") || same(tinput, "?")) {
+        cmd_help();
+    } else if (same(tinput, "ver")) {
+        term_out("Quiddre VEK OS 0.2  桌面版", mw);
+        term_out("内核 QK 0.2 (Basis)，界面跑在 ring 3", mw);
+        term_out("字体：8x16 西文 + 16x16 GB2312 中文", mw);
+    } else if (same(tinput, "ls")) {
+        cmd_ls();
+    } else if (starts(tinput, "cat ")) {
+        cmd_cat(tinput + 4);
+    } else if (starts(tinput, "write ")) {
+        cmd_write(tinput + 6);
+    } else if (starts(tinput, "rm ")) {
+        cmd_rm(tinput + 3);
+    } else if (starts(tinput, "run ")) {
+        cmd_run(tinput + 4);
+    } else if (same(tinput, "tasks") || same(tinput, "ps")) {
+        cmd_tasks();
+    } else if (same(tinput, "disk")) {
+        cmd_disk();
+    } else if (same(tinput, "time")) {
+        cmd_time();
+    } else if (same(tinput, "pci")) {
+        int n = (int)sys_pci(lbuf, (int)sizeof(lbuf));
+        if (n <= 0) {
+            term_out("没有枚举到设备", mw);
+        } else {
+            int i = 0, j = 0;
+            char one[96];
+            while (i < n) {
+                char ch = lbuf[i++];
+                if (ch == '\n') {
+                    one[j] = 0;
+                    term_push(one);
+                    j = 0;
+                    continue;
+                }
+                if (j < 88) {
+                    one[j++] = ch;
+                }
+            }
+            if (j) {
+                one[j] = 0;
+                term_push(one);
+            }
+        }
+    } else if (same(tinput, "dmesg")) {
+        int n = (int)sys_klog(lbuf, 1600);
+        if (n <= 0) {
+            term_out("日志是空的", mw);
+        } else {
+            int i = 0, j = 0;
+            char one[96];
+            while (i < n) {
+                char ch = lbuf[i++];
+                if (ch == '\n') {
+                    one[j] = 0;
+                    term_push(one);
+                    j = 0;
+                    continue;
+                }
+                if (j < 88) {
+                    one[j++] = ch;
+                }
+            }
+            if (j) {
+                one[j] = 0;
+                term_push(one);
+            }
+        }
+    } else if (same(tinput, "clear") || same(tinput, "cls")) {
+        term_clear();
+    } else if (same(tinput, "power off") || same(tinput, "halt")) {
+        term_out("正在关机", mw);
+        sys_power(0);
+    } else if (same(tinput, "power reboot") || same(tinput, "reboot")) {
+        term_out("正在重启", mw);
+        sys_power(1);
+    } else {
+        char b[128];
+        int j = 0;
+        const char *q = "未知命令：";
+        while (*q) { b[j++] = *q++; }
+        for (int i = 0; i < tlen && j < 110; i++) { b[j++] = tinput[i]; }
+        const char *r = "，输入 help 看看";
+        while (*r) { b[j++] = *r++; }
+        b[j] = 0;
+        term_out(b, mw);
+    }
+    tlen = 0;
+    tinput[0] = 0;
+}
+
+/* ---------------- 绘制：桌面 ---------------- */
+
+static void draw_wallpaper(void) {
+    vgrad(0, 0, W, H, C_BG_TOP, C_BG_BOT);
+    /* 一条从左上到右下的柔光带：每行按位置混一点蓝，成本只有 W*H 一次 */
+    for (int y = 0; y < H; y++) {
+        unsigned *row = cv + (unsigned long)y * W;
+        int bandx = (y * W) / (H ? H : 1);          /* 斜带中心随行右移 */
+        int fade = 120 - (y * 120) / (H ? H : 1);    /* 越往下越淡 */
+        if (fade <= 0) {
+            continue;
+        }
+        for (int d = -260; d <= 260; d += 4) {
+            int x = bandx + d;
+            if (x < 0 || x >= W) {
+                continue;
+            }
+            int t = 255 - (d < 0 ? -d : d);
+            if (t <= 0) {
+                continue;
+            }
+            int a = (t * fade) / (255 * 14);
+            if (a <= 0) {
+                continue;
+            }
+            unsigned p = row[x];
+            unsigned pr = (p >> 16) & 0xFF, pg = (p >> 8) & 0xFF, pb = p & 0xFF;
+            pr = (pr * (255 - a) + 0x5A * a) / 255;
+            pg = (pg * (255 - a) + 0x9E * a) / 255;
+            pb = (pb * (255 - a) + 0xE0 * a) / 255;
+            row[x] = (pr << 16) | (pg << 8) | pb;
+        }
+    }
+}
+
+static void draw_topbar(void) {
+    vgrad(0, 0, W, TB, 0x16243Cu, 0x101A2E);
+    fill_rect(0, TB - 1, W, 1, C_LINE);
+
+    /* 徽标 */
+    round_fill(16, 9, 26, 26, 8, C_ACCENT);
+    draw_text(16 + 8, 13, "Q", 0x08121Fu);
+
+    draw_text(52, 8, "Quiddre", 0xE8F1FF);
+    int x = draw_text(52 + text_width("Quiddre") + 6, 8, "VEK OS", C_ACCENT);
+    draw_text(x + 8, 8, "0.2", C_TEXT_DIM);
+    draw_text(x + 44, 8, "桌面版", C_TEXT_DIM);
+
+    char t[8];
+    clock_str(t);
+    int tw = text_width(t);
+    draw_text(W - tw - 20, 8, t, 0xE8F1FF);
+    /* 时钟左边那行小字：内核标识 */
+    const char *k = "QK 0.2";
+    draw_text(W - tw - 20 - text_width(k) - 16, 8, k, 0x5F7A9Cu);
+}
+
+/* ---------------- 绘制：图标 ---------------- */
+
+static void draw_icon(int i) {
+    int x = ICON_X, y = ICON_Y0 + i * ICON_DY;
+    int hot = (g_hover_icon == i);
+    if (hot) {
+        round_fill(x - 8, y - 8, ICON_S + 16, ICON_S + 16, 16, 0x1B2C4A);
+    }
+    unsigned c0 = icon_color[i];
+    unsigned c1 = mix(c0, 0x000000u, 110);
+    int s = ICON_S;
+    /* 整块竖直渐变：上亮下暗，圆角按行收边 */
+    for (int j = 0; j < s; j++) {
+        int yy = y + j;
+        if (yy < 0 || yy >= H) {
+            continue;
+        }
+        unsigned cc = mix(c0, c1, (j * 255) / (s - 1));
+        unsigned *row = cv + (unsigned long)yy * W;
+        int r = 18;
+        int inset = 0;
+        if (j < r) {
+            inset = r - j;
+        } else if (j >= s - r) {
+            inset = j - (s - r) + 1;
+        }
+        int left, right;
+        if (inset <= 0) {
+            left = x;
+            right = x + s - 1;
+        } else {
+            int dx = 0;
+            while ((dx + 1) * (dx + 1) + inset * inset <= r * r) {
+                dx++;
+            }
+            left = x + r - dx;
+            right = x + s - r + dx - 1;
+        }
+        for (int k = left; k <= right; k++) {
+            if (k < 0 || k >= W) {
+                continue;
+            }
+            row[k] = cc;
+        }
+    }
+    for (int k = 12; k < s - 12; k++) {
+        int px = x + k;
+        if (px >= 0 && px < W) {
+            cv[(unsigned long)(y + 1) * W + px] = mix(c0, 0xFFFFFFu, 90);
+        }
+    }
+    /* 标记：字符串居中 */
+    const char *m = icon_mark[i];
+    int mw = text_width(m);
+    int mx = x + (s - mw) / 2;
+    int my = y + (s - 16) / 2;
+    draw_text(mx, my, m, 0xF4F9FF);
+    /* 标签 */
+    int lw = text_width(icon_label[i]);
+    draw_text(x + (s - lw) / 2, y + s + 8, icon_label[i], hot ? 0xFFFFFFu : 0xC7D6EC);
+}
+
+/* ---------------- 绘制：窗口 ---------------- */
+
+static void draw_window_frame(struct win *w, int focused) {
+    shadow(w->x, w->y, w->w, w->h, 10);
+    round_fill(w->x, w->y, w->w, w->h, 10, C_PANEL);
+    /* 标题栏：圆角渐变，角上不收边的老问题在这版解决 */
+    round_vgrad(w->x, w->y, w->w, 38, 10, C_TITLE_A, C_TITLE_B);
+    round_fill(w->x, w->y + w->h - 10, w->w, 10, 10, C_PANEL);
+    fill_rect(w->x + 1, w->y + 38, w->w - 2, 1, C_LINE);
+    fill_rect(w->x + 12, w->y, w->w - 24, 1, focused ? 0x3F6FB0u : 0x24374Fu);
+    fill_rect(w->x + 12, w->y + w->h - 1, w->w - 24, 1, focused ? 0x3F6FB0u : 0x24374Fu);
+    fill_rect(w->x, w->y + 12, 1, w->h - 24, focused ? 0x3F6FB0u : 0x24374Fu);
+    fill_rect(w->x + w->w - 1, w->y + 12, 1, w->h - 24, focused ? 0x3F6FB0u : 0x24374Fu);
+
+    /* 标题左侧一颗状态点 */
+    round_fill(w->x + 14, w->y + 15, 8, 8, 4, w->accent);
+    draw_text(w->x + 30, w->y + 11, w->title, focused ? 0xEAF3FFu : 0xA9BCD6u);
+
+    /* 右上三个圆按钮 */
+    int bx = w->x + w->w - 26;
+    round_fill(bx, w->y + 15, 10, 10, 5, 0xE2685F);
+    round_fill(bx - 18, w->y + 15, 10, 10, 5, 0xF0C879);
+    round_fill(bx - 36, w->y + 15, 10, 10, 5, 0x5BD99Au);
+}
+
+static void draw_terminal(struct win *w) {
+    int pad = 16;
+    int x = w->x + pad;
+    int y0 = w->y + 50;
+    int lineh = 20;
+    int inx = w->x + pad;
+    int iny = w->y + w->h - 34;
+
+    fill_rect(w->x + 1, w->y + 39, w->w - 2, w->h - 49, 0x0A101Cu);
+    fill_rect(w->x + 1, w->y + 39, w->w - 2, 1, C_LINE);
+    round_fill(w->x, w->y + w->h - 10, w->w, 10, 10, 0x0A101Cu);
+
+    int rows = (iny - y0 - 8) / lineh;
+    if (rows < 1) {
+        rows = 1;
+    }
+    int start = tcount > rows ? tcount - rows : 0;
+    for (int i = 0; i < rows && start + i < tcount; i++) {
+        const char *l = tline[start + i];
+        unsigned c = C_TEXT;
+        if (starts(l, "qk> ")) {
+            c = C_ACCENT;
+        }
+        draw_wrapped(x, y0 + i * lineh, w->w - 2 * pad, l, c, lineh);
+    }
+
+    /* 输入行 */
+    fill_rect(w->x + 1, iny - 8, w->w - 2, 1, C_LINE);
+    int px = draw_text(inx, iny, "qk> ", C_GREEN);
+    char tmp[100];
+    for (int i = 0; i < tlen; i++) {
+        tmp[i] = tinput[i];
+    }
+    tmp[tlen] = 0;
+    px = draw_text(px, iny, tmp, C_TEXT);
+    /* 光标：细竖条 */
+    fill_rect(px + 1, iny, 2, 16, C_ACCENT);
+}
+
+static void draw_syswin(struct win *w) {
+    int x = w->x + 20;
+    int y = w->y + 54;
+    int lh = 26;
+    char b[64];
+
+    struct { const char *k; char v[40]; unsigned c; } rows[6];
+    int n = 0;
+    rows[n].k = "系统";
+    const char *s1 = "Quiddre VEK OS 0.2";
+    int k = 0;
+    while (s1[k]) { rows[n].v[k] = s1[k]; k++; }
+    rows[n].v[k] = 0;
+    rows[n].c = C_TEXT;
+    n++;
+    rows[n].k = "内核";
+    const char *s2 = "QK 0.2 (Basis)";
+    k = 0;
+    while (s2[k]) { rows[n].v[k] = s2[k]; k++; }
+    rows[n].v[k] = 0;
+    rows[n].c = C_ACCENT;
+    n++;
+    rows[n].k = "界面";
+    const char *s3 = "ring 3 普通进程";
+    k = 0;
+    while (s3[k]) { rows[n].v[k] = s3[k]; k++; }
+    rows[n].v[k] = 0;
+    rows[n].c = C_GREEN;
+    n++;
+    rows[n].k = "中文";
+    const char *s4 = "GB2312 / 6878 字";
+    k = 0;
+    while (s4[k]) { rows[n].v[k] = s4[k]; k++; }
+    rows[n].v[k] = 0;
+    rows[n].c = C_YELLOW;
+    n++;
+
+    for (int i = 0; i < n; i++) {
+        draw_text(x, y + i * lh, rows[i].k, C_TEXT_DIM);
+        draw_text(x + 62, y + i * lh, rows[i].v, rows[i].c);
+    }
+
+    /* 分隔 + 磁盘 */
+    int dy = y + n * lh + 4;
+    fill_rect(w->x + 20, dy, w->w - 40, 1, C_LINE);
+    if (fs_call(FS_OP_INFO, 0, 0, 0, 0, 0) >= 0) {
+        int j = 0;
+        const char *p = "磁盘 ";
+        while (*p) { b[j++] = *p++; }
+        for (int i = 0; i < 20 && g_last.model[i]; i++) { b[j++] = g_last.model[i]; }
+        b[j] = 0;
+        draw_text(x, dy + 12, b, C_TEXT);
+        char c2[64];
+        j = 0;
+        const char *p2 = "文件 ";
+        while (*p2) { c2[j++] = *p2++; }
+        char num[12];
+        utoa10(g_last.files, num);
+        for (int q = 0; num[q]; q++) { c2[j++] = num[q]; }
+        const char *p3 = " 个";
+        while (*p3) { c2[j++] = *p3++; }
+        c2[j] = 0;
+        draw_text(x, dy + 42, c2, C_TEXT_DIM);
+    } else {
+        draw_text(x, dy + 12, "文件服务未就绪", C_RED);
+    }
+}
+
+/* ---------------- 绘制：任务栏与开始菜单 ---------------- */
+
+static void draw_taskbar(void) {
+    int y = H - TASKBAR;
+    vgrad(0, y, W, TASKBAR, 0x101A2E, 0x0A111Cu);
+    fill_rect(0, y, W, 1, C_LINE);
+
+    /* 开始按钮 */
+    int hx = 12;
+    if (g_menu) {
+        round_fill(hx, y + 8, 96, 32, 8, 0x1E3A63);
+    } else if (g_start_hover == 0) {
+        round_fill(hx, y + 8, 96, 32, 8, 0x18294A);
+    }
+    round_fill(hx + 10, y + 15, 18, 18, 5, C_ACCENT);
+    draw_text(hx + 14, y + 16, "Q", 0x08121Fu);
+    draw_text(hx + 36, y + 15, "开始", 0xE8F1FF);
+
+    /* 打开的窗口 */
+    int bx = hx + 108;
+    for (int i = 0; i < 2; i++) {
+        if (!wins[i].shown) {
+            continue;
+        }
+        int active = (order[1] == i);
+        int ww = 118;
+        if (active) {
+            round_fill(bx, y + 8, ww, 32, 8, 0x1B3157);
+            fill_rect(bx + 28, y + 40, ww - 56, 3, C_ACCENT);
+        } else if (g_start_hover == 10 + i) {
+            round_fill(bx, y + 8, ww, 32, 8, 0x152441);
+        }
+        draw_text(bx + 14, y + 15, i == WIN_TERM ? "终端" : "系统信息", active ? 0xEAF3FFu : 0x9FB2CBu);
+        bx += ww + 8;
+    }
+
+    /* 右侧时钟 */
+    char t[8];
+    clock_str(t);
+    int tw = text_width(t);
+    draw_text(W - tw - 18, y + 15, t, 0xDCE7F7);
+    round_fill(W - tw - 42, y + 20, 12, 12, 6, 0x2F8F6Du);
+}
+
+static void draw_startmenu(void) {
+    if (!g_menu) {
+        return;
+    }
+    int mh = 44 + MENU_N * MENU_ITEM + 10;
+    int x = 12, y = H - TASKBAR - mh - 6;
+    shadow(x, y, MENU_W, mh, 10);
+    round_fill(x, y, MENU_W, mh, 10, C_PANEL_2);
+    fill_rect(x + 12, y, MENU_W - 24, 1, 0x2E4A72);
+    fill_rect(x + 12, y + mh - 1, MENU_W - 24, 1, 0x2E4A72);
+
+    draw_text(x + 16, y + 12, "QUIDDRE VEK OS", 0xE8F1FF);
+    fill_rect(x + 14, y + 36, MENU_W - 28, 1, C_LINE);
+
+    for (int i = 0; i < MENU_N; i++) {
+        int iy = y + 44 + i * MENU_ITEM;
+        if (g_start_hover == 1 + i) {
+            round_fill(x + 6, iy, MENU_W - 12, MENU_ITEM - 2, 7, 0x1B3157);
+        }
+        unsigned dot = (i == 3) ? C_YELLOW : (i == 4 ? C_RED : C_ACCENT);
+        round_fill(x + 18, iy + 13, 8, 8, 4, dot);
+        draw_text(x + 38, iy + 9, menu_label[i], (i >= 3) ? 0xE7C9C5u : 0xDCE7F7);
+    }
+}
+
+/* ---------------- 鼠标指针 ---------------- */
+
+static void draw_cursor(void) {
+    /* 白色箭头带描边，简单几笔 */
+    for (int j = 0; j < 18; j++) {
+        int span = (j < 12) ? (j / 2 + 1) : (18 - j);
+        for (int i = 0; i < span; i++) {
+            int xx = cx + i, yy = cy + j;
+            if (xx < 0 || xx >= W || yy < 0 || yy >= H) {
+                continue;
+            }
+            unsigned *row = cv + (unsigned long)yy * W;
+            if (i == span - 1) {
+                row[xx] = 0x0A1220;
+            } else {
+                row[xx] = 0xF2F7FF;
+            }
+        }
+    }
+    fill_rect(cx + 2, cy + 12, 2, 6, 0x0A1220);
+}
+
+/* ---------------- 整屏 ---------------- */
+
+static void blit(void) {
+    for (int y = 0; y < H; y++) {
+        unsigned char *d = (unsigned char *)base + (unsigned long)y * PT * 4;
+        unsigned char *s = (unsigned char *)(cv + (unsigned long)y * W);
+        memcpy(d, s, (size_t)W * 4);
+    }
+}
+
+static void render(void) {
+    draw_wallpaper();
+    for (int i = 0; i < ICON_N; i++) {
+        draw_icon(i);
+    }
+    for (int k = 0; k < 2; k++) {
+        int i = order[k];
+        if (!wins[i].shown) {
+            continue;
+        }
+        draw_window_frame(&wins[i], order[1] == i);
+        if (i == WIN_TERM) {
+            draw_terminal(&wins[i]);
+        } else {
+            draw_syswin(&wins[i]);
+        }
+    }
+    draw_topbar();
+    draw_taskbar();
+    draw_startmenu();
+    draw_cursor();
+    blit();
+}
+
+/* ---------------- 交互 ---------------- */
+
+static void open_term(void) {
+    wins[WIN_TERM].shown = 1;
+    raise_win(WIN_TERM);
+    g_menu = 0;
+}
+
+static void open_sys(void) {
+    wins[WIN_SYS].shown = 1;
+    raise_win(WIN_SYS);
+    g_menu = 0;
+}
+
+static void menu_pick(int i) {
+    g_menu = 0;
+    switch (i) {
+    case 0:
+        open_term();
+        break;
+    case 1:
+        open_sys();
+        break;
+    case 2:
+        open_term();
+        term_clear();
+        cmd_ls();
+        break;
+    case 3:
+        sys_power(1);
+        break;
+    case 4:
+        sys_power(0);
+        break;
+    default:
+        break;
+    }
+}
+
+static void handle_click(int x, int y) {
+    int my = H - TASKBAR;
+    int mh = 44 + MENU_N * MENU_ITEM + 10;
+    int mx = 12, mty = my - mh - 6;
+
+    /* 开始菜单优先 */
+    if (g_menu) {
+        if (x >= mx && x < mx + MENU_W && y >= mty && y < mty + mh) {
+            int idx = (y - mty - 44) / MENU_ITEM;
+            if (y >= mty + 44 && idx >= 0 && idx < MENU_N) {
+                menu_pick(idx);
+            }
+            return;
+        }
+        g_menu = 0;
+    }
+
+    /* 任务栏 */
+    if (y >= my) {
+        if (x >= 12 && x < 108) {
+            g_menu = !g_menu;
+            return;
+        }
+        int bx = 120;
+        for (int i = 0; i < 2; i++) {
+            if (!wins[i].shown) {
+                continue;
+            }
+            if (x >= bx && x < bx + 118) {
+                raise_win(i);
+                return;
+            }
+            bx += 126;
+        }
+        return;
+    }
+
+    /* 桌面图标 */
+    for (int i = 0; i < ICON_N; i++) {
+        int ix = ICON_X, iy = ICON_Y0 + i * ICON_DY;
+        if (x >= ix && x < ix + ICON_S && y >= iy && y < iy + ICON_S) {
+            if (i == 0) {
+                open_term();
+            } else if (i == 1) {
+                open_term();
+                term_clear();
+                cmd_ls();
+            } else if (i == 2) {
+                open_sys();
+            } else {
+                open_sys();
+            }
+            return;
+        }
+    }
+
+    /* 窗口：标题栏拖动 / 关闭按钮 */
+    for (int k = 1; k >= 0; k--) {
+        int i = order[k];
+        struct win *w = &wins[i];
+        if (!w->shown) {
+            continue;
+        }
+        if (hit_title(w, x, y)) {
+            raise_win(i);
+            int bx = w->x + w->w - 26;
+            if (x >= bx - 4 && x <= bx + 14 && y >= w->y + 8 && y <= w->y + 30) {
+                w->shown = 0;
+                return;
+            }
+            g_drag = i + 1;
+            drag_dx = x - w->x;
+            drag_dy = y - w->y;
+            return;
+        }
+        if (hit_body(w, x, y)) {
+            raise_win(i);
+            return;
+        }
+    }
+}
+
+static void update_hover(void) {
+    int my = H - TASKBAR;
+    g_hover_icon = -1;
+    g_start_hover = -1;
+    for (int i = 0; i < ICON_N; i++) {
+        int ix = ICON_X, iy = ICON_Y0 + i * ICON_DY;
+        if (cx >= ix - 8 && cx < ix + ICON_S && cy >= iy - 8 && cy < iy + ICON_S + 24) {
+            g_hover_icon = i;
+        }
+    }
+    int mh = 44 + MENU_N * MENU_ITEM + 10;
+    int mty = my - mh - 6;
+    if (g_menu && cx >= 12 && cx < 12 + MENU_W && cy >= mty + 44 && cy < mty + mh) {
+        int idx = (cy - mty - 44) / MENU_ITEM;
+        if (idx >= 0 && idx < MENU_N) {
+            g_start_hover = 1 + idx;
+        }
+    }
+    if (cy >= my) {
+        if (cx >= 12 && cx < 108) {
+            g_start_hover = 0;
+        }
+        int bx = 120;
+        for (int i = 0; i < 2; i++) {
+            if (!wins[i].shown) {
+                continue;
+            }
+            if (cx >= bx && cx < bx + 118) {
+                g_start_hover = 10 + i;
+            }
+            bx += 126;
+        }
+    }
+}
+
+/* ---------------- main ---------------- */
+
+int main(void) {
+    struct screen_info si;
+    if (sys_screen_map(&si) < 0) {
+        puts("[dsk] no screen\n");
+        return 1;
+    }
+    W = si.w;
+    H = si.h;
+    PT = si.pitch_px;
+    OF = si.off_px;
+    base = (unsigned *)(SCR_VA + (unsigned long)OF * 4);
+    cv = (unsigned *)sys_mmap((unsigned long)(W * H * 4 + 4096), 3);
+    if (!cv) {
+        puts("[dsk] no canvas\n");
+        return 1;
+    }
+
+    g_admin = (unsigned long)sys_fs_key();
+
+    wins[WIN_TERM].x = 300;
+    wins[WIN_TERM].y = TB + 40;
+    wins[WIN_TERM].w = 596;
+    wins[WIN_TERM].h = H - TASKBAR - TB - 90;
+    {
+        const char *t = "终端 - 用户空间";
+        int i = 0;
+        while (t[i]) {
+            wins[WIN_TERM].title[i] = t[i];
+            i++;
+        }
+        wins[WIN_TERM].title[i] = 0;
+    }
+    wins[WIN_TERM].accent = C_ACCENT;
+    wins[WIN_TERM].shown = 1;
+
+    wins[WIN_SYS].x = W - 372;
+    wins[WIN_SYS].y = TB + 40;
+    wins[WIN_SYS].w = 356;
+    wins[WIN_SYS].h = 252;
+    {
+        const char *t = "系统信息";
+        int i = 0;
+        while (t[i]) {
+            wins[WIN_SYS].title[i] = t[i];
+            i++;
+        }
+        wins[WIN_SYS].title[i] = 0;
+    }
+    wins[WIN_SYS].accent = C_GREEN;
+    wins[WIN_SYS].shown = 1;
+
+    cx = W / 2;
+    cy = H / 2;
+
+    int kfd = -1, mfd = -1;
+    for (int i = 0; i < 300 && kfd < 0; i++) {
+        kfd = (int)sys_connect("kbd");
+        if (kfd < 0) {
+            sys_sleep(10);
+        }
+    }
+    for (int i = 0; i < 300 && mfd < 0; i++) {
+        mfd = (int)sys_connect("mouse");
+        if (mfd < 0) {
+            sys_sleep(10);
+        }
+    }
+    if (kfd >= 0) {
+        sys_set_nonblock(kfd, 1);
+    }
+    if (mfd >= 0) {
+        sys_set_nonblock(mfd, 1);
+    }
+    sys_console_off();
+
+    term_push("Quiddre VEK OS 0.2  桌面版");
+    term_push("内核 QK 0.2 (Basis)，这一层只是 ring 3 的一个普通进程");
+    term_push("点开始菜单，或直接敲 help");
+
+    render();
+    int dirty = 1;
+    int rec[4];
+    unsigned long last_clock = 0;
+
+    while (!g_quit) {
+        int changed = 0;
+
+        /* 子进程收尸 */
+        for (int r = 0; r < 4; r++) {
+            int ec = 0;
+            long reaped = sys_wait_nb(-1, &ec);
+            if (reaped <= 0) {
+                break;
+            }
+            char b[64];
+            int j = 0;
+            const char *p = "后台任务 ";
+            while (*p) { b[j++] = *p++; }
+            char n[12];
+            utoa10((unsigned)((reaped >> 8) & 0xFF), n);
+            for (int q = 0; n[q]; q++) { b[j++] = n[q]; }
+            const char *p2 = " 已退出，返回码 ";
+            while (*p2) { b[j++] = *p2++; }
+            int code = ec < 0 ? -ec : ec;
+            utoa10((unsigned)code, n);
+            for (int q = 0; n[q]; q++) { b[j++] = n[q]; }
+            b[j] = 0;
+            term_push(b);
+            changed = 1;
+        }
+
+        /* 键盘 */
+        if (kfd >= 0) {
+            for (;;) {
+                char ch = 0;
+                int n = (int)sys_read(kfd, &ch, 1);
+                if (n < 1) {
+                    break;
+                }
+                if (ch == '\n' || ch == '\r') {
+                    run_line();
+                } else if (ch == 8 || ch == 127) {
+                    if (tlen > 0) {
+                        tlen--;
+                        tinput[tlen] = 0;
+                    }
+                } else if (ch >= 32 && ch < 127 && tlen < 86) {
+                    tinput[tlen++] = ch;
+                    tinput[tlen] = 0;
+                }
+                changed = 1;
+            }
+        }
+
+        /* 鼠标 */
+        if (mfd >= 0) {
+            for (;;) {
+                int n = (int)sys_read(mfd, rec, sizeof(rec));
+                if (n < 16) {
+                    break;
+                }
+                if (rec[0] == 2) {
+                    cx = rec[1];
+                    cy = rec[2];
+                    cbtn = rec[3] & 7;
+                    changed = 1;
+                }
+            }
+        }
+
+        if ((cbtn & 1) && !(prev_btn & 1)) {
+            handle_click(cx, cy);
+            changed = 1;
+        }
+        if (g_drag && (cbtn & 1)) {
+            struct win *w = &wins[g_drag - 1];
+            w->x = cx - drag_dx;
+            w->y = cy - drag_dy;
+            if (w->y < TB) {
+                w->y = TB;
+            }
+            if (w->x < -w->w + 80) {
+                w->x = -w->w + 80;
+            }
+            if (w->x > W - 80) {
+                w->x = W - 80;
+            }
+            if (w->y > H - TASKBAR - 40) {
+                w->y = H - TASKBAR - 40;
+            }
+            changed = 1;
+        }
+        if (!(cbtn & 1)) {
+            g_drag = 0;
+        }
+        prev_btn = cbtn;
+
+        int hov_icon = g_hover_icon, hov_start = g_start_hover;
+        update_hover();
+        if (hov_icon != g_hover_icon || hov_start != g_start_hover) {
+            changed = 1;
+        }
+
+        /* 时间走字 */
+        unsigned long now = sys_clock() / 1000000000ull;
+        if (now != last_clock) {
+            last_clock = now;
+            g_clock = (unsigned)now;
+        }
+
+        if (changed || dirty) {
+            render();
+            dirty = 0;
+        }
+        sys_sleep(12);
+    }
+    return 0;
+}

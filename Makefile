@@ -30,7 +30,7 @@ UCFLAGS := --target=x86_64-elf -std=gnu11 -ffreestanding \
            -Wall -Wextra -O2 -nostdlib -Iboot/usr/c
 UCDIR    := build/uc
 UC_OBJS  := $(UCDIR)/crt0.o $(UCDIR)/libc.o
-UC_PROGS := fsw ipc ipc-child kbtest block kbdsvc kbcli moused mousecli fsd paint hi wm fut thr kshell
+UC_PROGS := fsw ipc ipc-child kbtest block kbdsvc kbcli moused mousecli fsd paint hi wm fut thr kshell dsk
 UC_QES   := $(patsubst %,$(UCDIR)/%.qe,$(UC_PROGS))
 
 # 第十七批：所有程序都内嵌进内核，sys_spawn 只按名字查内存表，不再碰盘

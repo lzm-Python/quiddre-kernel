@@ -69,14 +69,17 @@ static int start_wm(void) {
     if (screen_owner() >= 0) {
         screen_release(screen_owner());
     }
-    int t = blob_task("wm.qe", 0, -1);
+    /* b22：新桌面壳 dsk.qe 优先，没有就退回旧壳 wm.qe */
+    uint64_t dlen = 0;
+    const char *ui = kblob_find("dsk.qe", &dlen) ? "dsk.qe" : "wm.qe";
+    int t = blob_task(ui, 0, -1);
     if (t < 0) {
-        kprintf("[init] wm.qe did not load\n");
+        kprintf("[init] %s did not load\n", ui);
         return -1;
     }
     g_wm_tid = t;
     g_wm_runs++;
-    kprintf("[init] wm.qe -> task %d (run %d), screen is his\n", t, g_wm_runs);
+    kprintf("[init] %s -> task %d (run %d), screen is his\n", ui, t, g_wm_runs);
     return 0;
 }
 
@@ -85,7 +88,7 @@ static int start_wm(void) {
 static int start_ui(void) {
 #if QK_DESKTOP_FIRST
     if (start_wm() == 0) {
-        kprintf("[init] desktop edition: wm.qe owns the screen\n");
+        kprintf("[init] desktop edition ready\n");
         return 0;
     }
     return start_shell();
