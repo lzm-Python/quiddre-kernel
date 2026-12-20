@@ -38,6 +38,7 @@ def main():
     ap.add_argument("--iso", default=os.path.join(ROOT, "qk.iso"))
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--cpu", default="qemu64")
+    ap.add_argument("--dclick", default="")   # "x,y"：移动过去双击两下
     a = ap.parse_args()
 
     for p in (MON, a.log):
@@ -62,6 +63,24 @@ def main():
             time.sleep(float(tok.split("-", 1)[1]))
         else:
             mon("sendkey " + tok, 0.1)
+
+    if a.dclick:
+        tx, ty = [int(v) for v in a.dclick.split(",")]
+        # 桌面壳的光标一开始在屏幕正中
+        curx, cury = 640, 400
+        time.sleep(0.8)
+        while (curx != tx) or (cury != ty):
+            dx = max(-16, min(16, tx - curx))
+            dy = max(-16, min(16, ty - cury))
+            curx += dx
+            cury += dy
+            mon("mouse_move %d %d" % (dx, dy), 0.03)
+        time.sleep(0.4)
+        for _ in range(2):
+            mon("mouse_button 1", 0.04)
+            mon("mouse_button 0", 0.04)
+            time.sleep(0.10)
+        time.sleep(3.5)
 
     time.sleep(0.6)
     mon("screendump /tmp/qrun.ppm", 1.0)

@@ -499,11 +499,18 @@ static int fs_call(int op, const char *name, unsigned int off, unsigned int len,
 
 /* ---------------- 终端缓冲 ---------------- */
 
-#define TERM_LINES 420
+#define TERM_LINES 200
 #define TERM_LINE_BYTES 160
+#define NBUF 4
 
-static char tline[TERM_LINES][TERM_LINE_BYTES];
-static int tcount;
+/* b24：每块屏幕缓冲一份——终端一块，每个应用窗口各一块。
+ * 下面的 tline / tcount 是宏，指向"当前正在操作的那块"（CB）。 */
+static char b_lines[NBUF][TERM_LINES][TERM_LINE_BYTES];
+static int b_count[NBUF];
+static int CB;
+
+#define tline (b_lines[CB])
+#define tcount (b_count[CB])
 static char tinput[96];
 static int tlen;
 
@@ -625,17 +632,27 @@ struct win {
     char title[48];
     unsigned accent;
     int shown;
+    int buf;   /* 用哪块行缓冲 */
+    int tid;   /* 绑定进程，-1 表示没有 */
+    int tty;   /* 这个窗口的管道读端，-1 表示没有 */
+    int kind;  /* 0 终端 1 系统信息 2 应用 */
 };
 
 #define WIN_TERM 0
 #define WIN_SYS  1
-static struct win wins[2];
-static int order[2] = { 1, 0 };
+#define WIN_APP1 2
+#define WIN_APP2 3
+#define NWIN 4
+
+static struct win wins[NWIN];
+static int order[NWIN] = { 3, 2, 1, 0 };
 static int g_menu;
 static int g_drag;
 static int drag_dx, drag_dy;
 static int g_start_hover = -1;
 static int g_hover_icon = -1;
+static int g_last_icon = -1;          /* 上一次点到的图标 */
+static unsigned long g_last_icon_ms;  /* 上一次点击的时刻，用来判双击 */
 static int g_quit;
 static unsigned g_clock;
 
@@ -643,8 +660,8 @@ static const int TB = 44;          /* 顶栏 */
 static const int TASKBAR = 48;     /* 任务栏 */
 
 #define ICON_N 4
-static const char *icon_label[ICON_N] = { "终端", "文件", "系统", "关于" };
-static const char *icon_mark[ICON_N] = { ">_", "F", "i", "Q" };
+static const char *icon_label[ICON_N] = { "终端", "文件", "演示", "系统" };
+static const char *icon_mark[ICON_N] = { ">_", "F", "D", "i" };
 static unsigned icon_color[ICON_N] = { 0x3E7BD6u, 0x2F8F6Du, 0x8A6AD6u, 0xC28A3Eu };
 static int ICON_X = 28, ICON_Y0 = TB + 28, ICON_DY = 108, ICON_S = 76;
 
@@ -653,11 +670,19 @@ static const char *menu_label[MENU_N] = { "打开终端", "系统信息", "文�
 static int MENU_W = 210, MENU_ITEM = 38;
 
 static void raise_win(int i) {
-    if (order[1] == i) {
+    int k = 0;
+    for (; k < NWIN; k++) {
+        if (order[k] == i) {
+            break;
+        }
+    }
+    if (k >= NWIN || k == NWIN - 1) {
         return;
     }
-    order[0] = order[1];
-    order[1] = i;
+    for (int j = k; j < NWIN - 1; j++) {
+        order[j] = order[j + 1];
+    }
+    order[NWIN - 1] = i;
 }
 
 static int hit_title(struct win *w, int x, int y) {
@@ -1008,6 +1033,87 @@ static void cmd_disk(void) {
     term_out(c, term_cols() * FONT_W);
 }
 
+/* b24：双击图标启动一个程序，输出进它自己的窗口。
+ * 每个应用窗口有自己的管道和服务名（app2 / app3），程序往那儿写，
+ * 窗口就滚它自己的字，互不干扰。 */
+static long app_launch(int slot, const char *imgname, const char *title) {
+    struct win *w = &wins[slot];
+    if (w->tid >= 0) {
+        sys_kill(w->tid, 9);
+        w->tid = -1;
+    }
+    if (w->tty >= 0) {
+        sys_close(w->tty);
+        w->tty = -1;
+    }
+    b_count[w->buf] = 0;
+
+    char svc[8];
+    svc[0] = 'a';
+    svc[1] = 'p';
+    svc[2] = 'p';
+    svc[3] = (char)('0' + slot);
+    svc[4] = 0;
+
+    int tp[2];
+    if (sys_pipe(tp) != 0) {
+        return -1;
+    }
+    sys_set_nonblock(tp[0], 1);
+    if (sys_register(svc, tp[1]) != 0) {
+        sys_close(tp[0]);
+        sys_close(tp[1]);
+        return -1;
+    }
+    w->tty = tp[0];
+    w->buf = slot;
+    w->kind = 2;
+    w->accent = C_ACCENT;
+    /* 窗口几何：第一个应用窗口压在终端右下方，第二个再错开一点 */
+    int k = slot - WIN_APP1;
+    w->x = 340 + k * 46;
+    w->y = TB + 66 + k * 46;
+    w->w = 620;
+    w->h = 380;
+    if (w->x + w->w > W - 16) {
+        w->x = W - 16 - w->w;
+    }
+    if (w->y + w->h > H - TASKBAR - 16) {
+        w->y = H - TASKBAR - 16 - w->h;
+    }
+
+    int total = 0;
+    for (int off = 0; off + 2000 <= (int)sizeof(g_img); off += 2000) {
+        int n = fs_call(FS_OP_READ, imgname, (unsigned int)off, 2000, g_img + off, 2000);
+        if (n <= 0) {
+            break;
+        }
+        total += n;
+        if (n < 2000) {
+            break;
+        }
+    }
+    if (total <= 0) {
+        int save = CB;
+        CB = w->buf;
+        term_out("读不到这个程序", wins[slot].w - 40);
+        CB = save;
+        w->shown = 1;
+        raise_win(slot);
+        return -1;
+    }
+    long t = sys_spawn_image(g_img, (unsigned)total, svc);
+    w->tid = (int)t;
+    int i = 0;
+    for (; title[i] && i < 46; i++) {
+        w->title[i] = title[i];
+    }
+    w->title[i] = 0;
+    w->shown = 1;
+    raise_win(slot);
+    return t;
+}
+
 static void cmd_help(void) {
     int mw = term_cols() * FONT_W;
     term_out("可用命令：", mw);
@@ -1016,7 +1122,7 @@ static void cmd_help(void) {
     term_out("  cat 文件名    查看文件内容（支持中文）", mw);
     term_out("  write 文件 文本  写入文件", mw);
     term_out("  rm 文件名     删除文件", mw);
-    term_out("  run 文件名    从磁盘加载程序并运行", mw);
+    term_out("  run 文件名    开发者用：在终端里直接装一个程序", mw);
     term_out("  tasks         任务表", mw);
     term_out("  disk          磁盘与文件系统信息", mw);
     term_out("  time          读取实时时钟", mw);
@@ -1318,6 +1424,41 @@ static void draw_terminal(struct win *w) {
     fill_rect(px + 1, iny, 2, 16, C_ACCENT);
 }
 
+/* 应用窗口：标题栏下面这一块全归进程所有，它写什么就滚什么 */
+static void draw_app(struct win *w) {
+    int pad = 16;
+    int x = w->x + pad;
+    int y0 = w->y + 50;
+    int lineh = 20;
+
+    fill_rect(w->x + 1, w->y + 39, w->w - 2, w->h - 49, 0x0A101Cu);
+    fill_rect(w->x + 1, w->y + 39, w->w - 2, 1, C_LINE);
+    round_fill(w->x, w->y + w->h - 10, w->w, 10, 10, 0x0A101Cu);
+
+    int rows = (w->y + w->h - 14 - y0) / lineh;
+    if (rows < 1) {
+        rows = 1;
+    }
+    int save = CB;
+    CB = w->buf;
+    int start = tcount > rows ? tcount - rows : 0;
+    for (int i = 0; i < rows && start + i < tcount; i++) {
+        draw_wrapped(x, y0 + i * lineh, w->w - 2 * pad, tline[start + i], C_TEXT, lineh);
+    }
+    CB = save;
+
+    /* 底部一行状态：进程还在不在 */
+    int sy = w->y + w->h - 26;
+    fill_rect(w->x + 1, sy - 6, w->w - 2, 1, C_LINE);
+    if (w->tid >= 0) {
+        fill_rect(w->x + 14, sy + 5, 7, 7, C_GREEN);
+        draw_text(w->x + 28, sy, "运行中", C_TEXT_DIM);
+    } else {
+        fill_rect(w->x + 14, sy + 5, 7, 7, 0x6B7A90u);
+        draw_text(w->x + 28, sy, "已结束", C_TEXT_DIM);
+    }
+}
+
 static void draw_syswin(struct win *w) {
     int x = w->x + 20;
     int y = w->y + 54;
@@ -1406,11 +1547,11 @@ static void draw_taskbar(void) {
 
     /* 打开的窗口 */
     int bx = hx + 108;
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < NWIN; i++) {
         if (!wins[i].shown) {
             continue;
         }
-        int active = (order[1] == i);
+        int active = (order[NWIN - 1] == i);
         int ww = 118;
         if (active) {
             round_fill(bx, y + 8, ww, 32, 8, 0x1B3157);
@@ -1418,7 +1559,30 @@ static void draw_taskbar(void) {
         } else if (g_start_hover == 10 + i) {
             round_fill(bx, y + 8, ww, 32, 8, 0x152441);
         }
-        draw_text(bx + 14, y + 15, i == WIN_TERM ? "终端" : "系统信息", active ? 0xEAF3FFu : 0x9FB2CBu);
+        char shortt[16];
+        int nch = 0, ncp = 0;
+        for (const char *q = wins[i].title; *q && ncp < 5;) {
+            unsigned int cp = 0;
+            int nb = utf8_next(q, &cp);
+            if (nch + nb > 14) {
+                break;
+            }
+            for (int k = 0; k < nb; k++) {
+                shortt[nch++] = q[k];
+            }
+            q += nb;
+            ncp++;
+        }
+        shortt[nch] = 0;
+        if (nch == 0) {
+            const char *d = (i == WIN_TERM) ? "终端" : "窗口";
+            nch = 0;
+            for (const char *q = d; *q && nch < 10; q++) {
+                shortt[nch++] = *q;
+            }
+            shortt[nch] = 0;
+        }
+        draw_text(bx + 14, y + 15, shortt, active ? 0xEAF3FFu : 0x9FB2CBu);
         bx += ww + 8;
     }
 
@@ -1492,14 +1656,16 @@ static void render(void) {
     for (int i = 0; i < ICON_N; i++) {
         draw_icon(i);
     }
-    for (int k = 0; k < 2; k++) {
+    for (int k = 0; k < NWIN; k++) {
         int i = order[k];
         if (!wins[i].shown) {
             continue;
         }
-        draw_window_frame(&wins[i], order[1] == i);
+        draw_window_frame(&wins[i], order[NWIN - 1] == i);
         if (i == WIN_TERM) {
             draw_terminal(&wins[i]);
+        } else if (wins[i].kind == 2) {
+            draw_app(&wins[i]);
         } else {
             draw_syswin(&wins[i]);
         }
@@ -1574,7 +1740,7 @@ static void handle_click(int x, int y) {
             return;
         }
         int bx = 120;
-        for (int i = 0; i < 2; i++) {
+        for (int i = 0; i < NWIN; i++) {
             if (!wins[i].shown) {
                 continue;
             }
@@ -1587,10 +1753,17 @@ static void handle_click(int x, int y) {
         return;
     }
 
-    /* 桌面图标 */
+    /* 桌面图标：双击打开 */
     for (int i = 0; i < ICON_N; i++) {
         int ix = ICON_X, iy = ICON_Y0 + i * ICON_DY;
-        if (x >= ix && x < ix + ICON_S && y >= iy && y < iy + ICON_S) {
+        if (x >= ix - 8 && x < ix + ICON_S + 8 && y >= iy - 8 && y < iy + ICON_S + 24) {
+            /* 不拿时钟判双击：QEMU 和各机器的时钟源差别太大，判不准。
+             * 同一图标连点两下就打开，中间点到别处就重置。 */
+            if (g_last_icon != i) {
+                g_last_icon = i;
+                return;
+            }
+            g_last_icon = -1;
             if (i == 0) {
                 open_term();
             } else if (i == 1) {
@@ -1598,7 +1771,7 @@ static void handle_click(int x, int y) {
                 term_clear();
                 cmd_ls();
             } else if (i == 2) {
-                open_sys();
+                app_launch(WIN_APP1, "demo.qe", "演示程序");
             } else {
                 open_sys();
             }
@@ -1606,8 +1779,11 @@ static void handle_click(int x, int y) {
         }
     }
 
+    /* 没点到图标：双击计数作废 */
+    g_last_icon = -1;
+
     /* 窗口：标题栏拖动 / 关闭按钮 */
-    for (int k = 1; k >= 0; k--) {
+    for (int k = NWIN - 1; k >= 0; k--) {
         int i = order[k];
         struct win *w = &wins[i];
         if (!w->shown) {
@@ -1617,6 +1793,14 @@ static void handle_click(int x, int y) {
             raise_win(i);
             int bx = w->x + w->w - 26;
             if (x >= bx - 4 && x <= bx + 14 && y >= w->y + 8 && y <= w->y + 30) {
+                if (w->kind == 2 && w->tid >= 0) {
+                    sys_kill(w->tid, 9);
+                    w->tid = -1;
+                }
+                if (w->kind == 2 && w->tty >= 0) {
+                    sys_close(w->tty);
+                    w->tty = -1;
+                }
                 w->shown = 0;
                 return;
             }
@@ -1655,7 +1839,7 @@ static void update_hover(void) {
             g_start_hover = 0;
         }
         int bx = 120;
-        for (int i = 0; i < 2; i++) {
+        for (int i = 0; i < NWIN; i++) {
             if (!wins[i].shown) {
                 continue;
             }
@@ -1687,6 +1871,17 @@ int main(void) {
     }
 
     g_admin = (unsigned long)sys_fs_key();
+
+    for (int i = 0; i < NWIN; i++) {
+        wins[i].shown = 0;
+        wins[i].tid = -1;
+        wins[i].tty = -1;
+        wins[i].kind = 0;
+        wins[i].buf = i;
+    }
+    wins[WIN_SYS].kind = 1;
+    wins[WIN_APP1].kind = 2;
+    wins[WIN_APP2].kind = 2;
 
     wins[WIN_TERM].x = 300;
     wins[WIN_TERM].y = TB + 40;
@@ -1766,7 +1961,7 @@ int main(void) {
 
     term_push("Quiddre VEK OS 0.2  桌面版");
     term_push("内核 QK 0.2 (Basis)，这一层只是 ring 3 的一个普通进程");
-    term_push("点开始菜单，或直接敲 help");
+    term_push("双击桌面图标打开程序，点开始菜单看其它项");
 
     render();
     int dirty = 1;
@@ -1798,9 +1993,39 @@ int main(void) {
             b[j] = 0;
             term_push(b);
             changed = 1;
+            int dead_tid = (int)((reaped >> 8) & 0xFF);
+            for (int wi = 0; wi < NWIN; wi++) {
+                if (wins[wi].kind == 2 && wins[wi].tid == dead_tid) {
+                    wins[wi].tid = -1;
+                    int save = CB;
+                    CB = wins[wi].buf;
+                    term_push("");
+                    term_push("进程已退出，返回码 0，窗口可以留着看结果。");
+                    CB = save;
+                }
+            }
         }
 
-        /* 应用程序的输出 */
+        /* 应用窗口的输出 */
+        for (int wi = WIN_APP1; wi <= WIN_APP2; wi++) {
+            if (!wins[wi].shown || wins[wi].tty < 0) {
+                continue;
+            }
+            char ab[256];
+            for (;;) {
+                int n = (int)sys_read(wins[wi].tty, ab, (int)sizeof(ab));
+                if (n <= 0) {
+                    break;
+                }
+                int save = CB;
+                CB = wins[wi].buf;
+                term_feed(ab, n);
+                CB = save;
+                changed = 1;
+            }
+        }
+
+        /* 终端的输出（终端里 run 起来的程序） */
         if (ttyfd >= 0) {
             char b[256];
             for (;;) {

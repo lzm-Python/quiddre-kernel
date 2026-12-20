@@ -12,6 +12,7 @@
 
 static int T = -1;
 static int g_en;
+static char g_svc[10] = "tty";   /* 默认连终端；桌面双击启动时外壳会传 app2 / app3 */
 
 #define T2(zh, en) (g_en ? (en) : (zh))
 
@@ -45,7 +46,7 @@ static void wn(unsigned int v) {
 
 static int app_open(void) {
     for (int i = 0; i < 200; i++) {
-        int fd = (int)sys_connect("tty");
+        int fd = (int)sys_connect(g_svc);
         if (fd >= 0) {
             return fd;
         }
@@ -58,10 +59,25 @@ int main(void) {
     char args[64];
     args[0] = 0;
     sys_args(args, (int)sizeof(args));
-    for (int i = 0; args[i]; i++) {
-        if (args[i] == 'e' && args[i + 1] == 'n') {
+    for (int i = 0; args[i];) {
+        char tok[10];
+        int k = 0;
+        while (args[i] && args[i] != ' ' && k < 9) {
+            tok[k++] = args[i++];
+        }
+        tok[k] = 0;
+        while (args[i] == ' ') {
+            i++;
+        }
+        if (k == 0) {
+            continue;
+        }
+        if (tok[0] == 'e' && tok[1] == 'n' && tok[2] == 0) {
             g_en = 1;
-            break;
+        } else if (k < 9) {
+            for (int j = 0; j <= k; j++) {
+                g_svc[j] = tok[j];
+            }
         }
     }
 
