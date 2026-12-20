@@ -454,6 +454,9 @@ static int qfs_read(struct qfs_entry *e, unsigned int off, unsigned char *dst,
 }
 
 static int qfs_write_file(const char *name, const unsigned char *data, unsigned int len) {
+    if (g_backend == 2) {
+        return -30; /* EROFS：ISO 内存盘只读，写不了就明确说清楚 */
+    }
     if (g_backend != 1) {
         return -1;
     }
@@ -498,6 +501,9 @@ static int qfs_write_file(const char *name, const unsigned char *data, unsigned 
 }
 
 static int qfs_delete(const char *name) {
+    if (g_backend == 2) {
+        return -30; /* EROFS */
+    }
     if (g_backend != 1) {
         return -1;
     }

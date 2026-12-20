@@ -935,6 +935,8 @@ static void cmd_write(const char *rest) {
         term_out("已写入", term_cols() * FONT_W);
     } else if (rc == -13) {
         term_out("没有写盘权限", term_cols() * FONT_W);
+    } else if (rc == -30) {
+        term_out("这张盘是只读的（VMware 下用的是 ISO 内存盘）", term_cols() * FONT_W);
     } else {
         term_out("写入失败", term_cols() * FONT_W);
     }
