@@ -546,6 +546,7 @@ static void cmd_run(const char *rest) {
     }
     out("task ");
     out_num((unsigned)t, b);
+    out(b);
     outln(" started");
 }
 
@@ -801,6 +802,22 @@ int main(void) {
         sys_set_nonblock(kfd, 1);
     }
 
+    /* b23：命令行版也挂一个 tty 服务。桌面壳那边是把字排进窗口，
+     * 这里是直接往字符网格里打；非 ASCII 字节整段跳过，避免中文把网格撑乱。 */
+    int ttyfd = -1;
+    {
+        int tp[2];
+        if (sys_pipe(tp) == 0) {
+            sys_set_nonblock(tp[0], 1);
+            if (sys_register("tty", tp[1]) == 0) {
+                ttyfd = tp[0];
+            } else {
+                sys_close(tp[0]);
+                sys_close(tp[1]);
+            }
+        }
+    }
+
     g_fg = C_FG;
     g_fg = C_ACC;
     outln("Quiddre VEK OS 0.2 (Vertex)");
@@ -813,6 +830,42 @@ int main(void) {
 
     for (;;) {
         int did = 0;
+        if (ttyfd >= 0) {
+            char tb[128];
+            long n = (long)sys_read(ttyfd, tb, sizeof(tb));
+            if (n > 0) {
+                cursor_erase();
+                int skip = 0;
+                for (long i = 0; i < n; i++) {
+                    unsigned char c = (unsigned char)tb[i];
+                    if (skip) {
+                        if ((c & 0xC0) != 0x80) {
+                            skip = 0;
+                        } else {
+                            continue;
+                        }
+                    }
+                    if (c >= 0x80) {
+                        skip = 1;
+                        continue;
+                    }
+                    if (c == '\n') {
+                        putc1('\n');
+                    } else if (c == '\r') {
+                        continue;
+                    } else if (c == '\t') {
+                        putc1(' ');
+                        putc1(' ');
+                        putc1(' ');
+                        putc1(' ');
+                    } else if (c >= 32) {
+                        putc1((char)c);
+                    }
+                }
+                cursor_paint();
+                did = 1;
+            }
+        }
         if (kfd >= 0) {
             char buf[32];
             long n = sys_read(kfd, buf, sizeof(buf));

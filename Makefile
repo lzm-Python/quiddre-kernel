@@ -30,7 +30,7 @@ UCFLAGS := --target=x86_64-elf -std=gnu11 -ffreestanding \
            -Wall -Wextra -O2 -nostdlib -Iboot/usr/c
 UCDIR    := build/uc
 UC_OBJS  := $(UCDIR)/crt0.o $(UCDIR)/libc.o
-UC_PROGS := fsw ipc ipc-child kbtest block kbdsvc kbcli moused mousecli fsd paint hi wm fut thr kshell dsk
+UC_PROGS := fsw ipc ipc-child kbtest block kbdsvc kbcli moused mousecli fsd paint hi wm fut thr kshell dsk demo
 UC_QES   := $(patsubst %,$(UCDIR)/%.qe,$(UC_PROGS))
 
 # 第十七批：所有程序都内嵌进内核，sys_spawn 只按名字查内存表，不再碰盘
@@ -69,6 +69,18 @@ kernel/font8x16.h: tools/genfont.py
 	python3 tools/genfont.py > $@
 
 kernel/fb.o: kernel/font8x16.h
+
+# DESKTOP 变了必须重编 init.c，否则 ISO 名字变了内容还是旧口径（踩过一次）
+# 只在口径真的变了才改写时间戳，让 init.o / qk.elf 重编
+$(shell mkdir -p build && [ "$$(cat build/.desk-stamp 2>/dev/null)" = "$(DESKTOP)" ] || echo "$(DESKTOP)" > build/.desk-stamp)
+
+build/.desk-stamp:
+	@mkdir -p build
+	@echo "$(DESKTOP)" > $@
+
+kernel/init.o: build/.desk-stamp
+
+$(KERNEL): build/.desk-stamp
 
 kernel/%.o: kernel/%.c
 	@mkdir -p $(dir $@)

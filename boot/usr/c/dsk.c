@@ -554,6 +554,63 @@ static void term_out(const char *s, int maxw) {
     term_push(one);
 }
 
+static int term_cols(void);
+static int term_cols_pre(void) { return term_cols(); }
+
+/* b23：应用程序写进来的字节流。
+ * 攒到换行才提交；没等到换行的半行先显示、下一帧原地改写，看起来就是一行在长。 */
+static char tfeed[TERM_LINE_BYTES];
+static int tfeedn;
+static int tfeed_mark = -1;
+
+/* 一行结束：正式排版 */
+static void term_feed_commit(void) {
+    if (tfeed_mark >= 0) {
+        tcount = tfeed_mark;
+    }
+    tfeed[tfeedn] = 0;
+    term_out(tfeed, term_cols_pre() * FONT_W);
+    tfeedn = 0;
+    tfeed_mark = -1;
+}
+
+/* 半行预览：把"到目前为止这一行的全部内容"重新铺一遍。
+ * 关键是不能清 tfeedn——老版本每帧读完就清，下一片数据到来时只剩后半截，
+ * 屏幕上就成了"前半截 + 后半截"两行。 */
+static void term_feed_preview(void) {
+    if (tfeedn <= 0) {
+        return;
+    }
+    if (tfeed_mark < 0) {
+        tfeed_mark = tcount;
+    } else {
+        tcount = tfeed_mark;
+    }
+    tfeed[tfeedn] = 0;
+    term_push(tfeed);
+}
+
+static void term_feed(const char *b, int n) {
+    for (int i = 0; i < n; i++) {
+        char c = b[i];
+        if (c == '\n') {
+            term_feed_commit();
+        } else if (c == '\r') {
+            /* 忽略 */
+        } else if (c == '\t') {
+            for (int k = 0; k < 4 && tfeedn < TERM_LINE_BYTES - 1; k++) {
+                tfeed[tfeedn++] = ' ';
+            }
+        } else {
+            if (tfeedn >= TERM_LINE_BYTES - 1) {
+                term_feed_commit();
+            }
+            tfeed[tfeedn++] = c;
+        }
+    }
+    term_feed_preview();
+}
+
 static void term_clear(void) {
     tcount = 0;
     for (int i = 0; i < TERM_LINES; i++) {
@@ -1666,6 +1723,26 @@ int main(void) {
     cx = W / 2;
     cy = H / 2;
 
+    /* b23：把这块终端挂成 "tty" 服务。应用程序 sys_connect("tty") 之后往管道里写，
+     * 字就从上面这个窗口滚出来——它自己不需要知道像素怎么画。 */
+    int ttyfd = -1;
+    {
+        int tp[2];
+        if (sys_pipe(tp) == 0) {
+            /* 注册的是写端：内核注册会把调用者的 fd 槽位收走，写端交出去、
+             * 读端留在自己手里，客户端 connect 之后拿到的是写端副本。
+             * （第一版注册了读端，结果槽位被 connect("kbd") 复用，
+             *   终端读到了键盘流，键盘输入全跑到窗口里去了。） */
+            sys_set_nonblock(tp[0], 1);
+            if (sys_register("tty", tp[1]) == 0) {
+                ttyfd = tp[0];
+            } else {
+                sys_close(tp[0]);
+                sys_close(tp[1]);
+            }
+        }
+    }
+
     int kfd = -1, mfd = -1;
     for (int i = 0; i < 300 && kfd < 0; i++) {
         kfd = (int)sys_connect("kbd");
@@ -1721,6 +1798,19 @@ int main(void) {
             b[j] = 0;
             term_push(b);
             changed = 1;
+        }
+
+        /* 应用程序的输出 */
+        if (ttyfd >= 0) {
+            char b[256];
+            for (;;) {
+                int n = (int)sys_read(ttyfd, b, (int)sizeof(b));
+                if (n <= 0) {
+                    break;
+                }
+                term_feed(b, n);
+                changed = 1;
+            }
         }
 
         /* 键盘 */
