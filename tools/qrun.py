@@ -39,6 +39,7 @@ def main():
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--cpu", default="qemu64")
     ap.add_argument("--dclick", default="")   # "x,y"：移动过去双击两下
+    ap.add_argument("--seq", default="")      # 动作序列，见下
     a = ap.parse_args()
 
     for p in (MON, a.log):
@@ -64,23 +65,67 @@ def main():
         else:
             mon("sendkey " + tok, 0.1)
 
-    if a.dclick:
-        tx, ty = [int(v) for v in a.dclick.split(",")]
-        # 桌面壳的光标一开始在屏幕正中
-        curx, cury = 640, 400
-        time.sleep(0.8)
-        while (curx != tx) or (cury != ty):
+    curx, cury = [640, 400]   # 桌面壳的光标一开始在屏幕正中
+
+    def move_to(tx, ty):
+        nonlocal curx, cury
+        while curx != tx or cury != ty:
             dx = max(-16, min(16, tx - curx))
             dy = max(-16, min(16, ty - cury))
             curx += dx
             cury += dy
             mon("mouse_move %d %d" % (dx, dy), 0.03)
-        time.sleep(0.4)
-        for _ in range(2):
-            mon("mouse_button 1", 0.04)
-            mon("mouse_button 0", 0.04)
-            time.sleep(0.10)
+        time.sleep(0.35)
+
+    def press(btn=1):
+        mon("mouse_button %d" % btn, 0.05)
+        time.sleep(0.08)
+        mon("mouse_button 0", 0.05)
+        time.sleep(0.12)
+
+    def dbl(tx, ty):
+        move_to(tx, ty)
+        time.sleep(0.25)
+        press(1)
+        press(1)
+
+    if a.dclick:
+        tx, ty = [int(v) for v in a.dclick.split(",")]
+        time.sleep(0.8)
+        dbl(tx, ty)
         time.sleep(3.5)
+
+    if a.seq:
+        time.sleep(0.8)
+        for act in a.seq.split(";"):
+            act = act.strip()
+            if not act:
+                continue
+            parts = act.split()
+            op = parts[0]
+            if op == "move" and len(parts) >= 2:
+                mx, my = [int(v) for v in parts[1].split(",")]
+                move_to(mx, my)
+            elif op == "click" and len(parts) >= 2:
+                mx, my = [int(v) for v in parts[1].split(",")]
+                move_to(mx, my)
+                press(1)
+            elif op == "rclick" and len(parts) >= 2:
+                mx, my = [int(v) for v in parts[1].split(",")]
+                move_to(mx, my)
+                press(2)   # qemu monitor: 2 = 右键（PS/2 包里是 bit1）
+            elif op == "dclick" and len(parts) >= 2:
+                mx, my = [int(v) for v in parts[1].split(",")]
+                dbl(mx, my)
+            elif op == "wait" and len(parts) >= 2:
+                time.sleep(float(parts[1]))
+            elif op == "shot" and len(parts) >= 2:
+                mon("screendump /tmp/qrun-step.ppm", 1.0)
+                subprocess.run(["convert", "/tmp/qrun-step.ppm", parts[1]], check=False)
+            elif op == "key" and len(parts) >= 2:
+                for k in parts[1:]:
+                    mon("sendkey " + k, 0.12)
+            time.sleep(0.15)
 
     time.sleep(0.6)
     mon("screendump /tmp/qrun.ppm", 1.0)

@@ -632,6 +632,9 @@ struct win {
     char title[48];
     unsigned accent;
     int shown;
+    int min;   /* b26：最小化（任务栏还能点回来） */
+    int maxed; /* b26：最大化 */
+    int rx, ry, rw, rh; /* b26：最大化前的几何，还原用 */
     int buf;   /* 用哪块行缓冲 */
     int tid;   /* 绑定进程，-1 表示没有 */
     int tty;   /* 这个窗口的管道读端，-1 表示没有 */
@@ -649,6 +652,12 @@ static int order[NWIN] = { 3, 2, 1, 0 };
 static int g_menu;
 static int g_drag;
 static int drag_dx, drag_dy;
+static int g_rsz;                  /* b26：正在拖右下角改大小的窗口 +1 */
+static int rsz_dx, rsz_dy;
+static int g_ldt_win = -1;         /* 上一次点标题栏的窗口，双击最大化用 */
+static int g_ldt_x, g_ldt_y;
+static int g_ctx;                  /* 桌面右键菜单 */
+static int g_ctx_x, g_ctx_y;
 static int g_start_hover = -1;
 static int g_hover_icon = -1;
 static int g_last_icon = -1;          /* 上一次点到的图标 */
@@ -665,9 +674,16 @@ static const char *icon_mark[ICON_N] = { ">_", "F", "D", "i" };
 static unsigned icon_color[ICON_N] = { 0x3E7BD6u, 0x2F8F6Du, 0x8A6AD6u, 0xC28A3Eu };
 static int ICON_X = 28, ICON_Y0 = TB + 28, ICON_DY = 108, ICON_S = 76;
 
-#define MENU_N 5
-static const char *menu_label[MENU_N] = { "打开终端", "系统信息", "文件列表", "重新启动", "关机" };
-static int MENU_W = 210, MENU_ITEM = 38;
+#define MENU_N 6
+static const char *menu_label[MENU_N] = { "打开终端", "文件列表", "系统信息", "演示程序", "重新启动", "关机" };
+static int MENU_W = 232, MENU_ITEM = 38;
+
+/* 桌面右键菜单 */
+#define CTX_N 4
+static const char *ctx_label[CTX_N] = { "打开终端", "文件列表", "系统信息", "刷新桌面" };
+static int CTX_W = 168;
+static int CTX_H = 14 + CTX_N * 34;
+static int g_ctx_hover = -1;
 
 static void raise_win(int i) {
     int k = 0;
@@ -686,11 +702,57 @@ static void raise_win(int i) {
 }
 
 static int hit_title(struct win *w, int x, int y) {
-    return w->shown && x >= w->x && x < w->x + w->w && y >= w->y && y < w->y + 38;
+    return w->shown && !w->min && x >= w->x && x < w->x + w->w && y >= w->y && y < w->y + 38;
 }
 
 static int hit_body(struct win *w, int x, int y) {
-    return w->shown && x >= w->x && x < w->x + w->w && y >= w->y && y < w->y + w->h;
+    return w->shown && !w->min && x >= w->x && x < w->x + w->w && y >= w->y && y < w->y + w->h;
+}
+
+/* 当前获得焦点的窗口：栈顶那个没被最小化的 */
+static int focused_win(void) {
+    for (int k = NWIN - 1; k >= 0; k--) {
+        int i = order[k];
+        if (wins[i].shown && !wins[i].min) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void date_str(char *out) {
+    int v[7];
+    out[0] = 0;
+    if (sys_time(v) < 0) {
+        return;
+    }
+    int mo = v[1], da = v[2];
+    if (mo < 1 || mo > 12 || da < 1 || da > 31) {
+        return;
+    }
+    int k = 0;
+    if (mo >= 10) {
+        out[k++] = (char)('0' + mo / 10);
+    }
+    out[k++] = (char)('0' + mo % 10);
+    {
+        /* 中文只能用字符串常量逐字节抄：'月' 这种单字符字面量 clang 会报太大 */
+        const char *s = "月";
+        for (int i = 0; s[i]; i++) {
+            out[k++] = s[i];
+        }
+    }
+    if (da >= 10) {
+        out[k++] = (char)('0' + da / 10);
+    }
+    out[k++] = (char)('0' + da % 10);
+    {
+        const char *s = "日";
+        for (int i = 0; s[i]; i++) {
+            out[k++] = s[i];
+        }
+    }
+    out[k] = 0;
 }
 
 static void clock_str(char *out) {
@@ -1301,15 +1363,19 @@ static void draw_topbar(void) {
     draw_text(52, 8, "Quiddre", 0xE8F1FF);
     int x = draw_text(52 + text_width("Quiddre") + 6, 8, "VEK OS", C_ACCENT);
     draw_text(x + 8, 8, "0.2", C_TEXT_DIM);
-    draw_text(x + 44, 8, "桌面版", C_TEXT_DIM);
+    int xe = draw_text(x + 44, 8, "桌面版", C_TEXT_DIM);
+    draw_text(xe + 12, 8, "QK 0.2", 0x5F7A9Cu);
 
     char t[8];
     clock_str(t);
     int tw = text_width(t);
     draw_text(W - tw - 20, 8, t, 0xE8F1FF);
-    /* 时钟左边那行小字：内核标识 */
-    const char *k = "QK 0.2";
-    draw_text(W - tw - 20 - text_width(k) - 16, 8, k, 0x5F7A9Cu);
+    /* 时钟左边：日期 */
+    char d[16];
+    date_str(d);
+    if (d[0]) {
+        draw_text(W - tw - 20 - text_width(d) - 16, 8, d, 0x8FA6C4u);
+    }
 }
 
 /* ---------------- 绘制：图标 ---------------- */
@@ -1392,11 +1458,26 @@ static void draw_window_frame(struct win *w, int focused) {
     round_fill(w->x + 14, w->y + 15, 8, 8, 4, w->accent);
     draw_text(w->x + 30, w->y + 11, w->title, focused ? 0xEAF3FFu : 0xA9BCD6u);
 
-    /* 右上三个圆按钮 */
+    /* 右上三个圆钮：绿=最小化 黄=最大化 红=关闭，都带符号 */
     int bx = w->x + w->w - 26;
-    round_fill(bx, w->y + 15, 10, 10, 5, 0xE2685F);
-    round_fill(bx - 18, w->y + 15, 10, 10, 5, 0xF0C879);
-    round_fill(bx - 36, w->y + 15, 10, 10, 5, 0x5BD99Au);
+    int by = w->y + 15;
+    round_fill(bx - 36, by, 10, 10, 5, 0x5BD99Au);
+    fill_rect(bx - 32, by + 4, 5, 2, 0x0C2A1Fu);            /* 最小化：一条横杠 */
+    round_fill(bx - 18, by, 10, 10, 5, 0xF0C879u);
+    if (w->maxed) {                                          /* 还原：两个错开的小方框 */
+        fill_rect(bx - 14, by + 2, 5, 5, 0x3A2A08u);
+        fill_rect(bx - 13, by + 3, 3, 3, 0xF0C879u);
+        fill_rect(bx - 15, by + 4, 5, 4, 0x3A2A08u);
+        fill_rect(bx - 14, by + 5, 3, 2, 0xF0C879u);
+    } else {
+        fill_rect(bx - 15, by + 3, 6, 5, 0x3A2A08u);
+        fill_rect(bx - 14, by + 4, 4, 3, 0xF0C879u);
+    }
+    round_fill(bx, by, 10, 10, 5, 0xE2685Fu);
+    for (int d = 0; d < 4; d++) {                            /* 关闭：两条对角线 */
+        fill_rect(bx + 3 + d, by + 3 + d, 1, 1, 0x3B0F0Bu);
+        fill_rect(bx + 4 - d, by + 3 + d, 1, 1, 0x3B0F0Bu);
+    }
 }
 
 static void draw_terminal(struct win *w) {
@@ -1473,41 +1554,92 @@ static void draw_app(struct win *w) {
     }
 }
 
+static int sput(char *d, int k, const char *s) {
+    while (*s && k < 60) {
+        d[k++] = *s++;
+    }
+    return k;
+}
+
 static void draw_syswin(struct win *w) {
     int x = w->x + 20;
     int y = w->y + 54;
     int lh = 26;
-    char b[64];
+    char b[96];
 
-    struct { const char *k; char v[40]; unsigned c; } rows[6];
+    struct { const char *k; char v[44]; unsigned c; } rows[8];
     int n = 0;
-    rows[n].k = "系统";
+    int k;
     const char *s1 = "Quiddre VEK OS 0.2";
-    int k = 0;
-    while (s1[k]) { rows[n].v[k] = s1[k]; k++; }
+    const char *s2 = "QK 0.2 (Basis)";
+    const char *s3 = "ring 3 普通进程";
+    const char *s4 = "GB2312 / 6878 字";
+    rows[n].k = "系统";
+    k = sput(rows[n].v, 0, s1);
     rows[n].v[k] = 0;
     rows[n].c = C_TEXT;
     n++;
     rows[n].k = "内核";
-    const char *s2 = "QK 0.2 (Basis)";
-    k = 0;
-    while (s2[k]) { rows[n].v[k] = s2[k]; k++; }
+    k = sput(rows[n].v, 0, s2);
     rows[n].v[k] = 0;
     rows[n].c = C_ACCENT;
     n++;
     rows[n].k = "界面";
-    const char *s3 = "ring 3 普通进程";
-    k = 0;
-    while (s3[k]) { rows[n].v[k] = s3[k]; k++; }
+    k = sput(rows[n].v, 0, s3);
     rows[n].v[k] = 0;
     rows[n].c = C_GREEN;
     n++;
     rows[n].k = "中文";
-    const char *s4 = "GB2312 / 6878 字";
-    k = 0;
-    while (s4[k]) { rows[n].v[k] = s4[k]; k++; }
+    k = sput(rows[n].v, 0, s4);
     rows[n].v[k] = 0;
     rows[n].c = C_YELLOW;
+    n++;
+
+    /* b26：分辨率、开机时长、任务数，像现代系统那样把话说全 */
+    rows[n].k = "屏幕";
+    k = 0;
+    char num[12];
+    utoa10((unsigned)W, num);
+    k = sput(rows[n].v, k, num);
+    k = sput(rows[n].v, k, " x ");
+    utoa10((unsigned)H, num);
+    k = sput(rows[n].v, k, num);
+    rows[n].v[k] = 0;
+    rows[n].c = 0xC7D6ECu;
+    n++;
+
+    rows[n].k = "运行";
+    k = 0;
+    unsigned up = (unsigned)(sys_clock() / 1000000000ull);
+    utoa10(up / 60, num);
+    k = sput(rows[n].v, k, num);
+    k = sput(rows[n].v, k, " 分 ");
+    utoa10(up % 60, num);
+    k = sput(rows[n].v, k, num);
+    k = sput(rows[n].v, k, " 秒");
+    rows[n].v[k] = 0;
+    rows[n].c = 0xC7D6ECu;
+    n++;
+
+    rows[n].k = "任务";
+    {
+        int got = (int)sys_tasks(lbuf, (int)sizeof(lbuf));
+        int cnt = 0;
+        if (got > 0) {
+            cnt = 1;
+            for (int i = 0; i < got; i++) {
+                if (lbuf[i] == '\n') {
+                    cnt++;
+                }
+            }
+        }
+        k = 0;
+        utoa10((unsigned)cnt, num);
+        k = sput(rows[n].v, k, num);
+        k = sput(rows[n].v, k, " 个进程");
+        rows[n].v[k] = 0;
+    }
+    rows[n].c = 0xC7D6ECu;
     n++;
 
     for (int i = 0; i < n; i++) {
@@ -1520,20 +1652,25 @@ static void draw_syswin(struct win *w) {
     fill_rect(w->x + 20, dy, w->w - 40, 1, C_LINE);
     if (fs_call(FS_OP_INFO, 0, 0, 0, 0, 0) >= 0) {
         int j = 0;
-        const char *p = "磁盘 ";
-        while (*p) { b[j++] = *p++; }
-        for (int i = 0; i < 20 && g_last.model[i]; i++) { b[j++] = g_last.model[i]; }
+        j = sput(b, j, "磁盘 ");
+        for (int i = 0; i < 20 && g_last.model[i]; i++) {
+            b[j++] = g_last.model[i];
+        }
         b[j] = 0;
         draw_text(x, dy + 12, b, C_TEXT);
-        char c2[64];
+
+        char c2[96];
         j = 0;
-        const char *p2 = "文件 ";
-        while (*p2) { c2[j++] = *p2++; }
-        char num[12];
+        j = sput(c2, j, "文件 ");
         utoa10(g_last.files, num);
-        for (int q = 0; num[q]; q++) { c2[j++] = num[q]; }
-        const char *p3 = " 个";
-        while (*p3) { c2[j++] = *p3++; }
+        j = sput(c2, j, num);
+        j = sput(c2, j, " 个   已用 ");
+        utoa10(g_last.used, num);
+        j = sput(c2, j, num);
+        j = sput(c2, j, " / ");
+        utoa10(g_last.total, num);
+        j = sput(c2, j, num);
+        j = sput(c2, j, " 扇区");
         c2[j] = 0;
         draw_text(x, dy + 42, c2, C_TEXT_DIM);
     } else {
@@ -1565,13 +1702,15 @@ static void draw_taskbar(void) {
         if (!wins[i].shown) {
             continue;
         }
-        int active = (order[NWIN - 1] == i);
+        int active = (focused_win() == i);
         int ww = 118;
         if (active) {
             round_fill(bx, y + 8, ww, 32, 8, 0x1B3157);
             fill_rect(bx + 28, y + 40, ww - 56, 3, C_ACCENT);
         } else if (g_start_hover == 10 + i) {
             round_fill(bx, y + 8, ww, 32, 8, 0x152441);
+        } else if (wins[i].min) {
+            round_fill(bx, y + 8, ww, 32, 8, 0x101B2E);
         }
         char shortt[16];
         int nch = 0, ncp = 0;
@@ -1627,9 +1766,33 @@ static void draw_startmenu(void) {
         if (g_start_hover == 1 + i) {
             round_fill(x + 6, iy, MENU_W - 12, MENU_ITEM - 2, 7, 0x1B3157);
         }
-        unsigned dot = (i == 3) ? C_YELLOW : (i == 4 ? C_RED : C_ACCENT);
+        unsigned dot = (i == 4) ? C_YELLOW : (i == 5 ? C_RED : C_ACCENT);
         round_fill(x + 18, iy + 13, 8, 8, 4, dot);
-        draw_text(x + 38, iy + 9, menu_label[i], (i >= 3) ? 0xE7C9C5u : 0xDCE7F7);
+        draw_text(x + 38, iy + 9, menu_label[i], (i >= 4) ? 0xE7C9C5u : 0xDCE7F7);
+    }
+}
+
+/* 桌面右键菜单：现代系统右键空白处都会有的那一套 */
+static void draw_ctxmenu(void) {
+    if (!g_ctx) {
+        return;
+    }
+    int x = g_ctx_x, y = g_ctx_y;
+    shadow(x, y, CTX_W, CTX_H, 10);
+    round_fill(x, y, CTX_W, CTX_H, 10, C_PANEL_2);
+    fill_rect(x + 10, y, CTX_W - 20, 1, 0x2E4A72);
+    fill_rect(x + 10, y + CTX_H - 1, CTX_W - 20, 1, 0x2E4A72);
+    for (int i = 0; i < CTX_N; i++) {
+        int iy = y + 7 + i * 34;
+        if (g_ctx_hover == i) {
+            round_fill(x + 5, iy, CTX_W - 10, 32, 7, 0x1B3157);
+        }
+        if (i == 3) {
+            fill_rect(x + 10, iy + 6, CTX_W - 20, 1, C_LINE);
+        }
+        unsigned dot = (i == 3) ? C_TEXT_DIM : C_ACCENT;
+        round_fill(x + 18, iy + 12, 7, 7, 4, dot);
+        draw_text(x + 36, iy + 8, ctx_label[i], 0xDCE7F7);
     }
 }
 
@@ -1672,10 +1835,10 @@ static void render(void) {
     }
     for (int k = 0; k < NWIN; k++) {
         int i = order[k];
-        if (!wins[i].shown) {
+        if (!wins[i].shown || wins[i].min) {
             continue;
         }
-        draw_window_frame(&wins[i], order[NWIN - 1] == i);
+        draw_window_frame(&wins[i], focused_win() == i);
         if (i == WIN_TERM) {
             draw_terminal(&wins[i]);
         } else if (wins[i].kind == 2) {
@@ -1687,6 +1850,7 @@ static void render(void) {
     draw_topbar();
     draw_taskbar();
     draw_startmenu();
+    draw_ctxmenu();
     draw_cursor();
     blit();
 }
@@ -1695,14 +1859,38 @@ static void render(void) {
 
 static void open_term(void) {
     wins[WIN_TERM].shown = 1;
+    wins[WIN_TERM].min = 0;
     raise_win(WIN_TERM);
     g_menu = 0;
 }
 
 static void open_sys(void) {
     wins[WIN_SYS].shown = 1;
+    wins[WIN_SYS].min = 0;
     raise_win(WIN_SYS);
     g_menu = 0;
+}
+
+/* b26：最大化 / 还原 */
+static void toggle_max(int i) {
+    struct win *w = &wins[i];
+    if (!w->maxed) {
+        w->rx = w->x;
+        w->ry = w->y;
+        w->rw = w->w;
+        w->rh = w->h;
+        w->x = 6;
+        w->y = TB + 6;
+        w->w = W - 12;
+        w->h = H - TASKBAR - TB - 12;
+        w->maxed = 1;
+    } else {
+        w->x = w->rx;
+        w->y = w->ry;
+        w->w = w->rw;
+        w->h = w->rh;
+        w->maxed = 0;
+    }
 }
 
 static void menu_pick(int i) {
@@ -1712,17 +1900,20 @@ static void menu_pick(int i) {
         open_term();
         break;
     case 1:
-        open_sys();
-        break;
-    case 2:
         open_term();
         term_clear();
         cmd_ls();
         break;
+    case 2:
+        open_sys();
+        break;
     case 3:
-        sys_power(1);
+        app_launch(WIN_APP1, "demo.qe", "演示程序");
         break;
     case 4:
+        sys_power(1);
+        break;
+    case 5:
         sys_power(0);
         break;
     default:
@@ -1730,10 +1921,43 @@ static void menu_pick(int i) {
     }
 }
 
+static void ctx_pick(int i) {
+    g_ctx = 0;
+    switch (i) {
+    case 0:
+        open_term();
+        break;
+    case 1:
+        open_term();
+        term_clear();
+        cmd_ls();
+        break;
+    case 2:
+        open_sys();
+        break;
+    default:
+        break; /* 刷新桌面：本来每帧都在重画 */
+    }
+}
+
 static void handle_click(int x, int y) {
     int my = H - TASKBAR;
     int mh = 44 + MENU_N * MENU_ITEM + 10;
     int mx = 12, mty = my - mh - 6;
+
+    /* 桌面右键菜单优先：点在菜单里就选，点在外面就关掉 */
+    if (g_ctx) {
+        if (x >= g_ctx_x && x < g_ctx_x + CTX_W && y >= g_ctx_y && y < g_ctx_y + CTX_H) {
+            int iy = y - g_ctx_y - 7;
+            int idx = iy / 34;
+            if (iy >= 0 && idx >= 0 && idx < CTX_N) {
+                ctx_pick(idx);
+            }
+            return;
+        }
+        g_ctx = 0;
+    }
+
 
     /* 开始菜单优先 */
     if (g_menu) {
@@ -1759,7 +1983,13 @@ static void handle_click(int x, int y) {
                 continue;
             }
             if (x >= bx && x < bx + 118) {
-                raise_win(i);
+                /* 已在前台 → 最小化；否则还原并抬到最上面 */
+                if (focused_win() == i && !wins[i].min) {
+                    wins[i].min = 1;
+                } else {
+                    wins[i].min = 0;
+                    raise_win(i);
+                }
                 return;
             }
             bx += 126;
@@ -1806,34 +2036,103 @@ static void handle_click(int x, int y) {
         if (hit_title(w, x, y)) {
             raise_win(i);
             int bx = w->x + w->w - 26;
-            if (x >= bx - 4 && x <= bx + 14 && y >= w->y + 8 && y <= w->y + 30) {
-                if (w->kind == 2 && w->tid >= 0) {
-                    sys_kill(w->tid, 9);
-                    w->tid = -1;
+            /* 三个圆钮：绿(最小化) 黄(最大化/还原) 红(关闭) */
+            if (x >= bx - 40 && x <= bx + 14 && y >= w->y + 8 && y <= w->y + 30) {
+                if (x >= bx - 4) {
+                    if (w->kind == 2 && w->tid >= 0) {
+                        sys_kill(w->tid, 9);
+                        w->tid = -1;
+                    }
+                    if (w->kind == 2 && w->tty >= 0) {
+                        sys_close(w->tty);
+                        w->tty = -1;
+                    }
+                    w->shown = 0;
+                    w->maxed = 0;
+                } else if (x >= bx - 22) {
+                    toggle_max(i);
+                } else {
+                    w->min = 1; /* 最小化：形状留着，任务栏点回来还是原样 */
                 }
-                if (w->kind == 2 && w->tty >= 0) {
-                    sys_close(w->tty);
-                    w->tty = -1;
-                }
-                w->shown = 0;
                 return;
             }
             g_drag = i + 1;
             drag_dx = x - w->x;
             drag_dy = y - w->y;
+            /* 同一个窗口、同一个位置连点两下标题栏 = 最大化 / 还原 */
+            if (g_ldt_win == i && (x - g_ldt_x) < 4 && (g_ldt_x - x) < 4 &&
+                (y - g_ldt_y) < 4 && (g_ldt_y - y) < 4) {
+                g_ldt_win = -1;
+                g_drag = 0;
+                toggle_max(i);
+                return;
+            }
+            g_ldt_win = i;
+            g_ldt_x = x;
+            g_ldt_y = y;
             return;
         }
         if (hit_body(w, x, y)) {
+            /* 右下角 18x18 是缩放手柄 */
+            if (x >= w->x + w->w - 18 && y >= w->y + w->h - 18) {
+                raise_win(i);
+                g_rsz = i + 1;
+                rsz_dx = w->w - (x - w->x);
+                rsz_dy = w->h - (y - w->y);
+                return;
+            }
             raise_win(i);
             return;
         }
     }
 }
 
+/* 右键：桌面空白弹菜单，窗口上就是"抬到最前" */
+static void handle_right(int x, int y) {
+    g_menu = 0;
+    if (y >= H - TASKBAR) {
+        g_ctx = 0;
+        return;
+    }
+    for (int k = NWIN - 1; k >= 0; k--) {
+        int i = order[k];
+        if (hit_body(&wins[i], x, y)) {
+            raise_win(i);
+            g_ctx = 0;
+            return;
+        }
+    }
+    int ox = x, oy = y;
+    if (ox + CTX_W > W - 4) {
+        ox = W - 4 - CTX_W;
+    }
+    if (oy + CTX_H > H - TASKBAR - 4) {
+        oy = H - TASKBAR - 4 - CTX_H;
+    }
+    if (ox < 4) {
+        ox = 4;
+    }
+    if (oy < TB + 4) {
+        oy = TB + 4;
+    }
+    g_ctx_x = ox;
+    g_ctx_y = oy;
+    g_ctx = 1;
+}
+
 static void update_hover(void) {
     int my = H - TASKBAR;
     g_hover_icon = -1;
     g_start_hover = -1;
+    g_ctx_hover = -1;
+    if (g_ctx && cx >= g_ctx_x && cx < g_ctx_x + CTX_W && cy >= g_ctx_y &&
+        cy < g_ctx_y + CTX_H) {
+        int iy = cy - g_ctx_y - 7;
+        int idx = iy / 34;
+        if (iy >= 0 && idx >= 0 && idx < CTX_N) {
+            g_ctx_hover = idx;
+        }
+    }
     for (int i = 0; i < ICON_N; i++) {
         int ix = ICON_X, iy = ICON_Y0 + i * ICON_DY;
         if (cx >= ix - 8 && cx < ix + ICON_S && cy >= iy - 8 && cy < iy + ICON_S + 24) {
@@ -1916,7 +2215,7 @@ int main(void) {
     wins[WIN_SYS].x = W - 372;
     wins[WIN_SYS].y = TB + 40;
     wins[WIN_SYS].w = 356;
-    wins[WIN_SYS].h = 252;
+    wins[WIN_SYS].h = 340; /* b26：多加了屏幕/运行/任务三行 */
     {
         const char *t = "系统信息";
         int i = 0;
@@ -2095,6 +2394,10 @@ int main(void) {
             handle_click(cx, cy);
             changed = 1;
         }
+        if ((cbtn & 6) && !(prev_btn & 6)) {
+            handle_right(cx, cy);
+            changed = 1;
+        }
         if (g_drag && (cbtn & 1)) {
             struct win *w = &wins[g_drag - 1];
             w->x = cx - drag_dx;
@@ -2113,14 +2416,36 @@ int main(void) {
             }
             changed = 1;
         }
+        if (g_rsz && (cbtn & 1)) {
+            struct win *w = &wins[g_rsz - 1];
+            int nw = (cx - w->x) + rsz_dx;
+            int nh = (cy - w->y) + rsz_dy;
+            if (nw < 260) {
+                nw = 260;
+            }
+            if (nh < 160) {
+                nh = 160;
+            }
+            if (w->x + nw > W - 4) {
+                nw = W - 4 - w->x;
+            }
+            if (w->y + nh > H - TASKBAR - 4) {
+                nh = H - TASKBAR - 4 - w->y;
+            }
+            w->w = nw;
+            w->h = nh;
+            w->maxed = 0;
+            changed = 1;
+        }
         if (!(cbtn & 1)) {
             g_drag = 0;
+            g_rsz = 0;
         }
         prev_btn = cbtn;
 
-        int hov_icon = g_hover_icon, hov_start = g_start_hover;
+        int hov_icon = g_hover_icon, hov_start = g_start_hover, hov_ctx = g_ctx_hover;
         update_hover();
-        if (hov_icon != g_hover_icon || hov_start != g_start_hover) {
+        if (hov_icon != g_hover_icon || hov_start != g_start_hover || hov_ctx != g_ctx_hover) {
             changed = 1;
         }
 
@@ -2129,6 +2454,7 @@ int main(void) {
         if (now != last_clock) {
             last_clock = now;
             g_clock = (unsigned)now;
+            changed = 1; /* 时钟走一格就得重画，不然顶栏时间停在开机那一刻 */
         }
 
         if (changed || dirty) {

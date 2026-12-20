@@ -404,6 +404,14 @@ static int mount_mod(void) {
     }
     g_backend = 2;
     g_sectors = g_sb.total_sectors;
+    {
+        const char *m = "QFS RAMDISK (ISO)";
+        int i = 0;
+        for (; m[i] && i < 40; i++) {
+            g_model[i] = m[i];
+        }
+        g_model[i] = 0;
+    }
     return 0;
 }
 
@@ -716,10 +724,20 @@ static void serve_kernel(struct fsreq *q) {
     r.status = 0;
 
     if (q->op == FS_OP_INFO) {
-        if (q->flags && q->len) { /* 第一次 INFO 顺带把内存盘长度带过来 */
+        /* b26 修：内核发 INFO 时根本不填 flags（fs_call2 没这个参数），
+           以前靠 q->flags 判断，于是内存盘这条路从来没被走到过——
+           QEMU 有 ATA 盘遮着看不出来，VMware 里就变成"文件 0 个"。
+           现在只认长度：>=512 字节就当作内核把整块 qfs.img 递过来了。 */
+        if (q->len >= 512) {
             g_mod_len = q->len;
-            if (!g_backend && mount_mod() != 0) {
-                printf("[fsd] ramdisk image rejected\n");
+            if (!g_backend) {
+                int mrc = mount_mod();
+                if (mrc != 0) {
+                    printf("[fsd] ramdisk image rejected (rc=%d)\n", mrc);
+                } else {
+                    printf("[fsd] ramdisk mounted: %d files, %d sectors\n",
+                           (int)g_sb.file_count, (int)g_sectors);
+                }
             }
         }
         if (!g_backend) {
