@@ -80,6 +80,24 @@ static int start_wm(void) {
     return 0;
 }
 
+/* 同一套内核，两副面孔：DESKTOP=1 编出来是 wm 优先，否则 kshell 优先。
+ * 界面挂了两边都自动重拉，内核自己不带 UI。 */
+static int start_ui(void) {
+#if QK_DESKTOP_FIRST
+    if (start_wm() == 0) {
+        kprintf("[init] desktop edition: wm.qe owns the screen\n");
+        return 0;
+    }
+    return start_shell();
+#else
+    if (start_shell() == 0) {
+        kprintf("[init] console edition: kshell.qe owns the screen\n");
+        return 0;
+    }
+    return start_wm();
+#endif
+}
+
 void init_task(void) {
     kprintf("[init] ramdisk %lu KiB -> fsd.qe\n", (unsigned long)(g_ramdisk_len / 1024));
     if (fs_service_start(g_ramdisk, g_ramdisk_len) == 0) {
@@ -96,9 +114,7 @@ void init_task(void) {
     g_msd_tid = blob_task("moused.qe", mouse_pipe(), 3);
     kprintf("[init] moused.qe -> task %d\n", g_msd_tid);
 
-    if (start_shell() == 0) {
-        kprintf("[init] console edition: kshell.qe owns the screen\n");
-    } else if (start_wm() != 0) {
+    if (start_ui() != 0) {
         /* 界面拉不起来也不能崩，内核自己活着等下一次 */
         kprintf("[init] no interface, kernel keeps running headless\n");
     }
@@ -109,9 +125,7 @@ void init_task(void) {
                 kprintf("[init] wm.qe is gone, bringing the interface back\n");
                 sched_sleep(200);
             }
-            if (start_shell() != 0) {
-                start_wm();
-            }
+            start_ui();
         }
         if (dead(g_kbd_tid)) {
             g_kbd_tid = blob_task("kbdsvc.qe", keyboard_pipe(), 3);
