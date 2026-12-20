@@ -912,6 +912,12 @@ static void cmd_run(const char *rest) {
         }
     }
     if (total <= 0) {
+        long n = sys_blob(nm, g_img, (unsigned)sizeof(g_img));
+        if (n > 0) {
+            total = (int)n;
+        }
+    }
+    if (total <= 0) {
         term_out("读不到这个镜像", term_cols() * FONT_W);
         return;
     }
@@ -1091,6 +1097,14 @@ static long app_launch(int slot, const char *imgname, const char *title) {
         total += n;
         if (n < 2000) {
             break;
+        }
+    }
+    if (total <= 0) {
+        /* 盘读不到（比如这台机器只有 SATA/AHCI，没有 legacy ATA）：
+           直接问内核要内嵌的那份映像，双击照样能开 */
+        long n = sys_blob(imgname, g_img, (unsigned)sizeof(g_img));
+        if (n > 0) {
+            total = (int)n;
         }
     }
     if (total <= 0) {

@@ -569,6 +569,32 @@ void syscall_dispatch(struct regs *r) {
         r->rax = (uint64_t)(int64_t)-11; /* EAGAIN：醒来重试 */
         return;
     }
+    case 44: { /* blob(name, buf, max)：把内核里内嵌的程序映像抄给用户，返回字节数
+                 * 盘不可用（AHCI 没驱动、光盘只读就别指望）时，外壳靠它照样双击启动程序 */
+        char name[40];
+        if (user_str(r->rdi, name, sizeof(name)) <= 0) {
+            r->rax = (uint64_t)(int64_t)-1;
+            return;
+        }
+        uint64_t len = 0;
+        const struct kblob *b = kblob_find(name, &len);
+        if (!b || len == 0) {
+            r->rax = (uint64_t)(int64_t)-2; /* ENOENT */
+            return;
+        }
+        if (len > (uint64_t)r->rdx) {
+            r->rax = (uint64_t)(int64_t)-27; /* EFBIG */
+            return;
+        }
+        uint64_t pml4 = sched_cr3((int)sched_current());
+        if (!pml4 || vmm_copy_to_user(pml4, r->rsi, b->start, (uint32_t)len) < 0) {
+            r->rax = (uint64_t)(int64_t)-14;
+            return;
+        }
+        r->rax = len;
+        return;
+    }
+
     case 25: { /* setprio(tid, prio)：tid<=0 就是自己；动别人要管理能力 */
         int me = sched_current();
         int tid = (int)r->rdi;

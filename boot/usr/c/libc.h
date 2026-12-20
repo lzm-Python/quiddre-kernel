@@ -29,6 +29,7 @@ long sys_tasks(char *buf, int max);
 long sys_fs_key(void);
 long sys_readdir(char *buf, int max);
 long sys_spawn_image(const void *img, unsigned len, const char *args);
+long sys_blob(const char *name, void *buf, unsigned max);
 long sys_wait(int tid, int *code);
 long sys_wait_nb(int tid, int *code);
 long sys_setprio(int tid, int prio);

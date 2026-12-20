@@ -55,6 +55,7 @@ long sys_display(void *info) { return sc6(21, (long)info, 0, 0); }
 long sys_tasks(char *buf, int max) { return sc6(22, (long)buf, max, 0); }
 long sys_readdir(char *buf, int max) { return sc6(43, (long)buf, (long)max, 0); }
 long sys_spawn_image(const void *img, unsigned len, const char *args) { return sc6(23, (long)img, len, (long)args); }
+long sys_blob(const char *name, void *buf, unsigned max) { return sc6(44, (long)name, (long)buf, (long)max); }
 long sys_wait(int tid, int *code) { return sc6(24, tid, (long)code, 0); }
 long sys_wait_nb(int tid, int *code) { return sc6(24, tid, (long)code, 1); } /* 没有就立刻回 -11 */
 long sys_setprio(int tid, int prio) { return sc6(25, tid, prio, 0); } /* tid<=0 表示自己 */

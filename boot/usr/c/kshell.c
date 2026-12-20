@@ -535,6 +535,12 @@ static void cmd_run(const char *rest) {
         }
     }
     if (total <= 0) {
+        long n = sys_blob(nm, g_img, (unsigned)sizeof(g_img));
+        if (n > 0) {
+            total = (int)n;
+        }
+    }
+    if (total <= 0) {
         outln("run: cannot read image");
         return;
     }
