@@ -10,6 +10,13 @@ static uint32_t cfg_read(uint8_t bus, uint8_t slot, uint8_t func, uint8_t off) {
     return inl(0xCFC);
 }
 
+static void cfg_write32(uint8_t bus, uint8_t slot, uint8_t func, uint8_t off, uint32_t v) {
+    uint32_t addr = 0x80000000u | ((uint32_t)bus << 16) | ((uint32_t)slot << 11) |
+                    ((uint32_t)func << 8) | (off & 0xFC);
+    outl(0xCF8, addr);
+    outl(0xCFC, v);
+}
+
 static int append(char *buf, int max, int n, const char *s) {
     for (int i = 0; s[i] && n < max - 1; i++) {
         buf[n++] = s[i];
@@ -68,4 +75,47 @@ int pci_scan(char *buf, int max) {
         }
     }
     return n;
+}
+
+/* 第十九批：找 AHCI 控制器（class 01 / subclass 06 / progIF 01） */
+uint64_t pci_find_ahci(uint32_t *ports_out) {
+    if (ports_out) {
+        *ports_out = 0;
+    }
+    for (int bus = 0; bus < 8; bus++) {
+        for (int slot = 0; slot < 32; slot++) {
+            for (int func = 0; func < 8; func++) {
+                uint32_t v = cfg_read((uint8_t)bus, (uint8_t)slot, (uint8_t)func, 0);
+                if ((v & 0xFFFF) == 0xFFFF) {
+                    if (func == 0) {
+                        break;
+                    }
+                    continue;
+                }
+                uint32_t cls = cfg_read((uint8_t)bus, (uint8_t)slot, (uint8_t)func, 8);
+                uint32_t klass = (cls >> 24) & 0xFF;
+                uint32_t sub = (cls >> 16) & 0xFF;
+                uint32_t prog = (cls >> 8) & 0xFF;
+                if (klass == 0x01 && sub == 0x06 && prog == 0x01) {
+                    /* BAR5 = ABAR，64 位 */
+                    uint32_t lo = cfg_read((uint8_t)bus, (uint8_t)slot, (uint8_t)func, 0x24);
+                    uint32_t hi = cfg_read((uint8_t)bus, (uint8_t)slot, (uint8_t)func, 0x28);
+                    uint64_t abar = (uint64_t)(lo & 0xFFFFFFF0u) | ((uint64_t)hi << 32);
+                    /* 关键：打开 Memory Space + Bus Master，否则 DMA 取不到命令表 */
+                    uint32_t cmd = cfg_read((uint8_t)bus, (uint8_t)slot, (uint8_t)func, 0x04);
+                    kprintf("[pci] ahci cmd_reg=%x", cmd & 0xFFFFu);
+                    if ((cmd & 0x6u) != 0x6u) {
+                        cfg_write32((uint8_t)bus, (uint8_t)slot, (uint8_t)func, 0x04, cmd | 0x6u);
+                        cmd = cfg_read((uint8_t)bus, (uint8_t)slot, (uint8_t)func, 0x04);
+                        kprintf("[pci] ahci cmd_reg now=%x", cmd & 0xFFFFu);
+                    }
+                    return abar;
+                }
+                if (func == 0 && ((cfg_read((uint8_t)bus, (uint8_t)slot, 0, 0x0C) >> 16) & 0x80) == 0) {
+                    break;
+                }
+            }
+        }
+    }
+    return 0;
 }

@@ -49,6 +49,7 @@ int sys_setuid(int uid);
 int sys_thread(void (*entry)(void *), void *stack_top, void *arg);
 int sys_kill(int tid, int sig);
 unsigned long sys_clock(void);
+long sys_ahci(void *buf);
 
 int printf(const char *fmt, ...);
 int puts(const char *s);

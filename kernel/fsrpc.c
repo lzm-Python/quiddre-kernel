@@ -53,6 +53,14 @@ extern char _binary_fsd_qe_start[];
 extern char _binary_fsd_qe_end[];
 
 static uint64_t g_win[FS_WIN_PGS];
+
+/* 第十九批：AHCI 交给 ring3 的窗口与 DMA 区 */
+#define AHCI_ABAR_VA 0x7000000ull
+#define AHCI_DMA_VA  0x7100000ull
+#define AHCI_DMA_PGS 6
+static struct ahci_share g_ahci;
+static uint64_t g_ahci_dma[AHCI_DMA_PGS];
+
 static struct pipe *g_req;
 static struct pipe *g_rep;
 static int g_ready;
@@ -218,6 +226,50 @@ static int fs_map_window(uint64_t pml4, uint64_t va) {
     return 0;
 }
 
+static void fs_map_ahci(uint64_t pml4) {
+    g_ahci.abar_va = 0;
+    kprintf("[fs] probe: scanning pci for AHCI\n");
+    uint32_t ports = 0;
+    uint64_t abar = pci_find_ahci(&ports);
+    if (!abar) {
+        kprintf("[fs] no AHCI controller, staying on PIO\n");
+        return;
+    }
+    /* 寄存器窗口：8 KiB，两页，用户可见、关缓存 */
+    uint64_t start = abar & ~0xFFFull;
+    for (int i = 0; i < 2; i++) {
+        vmm_map_user_flags(pml4, AHCI_ABAR_VA + (uint64_t)i * 4096, start + (uint64_t)i * 4096,
+                           VMM_UP_RW | VMM_UP_NX | VMM_UP_PCD);
+    }
+    /* DMA 区：命令列表 / FIS / 命令表 / 4 页数据 */
+    for (int i = 0; i < AHCI_DMA_PGS; i++) {
+        uint64_t pg = pmm_alloc_page();
+        if (!pg) {
+            kprintf("[fs] no memory for AHCI DMA area\n");
+            return;
+        }
+        g_ahci_dma[i] = pg;
+        for (int k = 0; k < 1024; k++) {
+            ((uint8_t *)(pg + hhdm_offset()))[k] = 0;
+        }
+        vmm_map_user_flags(pml4, AHCI_DMA_VA + (uint64_t)i * 4096, pg,
+                           VMM_UP_RW | VMM_UP_NX | VMM_UP_PCD);
+    }
+    g_ahci.abar_va = (uint32_t)AHCI_ABAR_VA;
+    g_ahci.clb_phys = (uint32_t)g_ahci_dma[0];
+    g_ahci.fis_phys = (uint32_t)g_ahci_dma[1];
+    g_ahci.cmdtbl_phys = (uint32_t)(g_ahci_dma[1] + 256);
+    for (int i = 0; i < 4; i++) {
+        g_ahci.data_phys[i] = (uint32_t)g_ahci_dma[2 + i];
+    }
+    g_ahci.data_va = (uint32_t)(AHCI_DMA_VA + 2 * 4096);
+    g_ahci.ports = ports;
+    g_ahci.version = 0;
+    kprintf("[fs] AHCI at %p -> %p, dma %p\n", (void *)abar, (void *)AHCI_ABAR_VA, (void *)AHCI_DMA_VA);
+}
+
+const struct ahci_share *fs_ahci_share(void) { return &g_ahci; }
+
 int fs_service_start(const void *ramdisk, uint64_t ramdisk_len) {
     uint64_t blob_len = (uint64_t)(_binary_fsd_qe_end - _binary_fsd_qe_start);
     if (blob_len < 64) {
@@ -237,6 +289,7 @@ int fs_service_start(const void *ramdisk, uint64_t ramdisk_len) {
         kprintf("[fs] cannot load fsd.qe\n");
         return -1;
     }
+    fs_map_ahci(pml4);
     if (fs_map_window(pml4, FS_WIN_VA) != 0) {
         kprintf("[fs] no memory for the window\n");
         return -1;

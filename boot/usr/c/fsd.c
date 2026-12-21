@@ -210,7 +210,305 @@ static int ata_write512(unsigned int lba) {
     return 0;
 }
 
+
+/* ---------------- AHCI：VMware/新机器上的真盘 ---------------- */
+/* 内核把寄存器窗口映射到 0x7000000、DMA 区到 0x7100000，物理地址通过 sys_ahci 交下来。
+ * 结构必须和 kernel/k.h 的 struct ahci_share 一致。 */
+struct ahci_share {
+    unsigned int abar_va;
+    unsigned int clb_phys;
+    unsigned int fis_phys;
+    unsigned int cmdtbl_phys;
+    unsigned int data_phys[4];
+    unsigned int data_va;
+    unsigned int ports;
+    unsigned int version;
+};
+
+#define AHCI_GHC 0x04
+#define AHCI_PI  0x0C
+#define AHCI_VS  0x10
+#define AHCI_P   0x100
+
+#define AHCI_VA_CLB  ((volatile unsigned int *)0x7100000)
+#define AHCI_VA_FIS  ((volatile unsigned char *)0x7101000)
+#define AHCI_VA_TBL  ((volatile unsigned char *)0x7101100)
+#define AHCI_VA_DATA ((unsigned char *)0x7102000)
+
+static int g_ahci_port = -1;
+static volatile unsigned int *g_ab;
+static unsigned int g_cmdtbl_pa;
+static unsigned int g_data_pa[4];
+
+static unsigned int ahci_r(unsigned int off) { return g_ab[off / 4]; }
+static void ahci_w(unsigned int off, unsigned int v) {
+    g_ab[off / 4] = v;
+    __asm__ volatile("mfence" ::: "memory");
+}
+
+/* 发一条 ATA 命令：nsec 扇区，write 0/1，数据在 0x7102000 起的 16 KiB 里 */
+static int ahci_issue(unsigned int lba, unsigned int nsec, int write, int is_identify) {
+    if (g_ahci_port < 0) {
+        return -1;
+    }
+    unsigned int base = AHCI_P * (unsigned int)(g_ahci_port + 1);
+    if (ahci_r(base + 0x38) & 1u) {
+        return -2; /* 上一单还没落地 */
+    }
+    {
+        unsigned int tfd = ahci_r(base + 0x20);
+        if (tfd & 0x21u) {
+            ahci_w(base + 0x20, tfd & 0x21u); /* ERR/DF 写 1 清 */
+        }
+    }
+    for (int i = 0; i < 256; i++) {
+        AHCI_VA_FIS[i] = 0;
+    }
+    /* cf 与 tb 是同一块内存（命令表）。以前先写 cf 再清 tb，会把 FIS 抹成全 0，
+       HBA 收到空 FIS 直接 ABRT 且 CI 不清。这里只保留一份指针。 */
+    volatile unsigned char *cf = (volatile unsigned char *)(unsigned long)0x7101100;
+    for (int i = 0; i < 256; i++) {
+        cf[i] = 0;
+    }
+    cf[0] = 0x27;   /* FIS: host to device */
+    cf[1] = 0x80;   /* command */
+    if (is_identify) {
+        cf[2] = 0xEC;
+        cf[12] = 0;
+        cf[13] = 0;
+    } else {
+        cf[2] = write ? 0x35 : 0x25; /* WRITE/READ DMA EXT */
+        cf[4] = (unsigned char)(lba & 0xFF);
+        cf[5] = (unsigned char)((lba >> 8) & 0xFF);
+        cf[6] = (unsigned char)((lba >> 16) & 0xFF);
+        cf[8] = (unsigned char)((lba >> 24) & 0xFF);
+        cf[9] = (unsigned char)((lba >> 32) & 0xFF);
+        cf[10] = (unsigned char)((lba >> 40) & 0xFF);
+        cf[12] = (unsigned char)(nsec & 0xFF);
+        cf[13] = (unsigned char)((nsec >> 8) & 0xFF);
+    }
+    cf[7] = 0xE0; /* FLUSH 用 0xE0 唯一成功，统一之 */
+
+    /* 命令表布局：CFIS 在 0x00，ACMD 在 0x40，PRDT 在 0x80。cf 即 FIS 区本身，无需复制 */
+    unsigned int bytes = is_identify ? 512u : nsec * 512u;
+    unsigned int off = 0;
+    int idx = 0;
+    while (off < bytes && idx < 4) {
+        unsigned int chunk = bytes - off;
+        if (chunk > 4096u) {
+            chunk = 4096u;
+        }
+        volatile unsigned int *pr = (volatile unsigned int *)((unsigned long)0x7101100 + 0x80 + idx * 16);
+        pr[0] = g_data_pa[idx];
+        pr[1] = 0;
+        pr[2] = 0;
+        pr[3] = chunk - 1;
+        off += chunk;
+        idx++;
+    }
+
+    /* 命令头 */
+    /* 命令头：CFL/W 和 PRDTL 都在第一个 DWORD 里，PRDTL 占高 16 位 */
+    AHCI_VA_CLB[0] = 5u | (write && !is_identify ? (1u << 6) : 0u) | ((unsigned int)idx << 16);
+    AHCI_VA_CLB[1] = 0;                       /* PRDBC，由控制器回填 */
+    AHCI_VA_CLB[2] = g_cmdtbl_pa;             /* CTBA */
+    AHCI_VA_CLB[3] = 0;                       /* CTBAU */
+    __asm__ volatile("mfence" ::: "memory");
+    for (int i = 0; i < 2000000; i++) {
+        if ((ahci_r(base + 0x20) & 0x80u) == 0) {
+            break;
+        }
+    }
+    ahci_w(base + 0x38, 1u); /* CI slot 0 */
+
+    for (int i = 0; i < 3000000; i++) {
+        if ((ahci_r(base + 0x38) & 1u) == 0) {
+            break;
+        }
+        if (ahci_r(base + 0x20) & 0x01u) {
+            return -3;
+        }
+        if (i > 2990000) {
+            return -4;
+        }
+    }
+    {
+        printf("[fsd] done tfd=%x ci=%x prdbc=%x hdr=%x/%x prdt=%x:%x:%x\n",
+               ahci_r(base + 0x20), ahci_r(base + 0x38), AHCI_VA_CLB[1],
+               AHCI_VA_CLB[0], AHCI_VA_CLB[2],
+               *(volatile unsigned int *)((unsigned long)0x7101100 + 0x80),
+               *(volatile unsigned int *)((unsigned long)0x7101100 + 0x8C),
+               *(volatile unsigned int *)((unsigned long)0x7101100 + 0x90));
+    }
+    if (ahci_r(base + 0x20) & 0x01u) {
+        return -5; /* ERR */
+    }
+    return 0;
+}
+
+static int ahci_init(void) {
+    struct ahci_share sh;
+    long r = sys_ahci(&sh);
+    if (r < 0 || sh.abar_va == 0) {
+        return 0;
+    }
+    g_ab = (volatile unsigned int *)(unsigned long)sh.abar_va;
+    g_cmdtbl_pa = sh.cmdtbl_phys;
+    for (int i = 0; i < 4; i++) {
+        g_data_pa[i] = sh.data_phys[i];
+    }
+    printf("[fsd] ahci share r=%d abar=%x clb=%x tbl=%x data0=%x\n",
+           (int)r, sh.abar_va, sh.clb_phys, sh.cmdtbl_phys, sh.data_phys[0]);
+    /* 先做一次完整 HBA 复位，清掉固件残留命令状态，再开 AE */
+    ahci_w(AHCI_GHC, ahci_r(AHCI_GHC) | 1u);
+    for (int i = 0; i < 50000000 && (ahci_r(AHCI_GHC) & 1u); i++) {
+    }
+    ahci_w(AHCI_GHC, 0x80000000u);
+    for (int i = 0; i < 1000000 && !(ahci_r(AHCI_GHC) & 0x80000000u); i++) {
+    }
+    printf("[fsd] ghc=%x ae=%d pi_after=%x\n", ahci_r(AHCI_GHC),
+           (int)((ahci_r(AHCI_GHC) >> 31) & 1), ahci_r(AHCI_PI));
+    unsigned int pi = ahci_r(AHCI_PI);
+    printf("[fsd] ahci cap=%x pi=%x vs=%x\n", ahci_r(0), pi, ahci_r(AHCI_VS));
+    int port = -1;
+    for (int p = 0; p < 32; p++) {
+        if (!(pi & (1u << p))) {
+            continue;
+        }
+        unsigned int ssts = ahci_r(AHCI_P * (p + 1) + 0x28);
+        printf("[fsd] p%d ssts=%x sig=%x\n", p, ssts, ahci_r(AHCI_P * (p + 1) + 0x24));
+        if ((ssts & 0x0F) == 3) {
+            port = p;
+            break;
+        }
+    }
+    if (port < 0) {
+        return 0;
+    }
+    unsigned int base = AHCI_P * (unsigned int)(port + 1);
+    ahci_w(base + 0x18, ahci_r(base + 0x18) & ~0x11u);
+    for (int i = 0; i < 1000000 && (ahci_r(base + 0x18) & 0xC000u); i++) {
+    }
+    ahci_w(base + 0x00, sh.clb_phys);
+    ahci_w(base + 0x04, 0);
+    ahci_w(base + 0x08, sh.fis_phys);
+    ahci_w(base + 0x0C, 0);
+    ahci_w(base + 0x10, 0xFFFFFFFFu);
+    ahci_w(base + 0x30, 0xFFFFFFFFu); /* PxSERR 写 1 清 */
+    ahci_w(base + 0x14, 0);
+    /* 先做一次 COMRESET，让端口从干净状态起步 */
+    ahci_w(base + 0x2C, 0x301u);           /* DET=1，IPM=3 */
+    for (volatile int d = 0; d < 200000; d++) {
+    }
+    ahci_w(base + 0x2C, 0x300u);           /* DET=0，开始协商 */
+    for (int i = 0; i < 2000000; i++) {
+        if ((ahci_r(base + 0x28) & 0x0F) == 3) {
+            break;
+        }
+    }
+    printf("[fsd] comreset ssts=%x serr=%x tfd=%x\n", ahci_r(base + 0x28),
+           ahci_r(base + 0x30), ahci_r(base + 0x20));
+    /* 关键：把 ICC(bit16-19) 清 0 强制 Active，否则端口停在 Slumber，命令永不执行 */
+    ahci_w(base + 0x18, ahci_r(base + 0x18) & ~0xF001Fu);
+    for (volatile int d = 0; d < 50000; d++) {
+    }
+    printf("[fsd] icc_clear cmd=%x\n", ahci_r(base + 0x18));
+    /* 规范顺序：先 FRE=1 并等 FR 置起，再 ST=1 并等 CR 置起 */
+    /* 清命令列表（CLO=1）等它自清，避免 HBA 卡在残留 slot */
+    ahci_w(base + 0x18, ahci_r(base + 0x18) | 0x08u);
+    for (int i = 0; i < 1000000 && (ahci_r(base + 0x18) & 0x08u); i++) {
+    }
+    printf("[fsd] ccs=%d cmd=%x\n", (int)((ahci_r(base + 0x18) >> 8) & 0x1F),
+           ahci_r(base + 0x18));
+    ahci_w(base + 0x18, (ahci_r(base + 0x18) & ~(0x07u | 0xF0000u)) | 0x10u);
+    for (int i = 0; i < 1000000 && !(ahci_r(base + 0x18) & 0x8000u); i++) {
+    }
+    ahci_w(base + 0x18, (ahci_r(base + 0x18) & ~(0x06u | 0xF0000u)) | 0x01u);
+    for (int i = 0; i < 1000000 && !(ahci_r(base + 0x18) & 0x8000u); i++) {
+    }
+    printf("[fsd] cmd=%x ssts=%x sig=%x tfd=%x\n", ahci_r(base + 0x18),
+           ahci_r(base + 0x28), ahci_r(base + 0x24), ahci_r(base + 0x20));
+    g_ahci_port = port;
+
+    {
+        int rrc = ahci_issue(0, 1, 0, 0);
+        printf("[fsd] probe read rc=%d tfd=%x data0=%02x%02x%02x%02x\n", rrc,
+               ahci_r(base + 0x20), AHCI_VA_DATA[0], AHCI_VA_DATA[1],
+               AHCI_VA_DATA[2], AHCI_VA_DATA[3]);
+        int irc = ahci_issue(0, 1, 0, 1);
+        printf("[fsd] identify rc=%d tfd=%x ci=%x is=%x cmd=%x\n", irc,
+               ahci_r(base + 0x20), ahci_r(base + 0x38), ahci_r(base + 0x10),
+               ahci_r(base + 0x18));
+        if (irc != 0) {
+            ahci_w(base + 0x18, ahci_r(base + 0x18) & ~0x03u);
+            for (int i = 0; i < 1000000 && (ahci_r(base + 0x18) & 0xC000u); i++) {
+            }
+            g_ahci_port = -1;
+            return 0;
+        }
+    }
+    unsigned char *id = AHCI_VA_DATA;
+    for (int i = 0; i < 20; i++) {
+        g_model[i * 2] = (char)id[54 + i * 2 + 1];
+        g_model[i * 2 + 1] = (char)id[54 + i * 2];
+    }
+    g_model[40] = 0;
+    for (int i = 39; i >= 0 && g_model[i] == ' '; i--) {
+        g_model[i] = 0;
+    }
+    unsigned int lo = (unsigned int)id[120] | ((unsigned int)id[121] << 8) |
+                      ((unsigned int)id[122] << 16) | ((unsigned int)id[123] << 24);
+    unsigned int hi = (unsigned int)id[124] | ((unsigned int)id[125] << 8) |
+                      ((unsigned int)id[126] << 16) | ((unsigned int)id[127] << 24);
+    g_sectors = hi ? hi : lo;
+    g_present = 1;
+    return 1;
+}
+
+/* 一次最多 32 扇区（16 KiB），分片走 */
+static int ahci_read(unsigned int lba, unsigned int count, void *out) {
+    unsigned char *dst = (unsigned char *)out;
+    unsigned int done = 0;
+    while (done < count) {
+        unsigned int n = count - done;
+        if (n > 32) {
+            n = 32;
+        }
+        if (ahci_issue(lba + done, n, 0, 0) != 0) {
+            return -3;
+        }
+        for (unsigned int i = 0; i < n * 512u; i++) {
+            dst[done * 512u + i] = AHCI_VA_DATA[i];
+        }
+        done += n;
+    }
+    return 0;
+}
+
+static int ahci_write(unsigned int lba, unsigned int count, const void *src) {
+    const unsigned char *s = (const unsigned char *)src;
+    unsigned int done = 0;
+    while (done < count) {
+        unsigned int n = count - done;
+        if (n > 32) {
+            n = 32;
+        }
+        for (unsigned int i = 0; i < n * 512u; i++) {
+            AHCI_VA_DATA[i] = s[done * 512u + i];
+        }
+        __asm__ volatile("mfence" ::: "memory");
+        if (ahci_issue(lba + done, n, 1, 0) != 0) {
+            return -3;
+        }
+        done += n;
+    }
+    return 0;
+}
+
 static int ata_read(unsigned int lba, unsigned int count, void *out) {
+    if (g_ahci_port >= 0) {
+        return ahci_read(lba, count, out);
+    }
     unsigned char *dst = (unsigned char *)out;
     for (unsigned int i = 0; i < count; i++) {
         int rc = ata_read512(lba + i);
@@ -225,6 +523,9 @@ static int ata_read(unsigned int lba, unsigned int count, void *out) {
 }
 
 static int ata_write(unsigned int lba, unsigned int count, const void *src) {
+    if (g_ahci_port >= 0) {
+        return ahci_write(lba, count, src);
+    }
     const unsigned char *s = (const unsigned char *)src;
     for (unsigned int i = 0; i < count; i++) {
         for (int k = 0; k < 512; k++) {
@@ -239,6 +540,9 @@ static int ata_write(unsigned int lba, unsigned int count, const void *src) {
 }
 
 static int ata_flush(void) {
+    if (g_ahci_port >= 0) {
+        return ahci_issue(0, 0, 1, 0) == 0 ? 0 : -3;
+    }
     if (!g_present) {
         return -1;
     }
@@ -797,8 +1101,13 @@ int main(void) {
     }
     puts("[fsd] fsd.qe up: ata ports and qfs layout are mine now");
 
-    int have_ata = ata_init();
-    printf("[fsd] ata primary master: %s\n", have_ata ? "present" : "empty");
+    int have_ata = ahci_init();
+    if (have_ata) {
+        printf("[fsd] ahci port %d online\n", g_ahci_port);
+    } else {
+        have_ata = ata_init();
+        printf("[fsd] ata primary master: %s\n", have_ata ? "present" : "empty");
+    }
     printf("[fsd] model '%s', %d sectors\n", g_model, (int)g_sectors);
     int rc = mount_ata();
     if (rc != 0) {

@@ -82,6 +82,7 @@ int sys_thread(void (*entry)(void *), void *stack_top, void *arg) {
 }
 int sys_kill(int tid, int sig) { return (int)sc6(41, (long)tid, (long)sig, 0); }
 unsigned long sys_clock(void) { return (unsigned long)sc6(42, 0, 0, 0); }
+long sys_ahci(void *buf) { return sc6(45, (long)buf, 0, 0); }
 
 long sys_fs_key(void) {
     unsigned int v = 0;

@@ -40,6 +40,7 @@ def main():
     ap.add_argument("--cpu", default="qemu64")
     ap.add_argument("--dclick", default="")   # "x,y"：移动过去双击两下
     ap.add_argument("--seq", default="")      # 动作序列，见下
+    ap.add_argument("--ahci", action="store_true")  # q35 + AHCI 硬盘，验证真盘驱动
     a = ap.parse_args()
 
     for p in (MON, a.log):
@@ -51,9 +52,15 @@ def main():
     env["QEMU_MODULE_DIR"] = "/home/user/local/root/usr/lib/x86_64-linux-gnu/qemu"
     env["QEMU_DATADIR"] = "/home/user/local/root/usr/share/qemu"
 
+    if a.ahci:
+        qargs = ["-M", "q35", "-cdrom", a.iso,
+                 "-drive", "file=%s,format=raw,if=none,id=d0,file.locking=off" % DISK,
+                 "-device", "ide-hd,drive=d0,bus=ide.0"]
+    else:
+        qargs = ["-M", "pc", "-cdrom", a.iso,
+                 "-drive", "file=%s,format=raw,if=ide,index=0,file.locking=off" % DISK]
     p = subprocess.Popen(
-        ["qemu-system-x86_64", "-L", "/home/user/local/root/usr/share/qemu", "-nic", "none", "-M", "pc", "-cpu", a.cpu, "-m", "256M", "-cdrom", a.iso,
-         "-drive", "file=%s,format=raw,if=ide,index=0,file.locking=off" % DISK,
+        ["qemu-system-x86_64", "-L", "/home/user/local/root/usr/share/qemu", "-nic", "none"] + qargs + ["-cpu", a.cpu, "-m", "256M",
          "-serial", "file:%s" % a.log, "-display", "none",
          "-monitor", "unix:%s,server,nowait" % MON, "-no-reboot"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)

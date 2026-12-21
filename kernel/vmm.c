@@ -379,6 +379,9 @@ void vmm_map_user_flags(uint64_t pml4_phys, uint64_t virt, uint64_t phys, uint64
     if (!(flags & VMM_UP_X)) {
         pte |= PTE_NX;
     }
+    if (flags & VMM_UP_PCD) {
+        pte |= PTE_PCD;
+    }
     pt[(virt >> 12) & 511] = pte;
 }
 

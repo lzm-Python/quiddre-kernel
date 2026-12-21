@@ -926,6 +926,17 @@ void syscall_dispatch(struct regs *r) {
         r->rax = err < 0 ? (uint64_t)-14 : (uint64_t)got;
         return;
     }
+    case 45: { /* ahci(buf)：把 AHCI 窗口与 DMA 物理地址交给 ring3 文件服务 */
+        uint64_t pml4 = sched_cr3(sched_current());
+        if (!pml4) {
+            r->rax = (uint64_t)-11;
+            return;
+        }
+        const struct ahci_share *a = fs_ahci_share();
+        int err = vmm_copy_to_user(pml4, r->rdi, a, (uint32_t)sizeof(*a));
+        r->rax = err < 0 ? (uint64_t)-14 : (uint64_t)sizeof(*a);
+        return;
+    }
     case 33: { /* brk(addr)：堆顶，按需分页，返回可用上限 */
         uint64_t want = r->rdi;
         if (want == 0 || want > USER_HEAP_END) {

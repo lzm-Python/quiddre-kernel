@@ -120,6 +120,7 @@ void vmm_map_user_at(uint64_t pml4_phys, uint64_t virt, uint64_t phys);
 #define VMM_UP_RW (1ull << 0)
 #define VMM_UP_X  (1ull << 1)
 #define VMM_UP_NX (1ull << 2)
+#define VMM_UP_PCD (1ull << 3)   /* 关缓存：设备寄存器 */
 /* ---------- 第十八批：内核自旋锁（单核先上关中断版，多核时换成真自旋） ---------- */
 typedef struct {
     volatile int locked;
@@ -240,6 +241,7 @@ extern uint64_t g_ramdisk_len;
 
 /* fsrpc.c：文件服务（ATA + QFS 现在住在 ring3 的 fsd.qe 里） */
 int fs_service_start(const void *ramdisk, uint64_t ramdisk_len);
+const struct ahci_share *fs_ahci_share(void);
 int fs_ready(void);
 const char *fs_model(void);
 uint32_t fs_sectors(void);
@@ -322,6 +324,20 @@ int rtc_read(struct rtc_time *t);
 int acpi_init(void);
 int acpi_power(int poweroff);
 int pci_scan(char *buf, int max);
+/* 找 AHCI 控制器：返回 ABAR（BAR5）物理基址，0 表示没有 */
+uint64_t pci_find_ahci(uint32_t *ports_out);
+
+/* AHCI 交给 ring3 文件服务的东西：寄存器窗口 + DMA 区的物理地址 */
+struct ahci_share {
+    uint32_t abar_va;    /* 寄存器窗口的用户虚拟地址，0 = 没有控制器 */
+    uint32_t clb_phys;   /* 命令列表，1 KiB 对齐 */
+    uint32_t fis_phys;   /* FIS 接收区，256 B 对齐 */
+    uint32_t cmdtbl_phys;/* 命令表，128 B 对齐 */
+    uint32_t data_phys[4]; /* 4 页数据缓冲，每页 4 KiB */
+    uint32_t data_va;
+    uint32_t ports;      /* 实现端口位图 */
+    uint32_t version;
+};
 
 /* elf.c */
 int elf_run(const char *name);
