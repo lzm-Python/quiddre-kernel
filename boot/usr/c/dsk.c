@@ -2173,24 +2173,193 @@ static void draw_ctxmenu(void) {
 
 /* ---------------- 鼠标指针 ---------------- */
 
+/* 造型：柳叶形彗核（尖端就是落点）+ 三条锥形羽尾。
+ * 全部 1/8 像素定点运算，不用浮点、不用三角函数。
+ * 配色自动切：落点背景偏暗用浅色版（白核），偏亮用深色版（墨核）。
+ */
+
+#define CUR_FP   8          /* 1/8 像素 */
+#define CUR_NECK 104        /* 彗核沿轴长 13px */
+#define CUR_HALF 22         /* 彗核最大半宽 2.75px */
+
+/* 柳叶半宽剖面：t=0..1 均分 64 段，归一化到 0..255 */
+static const unsigned char CUR_PROF[65] = {
+      0,  28,  46,  60,  73,  85,  96, 106, 116, 125, 134, 142, 150,
+    157, 164, 171, 177, 183, 189, 195, 200, 205, 210, 214, 219, 223,
+    227, 230, 234, 237, 240, 242, 245, 247, 249, 250, 252, 253, 254,
+    255, 255, 255, 255, 254, 253, 252, 251, 249, 246, 243, 240, 236,
+    232, 227, 222, 215, 208, 200, 190, 179, 165, 149, 128,  98,   0,
+};
+
+static int g_cur_pale = -1;     /* -1 未定 / 1 浅色版 / 0 深色版 */
+
+/* 取背景亮度，0..255 */
+static int cur_lum(int x, int y) {
+    if (x < 0 || y < 0 || x >= W || y >= H) {
+        return 24;
+    }
+    unsigned p = cv[(unsigned long)y * W + x];
+    return (int)(((p >> 16) & 0xFF) * 299 + ((p >> 8) & 0xFF) * 587 + (p & 0xFF) * 114) / 1000;
+}
+
+/* 柳叶判定：0 外面 / 1 描边圈 / 2 主体。X Y 是相对落点的 1/8 像素坐标 */
+static int cur_blade(int X, int Y, int L, int Hw, int pad) {
+    int u = (181 * (X + Y)) >> 8;       /* 沿 45° 轴的距离 */
+    int v = (181 * (Y - X)) >> 8;       /* 垂直于轴的距离 */
+    if (u < -pad || u > L + pad) {
+        return 0;
+    }
+    int t = (L > 0) ? (u * 64) / L : 0;
+    if (t < 0) {
+        t = 0;
+    }
+    if (t > 64) {
+        t = 64;
+    }
+    int w = (Hw * CUR_PROF[t]) / 255;
+    if (v < 0) {
+        v = -v;
+    }
+    if (v <= w) {
+        return 2;
+    }
+    if (v <= w + pad) {
+        return 1;
+    }
+    return 0;
+}
+
 static void draw_cursor(void) {
-    /* 白色箭头带描边，简单几笔 */
-    for (int j = 0; j < 18; j++) {
-        int span = (j < 12) ? (j / 2 + 1) : (18 - j);
-        for (int i = 0; i < span; i++) {
-            int xx = cx + i, yy = cy + j;
-            if (xx < 0 || xx >= W || yy < 0 || yy >= H) {
-                continue;
+    int lum = (cur_lum(cx + 7, cy + 7) + cur_lum(cx + 12, cy + 12)) / 2;
+    if (g_cur_pale < 0) {
+        g_cur_pale = (lum < 128);
+    } else if (g_cur_pale && lum > 152) {
+        g_cur_pale = 0;
+    } else if (!g_cur_pale && lum < 104) {
+        g_cur_pale = 1;
+    }
+
+    unsigned c_edge, c_head, c_core, c_tail, c_tip;
+    int a_edge, a_core;
+    if (g_cur_pale) {               /* 浅色版：给深色模式 */
+        c_edge = 0x040A14; a_edge = 255;
+        c_head = 0xF0F7FF;
+        c_core = 0xFFFFFF; a_core = 255;
+        c_tail = 0x6CBDFF;
+        c_tip  = 0xFFFFFF;
+    } else {                        /* 深色版：给浅色模式 */
+        c_edge = 0xE8F1FC; a_edge = 130;
+        c_head = 0x111E34;
+        c_core = 0x7AC6FF; a_core = 235;
+        c_tail = 0x1A5496;
+        c_tip  = 0x60BEFF;
+    }
+
+    /* 三条羽尾：起点 / 终点 / 根部半径 / 梢部半径（1/8 px） */
+    static const int tl[3][6] = {
+        { 54,  54, 146, 146, 13, 2 },
+        { 54,  54, 136,  88, 10, 2 },
+        { 54,  54,  88, 136, 10, 2 },
+    };
+
+    for (int j = -2; j <= 23; j++) {
+        for (int i = -2; i <= 23; i++) {
+            int cov = 0, al = 0;
+            for (int sy = 0; sy < 2; sy++) {
+                for (int sx = 0; sx < 2; sx++) {
+                    int X = i * CUR_FP + sx * 4 + 2;
+                    int Y = j * CUR_FP + sy * 4 + 2;
+                    int hit = 0, ba = 0;
+                    for (int k = 0; k < 3; k++) {
+                        int ax = tl[k][0], ay = tl[k][1];
+                        int wx = tl[k][2] - ax, wy = tl[k][3] - ay;
+                        int len2 = wx * wx + wy * wy;
+                        int tc = ((X - ax) * wx + (Y - ay) * wy) * 1024 / len2;
+                        if (tc < 0) {
+                            tc = 0;
+                        }
+                        if (tc > 1024) {
+                            tc = 1024;
+                        }
+                        int qx = ax + wx * tc / 1024;
+                        int qy = ay + wy * tc / 1024;
+                        int ddx = X - qx, ddy = Y - qy;
+                        int r = tl[k][4] + (tl[k][5] - tl[k][4]) * tc / 1024;
+                        if (ddx * ddx + ddy * ddy <= r * r) {
+                            int a = 235 * (1024 - tc * 3 / 4) / 1024;
+                            if (a > ba) {
+                                ba = a;
+                            }
+                            hit = 1;
+                        }
+                    }
+                    if (hit) {
+                        cov++;
+                        if (ba > al) {
+                            al = ba;
+                        }
+                    }
+                }
             }
-            unsigned *row = cv + (unsigned long)yy * W;
-            if (i == span - 1) {
-                row[xx] = 0x0A1220;
-            } else {
-                row[xx] = 0xF2F7FF;
+            if (cov) {
+                blend_px(cx + i, cy + j, c_tail, al);
             }
         }
     }
-    fill_rect(cx + 2, cy + 12, 2, 6, 0x0A1220);
+
+    /* 彗核：先描边圈，再填主体 */
+    for (int j = -3; j <= 21; j++) {
+        for (int i = -3; i <= 21; i++) {
+            int ce = 0, cf = 0;
+            for (int sy = 0; sy < 2; sy++) {
+                for (int sx = 0; sx < 2; sx++) {
+                    int X = i * CUR_FP + sx * 4 + 2;
+                    int Y = j * CUR_FP + sy * 4 + 2;
+                    int m = cur_blade(X, Y, CUR_NECK, CUR_HALF, CUR_FP);
+                    if (m == 2) {
+                        cf++;
+                    } else if (m == 1) {
+                        ce++;
+                    }
+                }
+            }
+            if (ce) {
+                blend_px(cx + i, cy + j, c_edge, a_edge * ce / 4);
+            }
+            if (cf) {
+                blend_px(cx + i, cy + j, c_head, 255 * cf / 4);
+            }
+        }
+    }
+
+    /* 内芯：沿轴再拉一片细柳叶 */
+    for (int j = -1; j <= 18; j++) {
+        for (int i = -1; i <= 18; i++) {
+            int cf = 0;
+            for (int sy = 0; sy < 2; sy++) {
+                for (int sx = 0; sx < 2; sx++) {
+                    int X = i * CUR_FP + sx * 4 + 2 - 13;
+                    int Y = j * CUR_FP + sy * 4 + 2 - 13;
+                    if (cur_blade(X, Y, 58, 8, 0) == 2) {
+                        cf++;
+                    }
+                }
+            }
+            if (cf) {
+                blend_px(cx + i, cy + j, c_core, a_core * cf / 4);
+            }
+        }
+    }
+
+    /* 落点：一颗亮珠，标明真正的点击位置 */
+    for (int j = -2; j <= 2; j++) {
+        for (int i = -2; i <= 2; i++) {
+            int ddx = i * CUR_FP + 4 - 7, ddy = j * CUR_FP + 4 - 7;
+            if (ddx * ddx + ddy * ddy <= 49) {
+                blend_px(cx + i, cy + j, c_tip, 255);
+            }
+        }
+    }
 }
 
 /* ---------------- 整屏 ---------------- */
