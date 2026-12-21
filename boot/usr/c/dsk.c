@@ -1781,6 +1781,44 @@ static void port_base(int cx, int cy, unsigned c) {
     draw_ring(cx, cy, 5, 1, c, 225);
 }
 
+/* 端口：深底 + 淡蓝细边 + 冷白符号，hover 才亮；关闭才转红。不是红绿灯 */
+static void port_pill(int px, int py, int kind, int maxed, int hot) {
+    unsigned edge = hot ? (kind == 2 ? 0xFF6E6Eu : 0x8CC8FFu) : 0x78AAFFu;
+    int ea = hot ? 175 : 66;
+    unsigned fill = hot ? (kind == 2 ? 0x2A1414u : 0x1A2C48u) : 0x0E1828u;
+    for (int j = -9; j <= 9; j++) {
+        for (int i = -9; i <= 9; i++) {
+            if (i * i + j * j <= 81) {
+                blend_px(px + i, py + j, fill, 232);
+            }
+        }
+    }
+    draw_ring(px, py, 9, 1, edge, ea);
+    unsigned sym = (hot && kind == 2) ? 0xFF8A8Au : 0xCFE3FBu;
+    if (kind == 0) {
+        fill_rect(px - 5, py, 11, 1, sym);
+    } else if (kind == 1) {
+        if (maxed) {
+            fill_rect(px - 5, py - 5, 6, 1, sym);
+            fill_rect(px - 5, py - 5, 1, 6, sym);
+            fill_rect(px - 1, py + 4, 6, 1, sym);
+            fill_rect(px + 4, py - 1, 1, 6, sym);
+            fill_rect(px, py - 1, 5, 1, sym);
+            fill_rect(px, py - 1, 1, 5, sym);
+        } else {
+            fill_rect(px - 5, py - 5, 11, 1, sym);
+            fill_rect(px - 5, py + 5, 11, 1, sym);
+            fill_rect(px - 5, py - 5, 1, 11, sym);
+            fill_rect(px + 5, py - 5, 1, 11, sym);
+        }
+    } else {
+        for (int d = 0; d < 8; d++) {
+            fill_rect(px - 4 + d, py - 4 + d, 1, 1, sym);
+            fill_rect(px + 4 - d, py - 4 + d, 1, 1, sym);
+        }
+    }
+}
+
 static void draw_window_frame(struct win *w, int focused) {
     int r = 14;
     /* 软投影：三层外扩，压一点黑 */
@@ -1806,28 +1844,25 @@ static void draw_window_frame(struct win *w, int focused) {
     /* 右上三端口：圆点，中间带极细符号 */
     int bx = w->x + w->w - 26;
     int by = w->y + 19;
-    int p0 = bx - 31, p1 = bx - 13, p2 = bx + 5;
-    /* 最小化 */
-    port_base(p0, by, 0x4FBF8Au);
-    fill_rect(p0 - 3, by, 6, 1, 0x4FBF8Au);
-    /* 最大化 / 还原 */
-    port_base(p1, by, 0xE0B05Fu);
-    if (w->maxed) {
-        fill_rect(p1 - 4, by - 3, 5, 6, 0xE0B05Fu);
-        fill_rect(p1 - 3, by - 2, 3, 4, 0x0B1524u);
-        fill_rect(p1 - 1, by - 1, 5, 5, 0xE0B05Fu);
-        fill_rect(p1, by, 3, 3, 0x0B1524u);
+    /* 平时只留一个环；鼠标进标题栏才展开三个端口（旧稿的 hull:hover 行为） */
+    int on_title = (cx >= w->x && cx < w->x + w->w && cy >= w->y && cy < w->y + 38);
+    if (!on_title) {
+        draw_ring(bx + 4, by, 9, 1, 0x78B4FFu, 140);
+        for (int j = -3; j <= 3; j++) {
+            for (int i = -3; i <= 3; i++) {
+                if (i * i + j * j <= 9) {
+                    blend_px(bx + 4 + i, by + j, C_ACCENT, 205);
+                }
+            }
+        }
     } else {
-        fill_rect(p1 - 4, by - 4, 7, 1, 0xE0B05Fu);
-        fill_rect(p1 - 4, by + 3, 7, 1, 0xE0B05Fu);
-        fill_rect(p1 - 4, by - 4, 1, 8, 0xE0B05Fu);
-        fill_rect(p1 + 2, by - 4, 1, 8, 0xE0B05Fu);
-    }
-    /* 关闭 */
-    port_base(p2, by, 0xD45A50u);
-    for (int d = 0; d < 4; d++) {
-        fill_rect(p2 - 3 + d, by - 3 + d, 1, 1, 0xD45A50u);
-        fill_rect(p2 + 2 - d, by - 3 + d, 1, 1, 0xD45A50u);
+        int p0 = bx - 40, p1 = bx - 18, p2 = bx + 4;
+        int d0 = (cx - p0) * (cx - p0) + (cy - by) * (cy - by);
+        int d1 = (cx - p1) * (cx - p1) + (cy - by) * (cy - by);
+        int d2 = (cx - p2) * (cx - p2) + (cy - by) * (cy - by);
+        port_pill(p0, by, 0, 0, d0 <= 121);
+        port_pill(p1, by, 1, w->maxed, d1 <= 121);
+        port_pill(p2, by, 2, 0, d2 <= 121);
     }
 
     /* 右下角缩放手柄：三道斜线 */
@@ -2412,8 +2447,8 @@ static void handle_click(int x, int y) {
         if (hit_title(w, x, y)) {
             raise_win(i);
             int bx = w->x + w->w - 26;
-            if (x >= bx - 40 && x <= bx + 14 && y >= w->y + 8 && y <= w->y + 30) {
-                if (x >= bx - 4) {
+            if (x >= bx - 52 && x <= bx + 16 && y >= w->y + 6 && y <= w->y + 32) {
+                if (x >= bx - 6) {
                     if (w->kind == 2 && w->tid >= 0) {
                         sys_kill(w->tid, 9);
                         w->tid = -1;
@@ -2424,7 +2459,7 @@ static void handle_click(int x, int y) {
                     }
                     w->shown = 0;
                     w->maxed = 0;
-                } else if (x >= bx - 22) {
+                } else if (x >= bx - 30) {
                     toggle_max(i);
                 } else {
                     w->min = 1;
