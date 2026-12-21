@@ -694,6 +694,16 @@ static int CTX_W = 168;
 static int CTX_H = 14 + CTX_N * 34;
 static int g_ctx_hover = -1;
 
+/* 光标族 15 态，热点永远是 (cx,cy) */
+enum {
+    CUR_NORMAL, CUR_HELP, CUR_BG, CUR_BUSY, CUR_PRECISE, CUR_TEXT,
+    CUR_HAND, CUR_NO, CUR_VSIZE, CUR_HSIZE, CUR_D1, CUR_D2,
+    CUR_MOVE, CUR_ALT, CUR_LINK, CUR_KINDS
+};
+static int g_cur_kind = CUR_NORMAL;
+static int g_cur_force = -1;        /* 临时覆盖（不可用/忙） */
+static int g_cur_hold;              /* 覆盖剩余帧数（帧率无关的粗计时） */
+
 static void raise_win(int i) {
     int k = 0;
     for (; k < NWIN; k++) {
@@ -944,8 +954,12 @@ static void cmd_write(const char *rest) {
         term_out("已写入", term_cols() * FONT_W);
     } else if (rc == -13) {
         term_out("没有写盘权限", term_cols() * FONT_W);
+        g_cur_force = CUR_NO;
+        g_cur_hold = 55;
     } else if (rc == -30) {
         term_out("这张盘是只读的（VMware 下用的是 ISO 内存盘）", term_cols() * FONT_W);
+        g_cur_force = CUR_NO;
+        g_cur_hold = 55;
     } else {
         term_out("写入失败", term_cols() * FONT_W);
     }
@@ -958,6 +972,10 @@ static void cmd_rm(const char *nm) {
     }
     int rc = fs_call2(FS_OP_DEL, nm, 0, 0, (unsigned int)g_admin, 0, 0, 0);
     term_out(rc == 0 ? "已删除" : (rc == -13 ? "没有删除权限" : "删除失败"), term_cols() * FONT_W);
+    if (rc != 0) {
+        g_cur_force = CUR_NO;
+        g_cur_hold = 55;
+    }
 }
 
 static void cmd_run(const char *rest) {
@@ -997,8 +1015,12 @@ static void cmd_run(const char *rest) {
     long t = sys_spawn_image(g_img, (unsigned)total, args);
     if (t < 0) {
         term_out("内核拒绝加载", term_cols() * FONT_W);
+        g_cur_force = CUR_NO;
+        g_cur_hold = 55;
         return;
     }
+    g_cur_force = CUR_BUSY;
+    g_cur_hold = 55;
     char b[64];
     int j = 0;
     const char *p = "已在后台启动，任务号 ";
@@ -2229,85 +2251,209 @@ static int cur_blade(int X, int Y, int L, int Hw, int pad) {
     return 0;
 }
 
-static void draw_cursor(void) {
-    int lum = (cur_lum(cx + 7, cy + 7) + cur_lum(cx + 12, cy + 12)) / 2;
-    if (g_cur_pale < 0) {
-        g_cur_pale = (lum < 128);
-    } else if (g_cur_pale && lum > 152) {
-        g_cur_pale = 0;
-    } else if (!g_cur_pale && lum < 104) {
-        g_cur_pale = 1;
-    }
+/* ---------- 光标族：公共件 ---------- */
 
-    unsigned c_edge, c_head, c_core, c_tail, c_tip;
-    int a_edge, a_core;
-    if (g_cur_pale) {               /* 浅色版：给深色模式 */
-        c_edge = 0x040A14; a_edge = 255;
-        c_head = 0xF0F7FF;
-        c_core = 0xFFFFFF; a_core = 255;
-        c_tail = 0x6CBDFF;
-        c_tip  = 0xFFFFFF;
-    } else {                        /* 深色版：给浅色模式 */
-        c_edge = 0xE8F1FC; a_edge = 130;
-        c_head = 0x111E34;
-        c_core = 0x7AC6FF; a_core = 235;
-        c_tail = 0x1A5496;
-        c_tip  = 0x60BEFF;
-    }
+struct cur_pal {
+    unsigned edge;      /* 描边 */
+    unsigned body;      /* 主体 */
+    unsigned accent;    /* 点色 */
+    int      a_edge;    /* 描边透明度 */
+};
 
-    /* 三条羽尾：起点 / 终点 / 根部半径 / 梢部半径（1/8 px） */
+#define CUR_AB(v) ((v) < 0 ? -(v) : (v))
+
+static void cur_line(int x1, int y1, int x2, int y2, unsigned c, int a) {
+    int dx = CUR_AB(x2 - x1), dy = CUR_AB(y2 - y1);
+    int sx = (x1 < x2) ? 1 : -1, sy = (y1 < y2) ? 1 : -1;
+    int err = dx - dy;
+    for (;;) {
+        blend_px(x1, y1, c, a);
+        if (x1 == x2 && y1 == y2) {
+            break;
+        }
+        int e2 = err * 2;
+        if (e2 > -dy) { err -= dy; x1 += sx; }
+        if (e2 < dx) { err += dx; y1 += sy; }
+    }
+}
+
+/* w<=1 细线；w=2 双列，按主方向错开 */
+static void cur_bar(int x1, int y1, int x2, int y2, int w, unsigned c, int a) {
+    if (w <= 1) {
+        cur_line(x1, y1, x2, y2, c, a);
+        return;
+    }
+    int dx = CUR_AB(x2 - x1), dy = CUR_AB(y2 - y1);
+    cur_line(x1, y1, x2, y2, c, a);
+    if (dx >= dy) {
+        cur_line(x1, y1 + 1, x2, y2 + 1, c, a);
+    } else {
+        cur_line(x1 + 1, y1, x2 + 1, y2, c, a);
+    }
+}
+
+/* 带描边的条 */
+static void cur_bar2(int x1, int y1, int x2, int y2, int w, struct cur_pal *p) {
+    cur_bar(x1, y1, x2, y2, w + 2, p->edge, p->a_edge);
+    cur_bar(x1, y1, x2, y2, w, p->body, 255);
+}
+
+static void cur_disc(int ox, int oy, int r, unsigned c, int a) {
+    if (r <= 0) {
+        blend_px(ox, oy, c, a);
+        return;
+    }
+    for (int j = -r; j <= r; j++) {
+        for (int i = -r; i <= r; i++) {
+            if (i * i + j * j <= r * r) {
+                blend_px(ox + i, oy + j, c, a);
+            }
+        }
+    }
+}
+
+static void cur_ring(int ox, int oy, int r, int th, struct cur_pal *p, unsigned c) {
+    for (int j = -r - 1; j <= r + 1; j++) {
+        for (int i = -r - 1; i <= r + 1; i++) {
+            int d2 = i * i + j * j;
+            if (d2 <= (r + 1) * (r + 1) && d2 >= (r - th) * (r - th)) {
+                blend_px(ox + i, oy + j, c, 255);
+            }
+        }
+    }
+    (void)p;
+}
+
+static void cur_fill_tri(int x0, int y0, int x1, int y1, int x2, int y2, unsigned c, int a) {
+    int xs[3], ys[3];
+    xs[0] = x0; ys[0] = y0;
+    xs[1] = x1; ys[1] = y1;
+    xs[2] = x2; ys[2] = y2;
+    int miny = ys[0], maxy = ys[0];
+    for (int k = 1; k < 3; k++) {
+        if (ys[k] < miny) { miny = ys[k]; }
+        if (ys[k] > maxy) { maxy = ys[k]; }
+    }
+    for (int y = miny; y <= maxy; y++) {
+        int l = 32767, r = -32768;
+        for (int k = 0; k < 3; k++) {
+            int k2 = (k + 1) % 3;
+            int ya = ys[k], yb = ys[k2], xa = xs[k], xb = xs[k2];
+            if (ya == yb) {
+                if (y == ya) {
+                    if (xa < l) { l = xa; }
+                    if (xa > r) { r = xa; }
+                    if (xb < l) { l = xb; }
+                    if (xb > r) { r = xb; }
+                }
+                continue;
+            }
+            if ((y >= ya && y <= yb) || (y >= yb && y <= ya)) {
+                int xx = xa + (xb - xa) * (y - ya) / (yb - ya);
+                if (xx < l) { l = xx; }
+                if (xx > r) { r = xx; }
+            }
+        }
+        for (int x = l; x <= r; x++) {
+            blend_px(x, y, c, a);
+        }
+    }
+}
+
+/* 箭头：tip 尖端，ux uy 是 ×100 的方向单位向量 */
+static void cur_arrow(int tx, int ty, int ux, int uy, int len, int half, struct cur_pal *p) {
+    int bx = tx - ux * len / 100, by = ty - uy * len / 100;
+    int nx = -uy, ny = ux;
+    int p1x = bx + nx * half / 100, p1y = by + ny * half / 100;
+    int p2x = bx - nx * half / 100, p2y = by - ny * half / 100;
+    /* 描边用放大一号的三角 */
+    int ex = tx + ux * 2 / 100, ey = ty + uy * 2 / 100;
+    int b2x = bx - ux * 2 / 100, b2y = by - uy * 2 / 100;
+    cur_fill_tri(ex, ey,
+                 b2x + nx * (half + 2) / 100, b2y + ny * (half + 2) / 100,
+                 b2x - nx * (half + 2) / 100, b2y - ny * (half + 2) / 100,
+                 p->edge, p->a_edge);
+    cur_fill_tri(tx, ty, p1x, p1y, p2x, p2y, p->body, 255);
+}
+
+/* 断口圆：跳掉两个八分圆 */
+static void cur_arc(int ox, int oy, int r, int skip, int w, unsigned c, int a) {
+    for (int pass = 0; pass < w; pass++) {
+        int rr = r - pass;
+        int x = 0, y = rr, d = 3 - 2 * rr;
+        while (x <= y) {
+            int pts[8][2];
+            pts[0][0] = x;  pts[0][1] = y;
+            pts[1][0] = y;  pts[1][1] = x;
+            pts[2][0] = y;  pts[2][1] = -x;
+            pts[3][0] = x;  pts[3][1] = -y;
+            pts[4][0] = -x; pts[4][1] = -y;
+            pts[5][0] = -y; pts[5][1] = -x;
+            pts[6][0] = -y; pts[6][1] = x;
+            pts[7][0] = -x; pts[7][1] = y;
+            for (int k = 0; k < 8; k++) {
+                if (k == skip || k == (skip + 1) % 8) {
+                    continue;
+                }
+                blend_px(ox + pts[k][0], oy + pts[k][1], c, a);
+            }
+            if (d < 0) {
+                d += 4 * x + 6;
+            } else {
+                d += 4 * (x - y) + 10;
+                y--;
+            }
+            x++;
+        }
+    }
+}
+
+/* ---------- 光标族：各个形态 ---------- */
+
+/* 彗星本体：hx hy 相对落点，ntail 尾羽数 */
+static void cur_comet(int hx, int hy, struct cur_pal *p, int ntail) {
     static const int tl[3][6] = {
         { 54,  54, 146, 146, 13, 2 },
         { 54,  54, 136,  88, 10, 2 },
         { 54,  54,  88, 136, 10, 2 },
     };
-
-    for (int j = -2; j <= 23; j++) {
-        for (int i = -2; i <= 23; i++) {
+    for (int j = -2; j <= 24; j++) {
+        for (int i = -2; i <= 24; i++) {
             int cov = 0, al = 0;
             for (int sy = 0; sy < 2; sy++) {
                 for (int sx = 0; sx < 2; sx++) {
                     int X = i * CUR_FP + sx * 4 + 2;
                     int Y = j * CUR_FP + sy * 4 + 2;
                     int hit = 0, ba = 0;
-                    for (int k = 0; k < 3; k++) {
+                    for (int k = 0; k < ntail; k++) {
                         int ax = tl[k][0], ay = tl[k][1];
                         int wx = tl[k][2] - ax, wy = tl[k][3] - ay;
                         int len2 = wx * wx + wy * wy;
                         int tc = ((X - ax) * wx + (Y - ay) * wy) * 1024 / len2;
-                        if (tc < 0) {
-                            tc = 0;
-                        }
-                        if (tc > 1024) {
-                            tc = 1024;
-                        }
+                        if (tc < 0) { tc = 0; }
+                        if (tc > 1024) { tc = 1024; }
                         int qx = ax + wx * tc / 1024;
                         int qy = ay + wy * tc / 1024;
                         int ddx = X - qx, ddy = Y - qy;
                         int r = tl[k][4] + (tl[k][5] - tl[k][4]) * tc / 1024;
                         if (ddx * ddx + ddy * ddy <= r * r) {
                             int a = 235 * (1024 - tc * 3 / 4) / 1024;
-                            if (a > ba) {
-                                ba = a;
-                            }
+                            if (a > ba) { ba = a; }
                             hit = 1;
                         }
                     }
                     if (hit) {
                         cov++;
-                        if (ba > al) {
-                            al = ba;
-                        }
+                        if (ba > al) { al = ba; }
                     }
                 }
             }
             if (cov) {
-                blend_px(cx + i, cy + j, c_tail, al);
+                blend_px(cx + hx + i, cy + hy + j, p->accent, al);
             }
         }
     }
 
-    /* 彗核：先描边圈，再填主体 */
     for (int j = -3; j <= 21; j++) {
         for (int i = -3; i <= 21; i++) {
             int ce = 0, cf = 0;
@@ -2316,23 +2462,18 @@ static void draw_cursor(void) {
                     int X = i * CUR_FP + sx * 4 + 2;
                     int Y = j * CUR_FP + sy * 4 + 2;
                     int m = cur_blade(X, Y, CUR_NECK, CUR_HALF, CUR_FP);
-                    if (m == 2) {
-                        cf++;
-                    } else if (m == 1) {
-                        ce++;
-                    }
+                    if (m == 2) { cf++; } else if (m == 1) { ce++; }
                 }
             }
             if (ce) {
-                blend_px(cx + i, cy + j, c_edge, a_edge * ce / 4);
+                blend_px(cx + hx + i, cy + hy + j, p->edge, p->a_edge * ce / 4);
             }
             if (cf) {
-                blend_px(cx + i, cy + j, c_head, 255 * cf / 4);
+                blend_px(cx + hx + i, cy + hy + j, p->body, 255 * cf / 4);
             }
         }
     }
 
-    /* 内芯：沿轴再拉一片细柳叶 */
     for (int j = -1; j <= 18; j++) {
         for (int i = -1; i <= 18; i++) {
             int cf = 0;
@@ -2340,26 +2481,204 @@ static void draw_cursor(void) {
                 for (int sx = 0; sx < 2; sx++) {
                     int X = i * CUR_FP + sx * 4 + 2 - 13;
                     int Y = j * CUR_FP + sy * 4 + 2 - 13;
-                    if (cur_blade(X, Y, 58, 8, 0) == 2) {
-                        cf++;
-                    }
+                    if (cur_blade(X, Y, 58, 8, 0) == 2) { cf++; }
                 }
             }
             if (cf) {
-                blend_px(cx + i, cy + j, c_core, a_core * cf / 4);
+                blend_px(cx + hx + i, cy + hy + j, p->accent, 225 * cf / 4);
             }
         }
+    }
+}
+
+/* 文本：光柱。竖条 3px，顶一颗亮点，底端渐隐 */
+static void cur_text(int hx, int hy, struct cur_pal *p) {
+    for (int k = 0; k < 24; k++) {
+        int yy = hy - 12 + k;
+        int a = 252 - k * 7;
+        if (a < 70) { a = 70; }
+        blend_px(cx + hx - 2, cy + yy, p->edge, p->a_edge);
+        blend_px(cx + hx + 2, cy + yy, p->edge, p->a_edge);
+        blend_px(cx + hx - 1, cy + yy, p->body, a);
+        blend_px(cx + hx,     cy + yy, p->body, a);
+        blend_px(cx + hx + 1, cy + yy, p->body, a);
+    }
+    cur_disc(cx + hx, cy + hy - 13, 2, p->accent, 90);
+    cur_disc(cx + hx, cy + hy - 13, 1, p->accent, 255);
+}
+
+static void cur_shape(int kind, struct cur_pal *p) {
+    int hx = 0, hy = 0, m = 15;      /* m：中心型形态的半边 */
+    switch (kind) {
+    case CUR_NORMAL:
+        cur_comet(0, 0, p, 3);
+        cur_disc(cx + 1, cy + 1, 1, p->body, 255);
+        break;
+    case CUR_HELP:
+        cur_comet(0, 0, p, 2);
+        cur_ring(cx + 16, cy + 16, 3, 1, p, p->accent);
+        cur_disc(cx + 16, cy + 16, 1, p->accent, 255);
+        break;
+    case CUR_BG:
+        cur_comet(0, 0, p, 3);
+        cur_disc(cx + 15, cy + 15, 2, p->accent, 255);
+        cur_disc(cx + 15, cy + 15, 1, p->body, 255);
+        break;
+    case CUR_BUSY:
+        cur_comet(0, 0, p, 1);
+        cur_arc(cx + 22, cy + 22, 6, 1, 2, p->edge, 170);
+        cur_arc(cx + 22, cy + 22, 5, 1, 1, p->body, 255);
+        cur_disc(cx + 26, cy + 26, 2, p->accent, 255);
+        break;
+    case CUR_PRECISE:
+        for (int k = 0; k < 4; k++) {
+            int ux = (k == 0) - (k == 2);
+            int uy = (k == 1) - (k == 3);
+            cur_bar2(cx + m + ux * 4, cy + m + uy * 4,
+                     cx + m + ux * 11, cy + m + uy * 11, 1, p);
+        }
+        cur_disc(cx + m, cy + m, 1, p->accent, 255);
+        break;
+    case CUR_TEXT:
+        cur_text(0, 0, p);
+        break;
+    case CUR_HAND: {
+        /* 笔：细长柳叶沿 45° + 笔帽环 */
+        for (int j = -1; j <= 21; j++) {
+            for (int i = -1; i <= 21; i++) {
+                int ce = 0, cf = 0;
+                for (int sy = 0; sy < 2; sy++) {
+                    for (int sx = 0; sx < 2; sx++) {
+                        int X = i * CUR_FP + sx * 4 + 2;
+                        int Y = j * CUR_FP + sy * 4 + 2;
+                        int mm = cur_blade(X, Y, 152, 17, CUR_FP);
+                        if (mm == 2) { cf++; } else if (mm == 1) { ce++; }
+                    }
+                }
+                if (ce) { blend_px(cx + i, cy + j, p->edge, p->a_edge * ce / 4); }
+                if (cf) { blend_px(cx + i, cy + j, p->body, 255 * cf / 4); }
+            }
+        }
+        cur_ring(cx + 15, cy + 15, 2, 1, p, p->accent);
+        break;
+    }
+    case CUR_NO:
+        cur_comet(0, 0, p, 2);
+        cur_bar2(cx - 1, cy + 21, cx + 21, cy - 1, 2, p);
+        for (int k = 0; k < 23; k++) {
+            blend_px(cx - 1 + k, cy + 21 - k, 0xF0706C, 210);
+            blend_px(cx + k, cy + 21 - k, 0xF0706C, 210);
+        }
+        break;
+    case CUR_VSIZE:
+        cur_bar2(cx + m, cy + m - 9, cx + m, cy + m + 9, 1, p);
+        cur_arrow(cx + m, cy + m - 12, 0, -100, 5, 4, p);
+        cur_arrow(cx + m, cy + m + 12, 0, 100, 5, 4, p);
+        break;
+    case CUR_HSIZE:
+        cur_bar2(cx + m - 9, cy + m, cx + m + 9, cy + m, 1, p);
+        cur_arrow(cx + m - 12, cy + m, -100, 0, 5, 4, p);
+        cur_arrow(cx + m + 12, cy + m, 100, 0, 5, 4, p);
+        break;
+    case CUR_D1:
+        cur_bar2(cx + m - 6, cy + m - 6, cx + m + 6, cy + m + 6, 1, p);
+        cur_arrow(cx + m - 9, cy + m - 9, -71, -71, 5, 4, p);
+        cur_arrow(cx + m + 9, cy + m + 9, 71, 71, 5, 4, p);
+        break;
+    case CUR_D2:
+        cur_bar2(cx + m - 6, cy + m + 6, cx + m + 6, cy + m - 6, 1, p);
+        cur_arrow(cx + m - 9, cy + m + 9, -71, 71, 5, 4, p);
+        cur_arrow(cx + m + 9, cy + m - 9, 71, -71, 5, 4, p);
+        break;
+    case CUR_MOVE:
+        cur_bar2(cx + m, cy + m - 8, cx + m, cy + m + 8, 1, p);
+        cur_bar2(cx + m - 8, cy + m, cx + m + 8, cy + m, 1, p);
+        cur_arrow(cx + m, cy + m - 12, 0, -100, 5, 4, p);
+        cur_arrow(cx + m, cy + m + 12, 0, 100, 5, 4, p);
+        cur_arrow(cx + m - 12, cy + m, -100, 0, 5, 4, p);
+        cur_arrow(cx + m + 12, cy + m, 100, 0, 5, 4, p);
+        cur_disc(cx + m, cy + m, 1, p->accent, 255);
+        break;
+    case CUR_ALT:
+        cur_bar2(cx + m, cy + 9, cx + m, cy + 22, 1, p);
+        cur_arrow(cx + m, cy + 3, 0, -100, 6, 5, p);
+        cur_bar2(cx + m - 5, cy + 24, cx + m + 5, cy + 24, 1, p);
+        break;
+    case CUR_LINK:
+        /* 手：掌 + 食指 + 拇指，全部圆角块 */
+        blend_round(cx + 7, cy + 12, 11, 12, 3, p->edge, p->a_edge);
+        blend_round(cx + 8, cy + 13, 9, 10, 2, p->body, 255);
+        blend_round(cx + 9, cy + 2, 4, 14, 2, p->edge, p->a_edge);
+        blend_round(cx + 10, cy + 3, 2, 12, 1, p->body, 255);
+        blend_round(cx + 4, cy + 14, 5, 4, 2, p->edge, p->a_edge);
+        blend_round(cx + 5, cy + 15, 3, 2, 1, p->body, 255);
+        cur_disc(cx + 11, cy + 4, 1, p->accent, 255);
+        break;
+    }
+}
+
+/* 按场景挑形态 */
+static int cur_pick(void) {
+    if (g_cur_force >= 0) {
+        return g_cur_force;
+    }
+    if (g_rsz) {
+        return CUR_D1;
+    }
+    if (g_drag) {
+        return CUR_MOVE;
+    }
+    /* 先看最上层窗口的右下缩放柄 */
+    for (int k = 0; k < NWIN; k++) {
+        int i = order[k];
+        struct win *w = &wins[i];
+        if (!w->shown || w->min) {
+            continue;
+        }
+        if (cx >= w->x + w->w - 18 && cx <= w->x + w->w &&
+            cy >= w->y + w->h - 18 && cy <= w->y + w->h) {
+            return CUR_D1;
+        }
+        break;      /* 只看最上层那个窗口 */
+    }
+    if (g_dock_hover >= 0 || g_core_hover >= 0 || g_core_hot) {
+        return CUR_LINK;
+    }
+    struct win *tw = &wins[WIN_TERM];
+    if (tw->shown && !tw->min && cx > tw->x && cx < tw->x + tw->w &&
+        cy > tw->y + 30 && cy < tw->y + tw->h) {
+        return CUR_TEXT;
+    }
+    return g_cur_kind;
+}
+
+static void draw_cursor(void) {
+    int kind = cur_pick();
+    int lum = (cur_lum(cx + 7, cy + 7) + cur_lum(cx + 13, cy + 13)) / 2;
+    if (g_cur_pale < 0) {
+        g_cur_pale = (lum < 128);
+    } else if (g_cur_pale && lum > 152) {
+        g_cur_pale = 0;
+    } else if (!g_cur_pale && lum < 104) {
+        g_cur_pale = 1;
     }
 
-    /* 落点：一颗亮珠，标明真正的点击位置 */
-    for (int j = -2; j <= 2; j++) {
-        for (int i = -2; i <= 2; i++) {
-            int ddx = i * CUR_FP + 4 - 7, ddy = j * CUR_FP + 4 - 7;
-            if (ddx * ddx + ddy * ddy <= 49) {
-                blend_px(cx + i, cy + j, c_tip, 255);
-            }
-        }
+    struct cur_pal p;
+    if (g_cur_pale) {
+        p.edge = 0x040A14; p.a_edge = 255;
+        p.body = 0xF0F7FF;
+        p.accent = 0x6CBDFF;
+    } else {
+        p.edge = 0xE8F1FC; p.a_edge = 130;
+        p.body = 0x111E34;
+        p.accent = 0x1A5496;
     }
+
+    if (kind == CUR_TEXT) {
+        cur_text(0, 0, &p);
+        return;
+    }
+    cur_shape(kind, &p);
 }
 
 /* ---------------- 整屏 ---------------- */
@@ -2373,6 +2692,9 @@ static void blit(void) {
 }
 
 static void render(void) {
+    if (g_cur_force >= 0 && --g_cur_hold <= 0) {
+        g_cur_force = -1;
+    }
     draw_wallpaper();
     /* 桌面层：核心在窗口下面，窗口是"浮在桌面上"的 */
     draw_core();
