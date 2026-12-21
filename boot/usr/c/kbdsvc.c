@@ -25,7 +25,7 @@ int main(void) {
     printf("[drv] register kbd -> %d\n", (int)sys_register("kbd", p[0]));
 
     sys_set_nonblock(3, 1);
-    int shift = 0;
+    int shift = 0, ctrl = 0, e0 = 0;
     for (;;) {
         unsigned char sc = 0;
         long n = sys_read(3, &sc, 1);
@@ -35,6 +35,27 @@ int main(void) {
         }
         if (n < 0) {
             sys_sleep(2);
+            continue;
+        }
+        if (sc == 0x1D) { ctrl = 1; continue; }
+        if (sc == 0x9D) { ctrl = 0; continue; }
+        if (sc == 0xE0) { e0 = 1; continue; }
+        if (e0) {
+            /* 扩展键：方向/Home/End/Delete，翻成 dsk 能认的控制字节 */
+            e0 = 0;
+            char k = 0;
+            switch (sc) {
+            case 0x48: k = 0x11; break;  /* ↑ */
+            case 0x50: k = 0x12; break;  /* ↓ */
+            case 0x4B: k = 0x13; break;  /* ← */
+            case 0x4D: k = 0x14; break;  /* → */
+            case 0x47: k = 0x15; break;  /* Home */
+            case 0x4F: k = 0x16; break;  /* End */
+            case 0x53: k = 0x17; break;  /* Delete */
+            default:   break;
+            }
+            if (sc & 0x80) continue;
+            if (k) sys_write(p[1], &k, 1);
             continue;
         }
         if (sc == 0x2A || sc == 0x36) {
@@ -50,6 +71,14 @@ int main(void) {
         }
         char c = map[sc];
         if (!c) {
+            continue;
+        }
+        if (ctrl) {
+            /* Ctrl+空格：中英切换，送给 dsk */
+            if (c == ' ') {
+                char k = 0x1F;
+                sys_write(p[1], &k, 1);
+            }
             continue;
         }
         if (shift && c >= 'a' && c <= 'z') {

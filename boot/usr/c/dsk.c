@@ -11,6 +11,7 @@
 #include "libc.h"
 #include "font8x16.h"
 #include "cjk16.h"
+#include "pinyin.h"
 
 struct screen_info {
     int w, h, pitch_px, off_px, pages;
@@ -243,6 +244,83 @@ static void shadow(int x, int y, int w, int h, int r) {
     }
 }
 
+static char tinput[96];
+static int tlen;
+/* ---------------- 中文输入法（拼音） ----------------
+ * b31：GB2312 6763 字，8579 条读音索引，音节 409 个。
+ * 只在桌面壳里跑：ASCII 进拼音缓冲，候选选中的码位再编成 UTF-8 落进 tinput，
+ * 所以上层进程拿到的仍是普通字节流，不需要知道自己被中文输入法服务过。 */
+static int g_ime;              /* 中文模式 */
+static int g_ime_on;           /* 用户是否开着（Ctrl+Space 切） */
+static char pbuf[24];
+static int plen;
+static unsigned short pcd[64];
+static int pcn;
+static int ppage;              /* 候选页，9 个一页 */
+
+static int utf8_enc(unsigned int cp, char *o) {
+    if (cp < 0x80) { o[0] = (char)cp; return 1; }
+    if (cp < 0x800) { o[0] = (char)(0xC0 | (cp >> 6)); o[1] = (char)(0x80 | (cp & 0x3F)); return 2; }
+    o[0] = (char)(0xE0 | (cp >> 12));
+    o[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    o[2] = (char)(0x80 | (cp & 0x3F));
+    return 3;
+}
+
+/* 精确匹配的音节整块排前面，再做前缀匹配 */
+static void py_lookup(void) {
+    pcn = 0;
+    if (plen <= 0) {
+        return;
+    }
+    int exact = -1;
+    for (int s = 0; s < PY_SYL; s++) {
+        const char *sy = py_pool[s];
+        int k = 0;
+        while (k < plen && sy[k] && sy[k] == pbuf[k]) k++;
+        if (k == plen && sy[plen] == 0) { exact = s; break; }
+    }
+    if (exact >= 0) {
+        for (int i = py_first[exact]; i < py_first[exact + 1] && pcn < 64; i++) {
+            pcd[pcn++] = py_ent[i].cp;
+        }
+    }
+    for (int s = 0; s < PY_SYL && pcn < 64; s++) {
+        if (s == exact) continue;
+        const char *sy = py_pool[s];
+        int k = 0;
+        while (k < plen && sy[k] && sy[k] == pbuf[k]) k++;
+        if (k != plen) continue;
+        for (int i = py_first[s]; i < py_first[s + 1] && pcn < 64; i++) {
+            pcd[pcn++] = py_ent[i].cp;
+        }
+    }
+}
+
+static void ime_commit(unsigned short cp) {
+    char u[4];
+    int n = utf8_enc(cp, u);
+    if (tlen + n < 86) {
+        for (int i = 0; i < n; i++) tinput[tlen++] = u[i];
+        tinput[tlen] = 0;
+    }
+    plen = 0;
+    pbuf[0] = 0;
+    pcn = 0;
+    ppage = 0;
+}
+
+/* 退格：按 UTF-8 边界退，别把汉字劈成半个 */
+static void tinput_back(void) {
+    if (tlen <= 0) {
+        return;
+    }
+    tlen--;
+    while (tlen > 0 && ((unsigned char)tinput[tlen] & 0xC0) == 0x80) {
+        tlen--;
+    }
+    tinput[tlen] = 0;
+}
 /* ---------------- 文本（UTF-8，中文双宽） ---------------- */
 
 static int utf8_next(const char *s, unsigned int *cp) {
@@ -396,6 +474,51 @@ struct fsrep {
 };
 enum { FS_OP_INFO = 1, FS_OP_LIST = 2, FS_OP_READ = 3, FS_OP_WRITE = 4, FS_OP_DEL = 5 };
 
+/* b31：拼音候选栏。悬在输入行下面，不抢终端的正文位置。 */
+static void draw_ime(int x, int y, int maxw) {
+    if (!g_ime_on) {
+        return;
+    }
+    if (plen <= 0) {
+        /* 中文态但没在拼字：留一个角标，提示现在是中文 */
+        round_fill(x, y, 40, 22, 7, 0x0E1A2Cu);
+        round_stroke(x, y, 40, 22, 7, 0x3E6FA8u, 1);
+        draw_text(x + 11, y + 3, "中", C_ACCENT);
+        return;
+    }
+    char tmp[32];
+    int n = 0;
+    for (; n < plen && n < 20; n++) tmp[n] = pbuf[n];
+    tmp[n] = 0;
+    int pw = text_width(tmp);
+    int box = pw + 26;
+    int room = maxw - box - 16;
+    int show = (pcn - ppage * 9) < 9 ? (pcn - ppage * 9) : 9;
+    if (show < 0) show = 0;
+    while (show > 0 && show * 40 > room) show--;
+    int w = box + show * 40 + 12;
+    if (w > maxw) w = maxw;
+    shadow(x, y, w, 28, 8);
+    round_fill(x, y, w, 28, 8, 0x0E1A2Cu);
+    round_stroke(x, y, w, 28, 8, 0x3E6FA8u, 1);
+    draw_text(x + 10, y + 5, tmp, C_ACCENT);
+    fill_rect(x + box - 8, y + 6, 1, 16, C_LINE);
+    int px = x + box;
+    for (int i = 0; i < show; i++) {
+        unsigned short cp = pcd[ppage * 9 + i];
+        int hi = (i == 0);
+        char num[2];
+        num[0] = (char)('1' + i);
+        num[1] = 0;
+        draw_text(px + 2, y + 5, num, hi ? C_GREEN : C_TEXT_DIM);
+        char u[4];
+        int un = utf8_enc(cp, u);
+        u[un] = 0;
+        draw_text(px + 11, y + 5, u, hi ? C_TEXT : 0xB8C6DAu);
+        px += 40;
+    }
+}
+
 static int g_frq = -1, g_frp = -1;
 static struct fsrep g_last;
 static char lbuf[2048];
@@ -511,8 +634,7 @@ static int CB;
 
 #define tline (b_lines[CB])
 #define tcount (b_count[CB])
-static char tinput[96];
-static int tlen;
+
 
 static void term_push(const char *s) {
     if (tcount == TERM_LINES) {
@@ -1929,8 +2051,17 @@ static void draw_terminal(struct win *w) {
     }
     tmp[tlen] = 0;
     px = draw_text(px, iny, tmp, C_TEXT);
+    /* 拼音缓冲还没上屏，跟在光标后面先显示出来 */
+    if (plen > 0) {
+        char pb[26];
+        int pn = 0;
+        for (; pn < plen && pn < 20; pn++) pb[pn] = pbuf[pn];
+        pb[pn] = 0;
+        px = draw_text(px, iny, pb, C_ACCENT);
+    }
     /* 光标：细竖条 */
     fill_rect(px + 1, iny, 2, 16, C_ACCENT);
+    draw_ime(inx, iny + 22, w->w - 2 * pad);
 }
 
 /* 应用窗口：标题栏下面这一块全归进程所有，它写什么就滚什么 */
@@ -3270,13 +3401,60 @@ int main(void) {
                 if (n < 1) {
                     break;
                 }
-                if (ch == '\n' || ch == '\r') {
+                if (ch == 0x1F) {
+                    g_ime_on = !g_ime_on;
+                    g_ime = g_ime_on;
+                    plen = 0;
+                    pcn = 0;
+                    pbuf[0] = 0;
+                } else if (ch == '\n' || ch == '\r') {
+                    if (plen > 0) {
+                        plen = 0;
+                        pcn = 0;
+                        pbuf[0] = 0;
+                    }
                     run_line();
+                } else if (ch == 27) {
+                    plen = 0;
+                    pcn = 0;
+                    pbuf[0] = 0;
                 } else if (ch == 8 || ch == 127) {
-                    if (tlen > 0) {
-                        tlen--;
+                    if (plen > 0) {
+                        plen--;
+                        pbuf[plen] = 0;
+                        ppage = 0;
+                        py_lookup();
+                    } else {
+                        tinput_back();
+                    }
+                } else if (ch == 0x11 || ch == 0x12) {
+                    int pages = (pcn + 8) / 9;
+                    if (pages > 1) {
+                        ppage = (ppage + (ch == 0x11 ? 1 : pages - 1)) % pages;
+                    }
+                } else if (g_ime && ch == ' ') {
+                    if (plen > 0 && pcn > 0) {
+                        ime_commit(pcd[ppage * 9 < pcn ? ppage * 9 : 0]);
+                    } else if (plen > 0) {
+                        /* 没有候选就把拼音原样落上去，别吞键 */
+                        for (int i = 0; i < plen && tlen < 86; i++) tinput[tlen++] = pbuf[i];
+                        tinput[tlen] = 0;
+                        plen = 0;
+                        pbuf[0] = 0;
+                    } else if (tlen < 86) {
+                        tinput[tlen++] = ' ';
                         tinput[tlen] = 0;
                     }
+                } else if (g_ime && ch >= '1' && ch <= '9' && pcn > 0) {
+                    int k = ppage * 9 + (ch - '1');
+                    if (k < pcn) {
+                        ime_commit(pcd[k]);
+                    }
+                } else if (g_ime && ch >= 'a' && ch <= 'z' && plen < 20) {
+                    pbuf[plen++] = ch;
+                    pbuf[plen] = 0;
+                    ppage = 0;
+                    py_lookup();
                 } else if (ch >= 32 && ch < 127 && tlen < 86) {
                     tinput[tlen++] = ch;
                     tinput[tlen] = 0;
