@@ -12,6 +12,7 @@
 #include "font8x16.h"
 #include "cjk16.h"
 #include "pinyin.h"
+#include "ci.h"
 
 struct screen_info {
     int w, h, pitch_px, off_px, pages;
@@ -254,7 +255,7 @@ static int g_ime;              /* 中文模式 */
 static int g_ime_on;           /* 用户是否开着（Ctrl+Space 切） */
 static char pbuf[24];
 static int plen;
-static unsigned short pcd[64];
+static unsigned short pcd[64][2];   /* [0]=真字个数 1 或 2，词占两格 */
 static int pcn;
 static int ppage;              /* 候选页，9 个一页 */
 
@@ -267,12 +268,39 @@ static int utf8_enc(unsigned int cp, char *o) {
     return 3;
 }
 
-/* 精确匹配的音节整块排前面，再做前缀匹配 */
+static int syl_len(const char *s) {
+    int n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+/* 词优先、再单字。
+ * 词匹配靠"两个音节拼起来正好等于输入串"，不做切分歧义——双字词只有一种切法。 */
 static void py_lookup(void) {
     pcn = 0;
     if (plen <= 0) {
         return;
     }
+    /* 1) 双字词 */
+    for (int i = 0; i < CI_N && pcn < 64; i++) {
+        const char *a = py_pool[ci_ent[i].s1];
+        int la = syl_len(a), lb = syl_len(py_pool[ci_ent[i].s2]);
+        if (la + lb != plen) continue;
+        int ok = 1;
+        for (int k = 0; k < la; k++) {
+            if (a[k] != pbuf[k]) { ok = 0; break; }
+        }
+        if (!ok) continue;
+        const char *b = py_pool[ci_ent[i].s2];
+        for (int k = 0; k < lb; k++) {
+            if (b[k] != pbuf[la + k]) { ok = 0; break; }
+        }
+        if (!ok) continue;
+        pcd[pcn][0] = ci_ent[i].c1;
+        pcd[pcn][1] = ci_ent[i].c2;
+        pcn++;
+    }
+    /* 2) 单字：精确匹配整块在前，再做前缀 */
     int exact = -1;
     for (int s = 0; s < PY_SYL; s++) {
         const char *sy = py_pool[s];
@@ -282,7 +310,9 @@ static void py_lookup(void) {
     }
     if (exact >= 0) {
         for (int i = py_first[exact]; i < py_first[exact + 1] && pcn < 64; i++) {
-            pcd[pcn++] = py_ent[i].cp;
+            pcd[pcn][0] = py_ent[i].cp;
+            pcd[pcn][1] = 0;
+            pcn++;
         }
     }
     for (int s = 0; s < PY_SYL && pcn < 64; s++) {
@@ -292,15 +322,20 @@ static void py_lookup(void) {
         while (k < plen && sy[k] && sy[k] == pbuf[k]) k++;
         if (k != plen) continue;
         for (int i = py_first[s]; i < py_first[s + 1] && pcn < 64; i++) {
-            pcd[pcn++] = py_ent[i].cp;
+            pcd[pcn][0] = py_ent[i].cp;
+            pcd[pcn][1] = 0;
+            pcn++;
         }
     }
 }
 
-static void ime_commit(unsigned short cp) {
+static void ime_commit(int idx) {
     char u[4];
-    int n = utf8_enc(cp, u);
-    if (tlen + n < 86) {
+    for (int g = 0; g < 2; g++) {
+        unsigned short cp = pcd[idx][g];
+        if (!cp) break;
+        int n = utf8_enc(cp, u);
+        if (tlen + n >= 86) break;
         for (int i = 0; i < n; i++) tinput[tlen++] = u[i];
         tinput[tlen] = 0;
     }
@@ -495,8 +530,20 @@ static void draw_ime(int x, int y, int maxw) {
     int room = maxw - box - 16;
     int show = (pcn - ppage * 9) < 9 ? (pcn - ppage * 9) : 9;
     if (show < 0) show = 0;
-    while (show > 0 && show * 40 > room) show--;
-    int w = box + show * 40 + 12;
+    /* 词的项比单字宽，先按实际宽度砍到能放下的个数 */
+    for (;;) {
+        int need = 0;
+        for (int i = 0; i < show; i++) {
+            need += (pcd[ppage * 9 + i][1] ? (11 + CJK_W * 2 + 12) : 40);
+        }
+        if (show <= 0 || need <= room) break;
+        show--;
+    }
+    int need = 0;
+    for (int i = 0; i < show; i++) {
+        need += (pcd[ppage * 9 + i][1] ? (11 + CJK_W * 2 + 12) : 40);
+    }
+    int w = box + need + 12;
     if (w > maxw) w = maxw;
     shadow(x, y, w, 28, 8);
     round_fill(x, y, w, 28, 8, 0x0E1A2Cu);
@@ -505,17 +552,21 @@ static void draw_ime(int x, int y, int maxw) {
     fill_rect(x + box - 8, y + 6, 1, 16, C_LINE);
     int px = x + box;
     for (int i = 0; i < show; i++) {
-        unsigned short cp = pcd[ppage * 9 + i];
         int hi = (i == 0);
         char num[2];
         num[0] = (char)('1' + i);
         num[1] = 0;
         draw_text(px + 2, y + 5, num, hi ? C_GREEN : C_TEXT_DIM);
-        char u[4];
-        int un = utf8_enc(cp, u);
+        char u[8];
+        int un = 0;
+        for (int g = 0; g < 2; g++) {
+            unsigned short cp = pcd[ppage * 9 + i][g];
+            if (!cp) break;
+            un += utf8_enc(cp, u + un);
+        }
         u[un] = 0;
         draw_text(px + 11, y + 5, u, hi ? C_TEXT : 0xB8C6DAu);
-        px += 40;
+        px += pcd[ppage * 9 + i][1] ? (11 + CJK_W * 2 + 12) : 40;
     }
 }
 
@@ -1028,7 +1079,7 @@ static void cmd_cat(const char *nm) {
                 px = 0;
                 continue;
             }
-            if (ch < 32) {
+            if ((unsigned char)ch < 32) {
                 ch = ' ';
             }
             /* 中文按两字节算宽度：粗略判断高位 */
@@ -3434,7 +3485,7 @@ int main(void) {
                     }
                 } else if (g_ime && ch == ' ') {
                     if (plen > 0 && pcn > 0) {
-                        ime_commit(pcd[ppage * 9 < pcn ? ppage * 9 : 0]);
+                        ime_commit(ppage * 9 < pcn ? ppage * 9 : 0);
                     } else if (plen > 0) {
                         /* 没有候选就把拼音原样落上去，别吞键 */
                         for (int i = 0; i < plen && tlen < 86; i++) tinput[tlen++] = pbuf[i];
@@ -3448,7 +3499,7 @@ int main(void) {
                 } else if (g_ime && ch >= '1' && ch <= '9' && pcn > 0) {
                     int k = ppage * 9 + (ch - '1');
                     if (k < pcn) {
-                        ime_commit(pcd[k]);
+                        ime_commit(k);
                     }
                 } else if (g_ime && ch >= 'a' && ch <= 'z' && plen < 20) {
                     pbuf[plen++] = ch;

@@ -59,6 +59,10 @@ int cap_admin_allowed(int tid) {
     if (n[0] == 'i' && n[1] == 'n' && n[2] == 'i' && n[3] == 't') {
         return 1;
     }
+    /* dsk.qe 是接替 wm.qe 的桌面壳，同样要能改盘 */
+    if (n[0] == 'd' && n[1] == 's' && n[2] == 'k') {
+        return 1;
+    }
     return 0;
 }
 
