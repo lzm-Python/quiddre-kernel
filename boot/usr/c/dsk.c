@@ -1794,11 +1794,21 @@ static int draw_tracked(int x, int y, const char *s, unsigned c, int sp) {
 /* ---------------- 壁纸：深蓝径向光 + 淡网格 + 星点 ---------------- */
 
 /* 壁纸主题：设置面板里可切，颜色只是三档渐变的端点 */
-#define THEME_N 4
-static const char *theme_name[THEME_N] = { "深空", "深海", "极夜", "暖褐" };
-static const unsigned theme_near[THEME_N] = { 0x14263Fu, 0x0E3A46u, 0x241A3Eu, 0x34251Cu };
-static const unsigned theme_mid[THEME_N] = { 0x0A1526u, 0x071F29u, 0x130D24u, 0x1C120Cu };
-static const unsigned theme_far[THEME_N] = { 0x03060Bu, 0x02090Du, 0x05030Au, 0x080403u };
+#define THEME_N 8
+static const char *theme_name[THEME_N] = {
+    "深空", "深海", "极夜", "暖褐", "青瓷", "紫夜", "玫瑰", "石墨"
+};
+/* 六档配色都沿用原来那套算法：中心偏左 26%、三档径向渐变、边缘压到近黑。
+   只换端点颜色，不改形状——所以每一档跟原来的深空是同一个"长相"。 */
+static const unsigned theme_near[THEME_N] = {
+    0x14263Fu, 0x0C3340u, 0x221838u, 0x32241Bu, 0x14302Eu, 0x281A42u, 0x371A26u, 0x212932u
+};
+static const unsigned theme_mid[THEME_N] = {
+    0x0A1526u, 0x061A22u, 0x110C22u, 0x1A100Bu, 0x091A18u, 0x130D24u, 0x1C0C13u, 0x111820u
+};
+static const unsigned theme_far[THEME_N] = {
+    0x03060Bu, 0x02070Au, 0x040309u, 0x070302u, 0x020605u, 0x040309u, 0x070305u, 0x04070Au
+};
 static int g_theme;
 static int g_grid_on = 1;
 
@@ -2744,9 +2754,54 @@ static int cal_click(int x, int y) {
 
 /* ---------------- 设置面板 ----------------
  * b36：壁纸主题、桌面网格、关于本机。纯 ring3 自绘，没有外部配置依赖。 */
+#define SET_COLS 4
+
+/* 色卡就是壁纸的缩略：同一套径向渐变、同一个中心位置、同样压到近黑的边缘。
+   以前这里是上下线性渐变，跟真壁纸不是一个长相，才会出现"预览暗、切过去亮"。 */
+static void paint_card(int bx, int by, int cw, int ch, int th) {
+    int hx = (cw * 26) / 100;
+    int hrx = cw / 2 > 0 ? cw / 2 : 1;
+    int hry = ch / 2 > 0 ? ch / 2 : 1;
+    for (int r = 0; r < ch; r++) {
+        int dyy = r - ch / 2;
+        if (dyy < 0) dyy = -dyy;
+        int vy = (dyy * 255) / hry;
+        if (vy > 255) vy = 255;
+        int dyr = r < ch - 1 - r ? r : ch - 1 - r;
+        for (int q = 0; q < cw; q++) {
+            int dxx = q - hx;
+            if (dxx < 0) dxx = -dxx;
+            int vx = (dxx * 255) / hrx;
+            if (vx > 235) vx = 235;
+            int t = (vx * 3 + vy * 2) / 5;
+            unsigned c;
+            if (t < 110) {
+                c = mix(theme_near[th], theme_mid[th], (t * 255) / 110);
+            } else {
+                c = mix(theme_mid[th], theme_far[th], ((t - 110) * 255) / 145);
+            }
+            int dxc = q < cw - 1 - q ? q : cw - 1 - q;
+            if (dxc < 9 && dyr < 9 &&
+                (9 - dxc) * (9 - dxc) + (9 - dyr) * (9 - dyr) > 81) {
+                continue;
+            }
+            int px = bx + q, py = by + r;
+            if (px < 0 || px >= W || py < 0 || py >= H) {
+                continue;
+            }
+            cv[(unsigned long)py * W + px] = c;
+        }
+    }
+}
+
 static int set_card_w(int inner) {
-    int cw = (inner - 36) / THEME_N;
+    int cw = (inner - (SET_COLS - 1) * 10) / SET_COLS;
     return cw < 40 ? 40 : cw;
+}
+
+static int set_row_y(struct win *w, int i) {
+    int chh = 74;
+    return w->y + 52 + 24 + (i / SET_COLS) * (chh + 36);
 }
 
 static void draw_setting(struct win *w) {
@@ -2760,23 +2815,9 @@ static void draw_setting(struct win *w) {
     /* 壁纸 */
     draw_text(x0, wy, "壁纸", 0x7E93ACu);
     for (int i = 0; i < THEME_N; i++) {
-        int bx = x0 + i * (cw + 12);
-        int by = wy + 24;
-        for (int r = 0; r < ch; r++) {
-            unsigned c = mix(theme_near[i], theme_far[i], (r * 255) / ch);
-            for (int q = 0; q < cw; q++) {
-                int px = bx + q, py = by + r;
-                if (px < 0 || px >= W || py < 0 || py >= H) {
-                    continue;
-                }
-                int dx2 = q < cw - 1 - q ? q : cw - 1 - q;
-                int dy2 = r < ch - 1 - r ? r : ch - 1 - r;
-                if (dx2 < 9 && dy2 < 9 && (9 - dx2) * (9 - dx2) + (9 - dy2) * (9 - dy2) > 81) {
-                    continue;      /* 圆角外不画 */
-                }
-                cv[(unsigned long)py * W + px] = c;
-            }
-        }
+        int bx = x0 + (i % SET_COLS) * (cw + 10);
+        int by = set_row_y(w, i);
+        paint_card(bx, by, cw, ch, i);
         round_stroke(bx, by, cw, ch, 10, (i == g_theme) ? C_ACCENT : 0x2B3F58u, 1);
         if (i == g_theme) {
             round_stroke(bx + 1, by + 1, cw - 2, ch - 2, 9, C_ACCENT, 1);
@@ -2787,7 +2828,7 @@ static void draw_setting(struct win *w) {
     }
 
     /* 桌面 */
-    int dy = wy + 24 + ch + 26 + 20;
+    int dy = set_row_y(w, THEME_N - 1) + ch + 22 + 16;
     draw_text(x0, dy, "桌面", 0x7E93ACu);
     int sy = dy + 26;
     draw_text(x0, sy + 3, "显示桌面网格", 0xC7D6E8u);
@@ -2864,16 +2905,15 @@ static void set_click(struct win *w, int x, int y) {
     int cw = set_card_w(inner);
     int ch = 74;
 
-    if (y >= wy + 24 && y < wy + 24 + ch) {
-        for (int i = 0; i < THEME_N; i++) {
-            int bx = x0 + i * (cw + 12);
-            if (x >= bx && x < bx + cw) {
-                g_theme = i;
-                return;
-            }
+    for (int i = 0; i < THEME_N; i++) {
+        int bx = x0 + (i % SET_COLS) * (cw + 10);
+        int by = set_row_y(w, i);
+        if (x >= bx && x < bx + cw && y >= by && y < by + ch) {
+            g_theme = i;
+            return;
         }
     }
-    int dy = wy + 24 + ch + 26 + 20;
+    int dy = set_row_y(w, THEME_N - 1) + ch + 22 + 16;
     int sy = dy + 26;
     if (y >= sy - 4 && y < sy + 28) {
         int swx = x0 + inner - 46;
@@ -2892,10 +2932,10 @@ static void open_set(void) {
     w->kind = 4;
     w->accent = 0xC28A3Eu;
     if (!w->w) {
-        w->x = 120;
-        w->y = TB + 46;
-        w->w = 540;
-        w->h = 430;
+        w->x = 110;
+        w->y = TB + 30;
+        w->w = 552;
+        w->h = 536;
         if (w->x + w->w > W - 16) w->x = W - 16 - w->w;
         if (w->y + w->h > H - TASKBAR - 16) w->h = H - TASKBAR - 16 - w->y;
     }
