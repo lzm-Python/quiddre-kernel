@@ -327,6 +327,16 @@ static void py_lookup(void) {
             pcn++;
         }
     }
+    /* 3) 简拼：全拼一个都没命中时才补，zg -> 中国。免得正常全拼时被简拼噪声淹没 */
+    if (pcn == 0 && plen == 2) {
+        for (int i = 0; i < CI_N && pcn < 64; i++) {
+            if (py_pool[ci_ent[i].s1][0] != pbuf[0]) continue;
+            if (py_pool[ci_ent[i].s2][0] != pbuf[1]) continue;
+            pcd[pcn][0] = ci_ent[i].c1;
+            pcd[pcn][1] = ci_ent[i].c2;
+            pcn++;
+        }
+    }
 }
 
 static void ime_commit(int idx) {
@@ -510,15 +520,17 @@ struct fsrep {
 enum { FS_OP_INFO = 1, FS_OP_LIST = 2, FS_OP_READ = 3, FS_OP_WRITE = 4, FS_OP_DEL = 5 };
 
 /* b31：拼音候选栏。悬在输入行下面，不抢终端的正文位置。 */
-static void draw_ime(int x, int y, int maxw) {
+static void draw_ime(int x, int y, int rx, int maxw) {
     if (!g_ime_on) {
         return;
     }
     if (plen <= 0) {
-        /* 中文态但没在拼字：留一个角标，提示现在是中文 */
-        round_fill(x, y, 40, 22, 7, 0x0E1A2Cu);
-        round_stroke(x, y, 40, 22, 7, 0x3E6FA8u, 1);
-        draw_text(x + 11, y + 3, "中", C_ACCENT);
+        /* 中文态但没在拼字：贴在输入框右端放个"中"角标 */
+        int bx = rx - 42;
+        if (bx < x) bx = x;
+        round_fill(bx, y, 40, 22, 7, 0x0E1A2Cu);
+        round_stroke(bx, y, 40, 22, 7, 0x3E6FA8u, 1);
+        draw_text(bx + 11, y + 3, "中", C_ACCENT);
         return;
     }
     char tmp[32];
@@ -2112,7 +2124,7 @@ static void draw_terminal(struct win *w) {
     }
     /* 光标：细竖条 */
     fill_rect(px + 1, iny, 2, 16, C_ACCENT);
-    draw_ime(inx, iny + 22, w->w - 2 * pad);
+    draw_ime(inx, iny - 34, w->x + w->w - pad, w->w - 2 * pad);
 }
 
 /* 应用窗口：标题栏下面这一块全归进程所有，它写什么就滚什么 */
@@ -3478,7 +3490,7 @@ int main(void) {
                     } else {
                         tinput_back();
                     }
-                } else if (ch == 0x11 || ch == 0x12) {
+                } else if ((ch == 0x11 || ch == 0x12) && g_ime && pcn > 0) {
                     int pages = (pcn + 8) / 9;
                     if (pages > 1) {
                         ppage = (ppage + (ch == 0x11 ? 1 : pages - 1)) % pages;
@@ -3501,6 +3513,10 @@ int main(void) {
                     if (k < pcn) {
                         ime_commit(k);
                     }
+                } else if (g_ime && ch >= 'A' && ch <= 'Z' && tlen < 86) {
+                    /* 中文态按住 Shift 打字 = 走 ASCII，终端命令不用切输入法 */
+                    tinput[tlen++] = (char)(ch - 'A' + 'a');
+                    tinput[tlen] = 0;
                 } else if (g_ime && ch >= 'a' && ch <= 'z' && plen < 20) {
                     pbuf[plen++] = ch;
                     pbuf[plen] = 0;
