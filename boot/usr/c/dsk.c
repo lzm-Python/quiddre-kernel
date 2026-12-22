@@ -2594,10 +2594,8 @@ static void draw_files(struct win *w) {
     if (!fedit) {
         fbtn(fbtn_x(w, 3), top + 4, 52, "新建", 0, 0x4E7FA8u);
         fbtn(fbtn_x(w, 2), top + 4, 52, "改名", fsel >= 0, 0x4E7FA8u);
-        fbtn(fbtn_x(w, 1), top + 4, 52,
-             (fdel_ns && (unsigned long long)sys_clock() - fdel_ns < 4000000000ull) ? "确认" : "删除",
-             fsel >= 0,
-             (fdel_ns && (unsigned long long)sys_clock() - fdel_ns < 4000000000ull) ? 0xFF6E6Eu : 0x4E7FA8u);
+        fbtn(fbtn_x(w, 1), top + 4, 52, fdel_ns ? "确认" : "删除", fsel >= 0,
+             fdel_ns ? 0xFF6E6Eu : 0x4E7FA8u);
         fbtn(fbtn_x(w, 0), top + 4, 52, "刷新", 0, 0x4E7FA8u);
     }
 
@@ -2903,6 +2901,7 @@ static void files_click(struct win *w, int x, int y) {
                 continue;
             }
             if (k == 0) {
+                fdel_ns = 0;
                 files_load();
                 ftip_set("");
             } else if (k == 3) {
@@ -2925,12 +2924,12 @@ static void files_click(struct win *w, int x, int y) {
                 }
             } else {
                 if (fsel >= 0 && fsel < fn) {
-                    unsigned long long now = (unsigned long long)sys_clock();
-                    if (fdel_ns && now - fdel_ns < 4000000000ull) {
+                    if (fdel_ns) {
+                        fdel_ns = 0;
                         files_del_now();
                     } else {
-                        fdel_ns = now;
-                        ftip_set("再点一次删除，4 秒内有效");
+                        fdel_ns = 1;
+                        ftip_set("再点一次删除，点别处取消");
                     }
                 }
             }
@@ -4834,7 +4833,11 @@ int main(void) {
             }
         }
 
-        /* 鼠标 */
+        /* 鼠标：一批事件里可能有"按下"又有"抬起"。
+           以前只看最后一条，重绘慢的那一下就把整次点击吞了——
+           双击、点按钮偶发失灵就是这么来的。现在逐条看边沿。 */
+        int press_edge = 0, right_edge = 0;
+        int epx = cx, epy = cy;
         if (mfd >= 0) {
             for (;;) {
                 int n = (int)sys_read(mfd, rec, sizeof(rec));
@@ -4842,20 +4845,31 @@ int main(void) {
                     break;
                 }
                 if (rec[0] == 2) {
+                    int nb = rec[3] & 7;
+                    if ((nb & 1) && !(cbtn & 1)) {
+                        press_edge = 1;
+                        epx = rec[1];
+                        epy = rec[2];
+                    }
+                    if ((nb & 6) && !(cbtn & 6)) {
+                        right_edge = 1;
+                        epx = rec[1];
+                        epy = rec[2];
+                    }
                     cx = rec[1];
                     cy = rec[2];
-                    cbtn = rec[3] & 7;
+                    cbtn = nb;
                     changed = 1;
                 }
             }
         }
 
-        if ((cbtn & 1) && !(prev_btn & 1)) {
-            handle_click(cx, cy);
+        if (press_edge) {
+            handle_click(epx, epy);
             changed = 1;
         }
-        if ((cbtn & 6) && !(prev_btn & 6)) {
-            handle_right(cx, cy);
+        if (right_edge) {
+            handle_right(epx, epy);
             changed = 1;
         }
         if (g_drag && (cbtn & 1)) {
