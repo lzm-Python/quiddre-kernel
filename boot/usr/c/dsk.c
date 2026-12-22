@@ -1853,15 +1853,15 @@ static const int theme_light[THEME_N] = { 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1 };
    只换端点颜色，不改形状——所以每一档跟原来的深空是同一个"长相"。 */
 static const unsigned theme_near[THEME_N] = {
     0x14263Fu, 0x0C3340u, 0x221838u, 0x32241Bu, 0x14302Eu, 0x281A42u, 0x371A26u, 0x212932u,
-    0xFAFCFFu, 0xFBF7F0u, 0xF2FAFAu, 0xFDF7F9u
+    0xFFFFFFu, 0xFDFAF4u, 0xF6FDFDu, 0xFFFAFCu
 };
 static const unsigned theme_mid[THEME_N] = {
     0x0A1526u, 0x061A22u, 0x110C22u, 0x1A100Bu, 0x091A18u, 0x130D24u, 0x1C0C13u, 0x111820u,
-    0xE9EFF7u, 0xEDE6DAu, 0xDDEDECu, 0xF1E3E8u
+    0xEDF2F9u, 0xF0E8DAu, 0xE0F0EFu, 0xF3E4EAu
 };
 static const unsigned theme_far[THEME_N] = {
     0x03060Bu, 0x02070Au, 0x040309u, 0x070302u, 0x020605u, 0x040309u, 0x070305u, 0x04070Au,
-    0xC9D6E6u, 0xD2C7B4u, 0xB9D4D2u, 0xD8C2CBu
+    0xB8C8DCu, 0xC9BAA4u, 0xAECDCBu, 0xCFB6C2u
 };
 static int g_theme;
 static int g_grid_on = 1;
@@ -2174,8 +2174,9 @@ static void port_pill(int px, int py, int kind, int maxed, int hot) {
 static void draw_window_frame(struct win *w, int focused) {
     int r = 14;
     /* 软投影：三层外扩，压一点黑 */
-    blend_round(w->x - 7, w->y - 5, w->w + 14, w->h + 16, r + 7, 0x000000u, 14);
-    blend_round(w->x - 4, w->y - 3, w->w + 8, w->h + 10, r + 4, 0x000000u, 20);
+    unsigned sh = g_light ? 0x7C90A8u : 0x000000u;
+    blend_round(w->x - 7, w->y - 5, w->w + 14, w->h + 16, r + 7, sh, g_light ? 11 : 14);
+    blend_round(w->x - 4, w->y - 3, w->w + 8, w->h + 10, r + 4, sh, g_light ? 16 : 20);
 
     /* 玻璃底色 */
     blend_round(w->x, w->y, w->w, w->h, r, 0x101A2Cu, 214);
@@ -2989,9 +2990,9 @@ static void open_set(void) {
     w->accent = 0xC28A3Eu;
     if (!w->w) {
         w->x = 110;
-        w->y = TB + 26;
+        w->y = TB + 14;
         w->w = 552;
-        w->h = 592;
+        w->h = 614;
         if (w->x + w->w > W - 16) w->x = W - 16 - w->w;
         if (w->y + w->h > H - TASKBAR - 16) w->h = H - TASKBAR - 16 - w->y;
     }
@@ -3747,11 +3748,15 @@ static void draw_cursor(void) {
         p.accent = 0x1A5496;
     }
 
+    int save = g_light;
+    g_light = 0;    /* 光标自己按落点亮度选深浅，别再被整屏翻一次 */
     if (kind == CUR_TEXT) {
         cur_text(0, 0, &p);
+        g_light = save;
         return;
     }
     cur_shape(kind, &p);
+    g_light = save;
 }
 
 /* ---------------- 整屏 ---------------- */

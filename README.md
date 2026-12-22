@@ -287,6 +287,20 @@ APIC/IOAPIC 接管中断（8259 退回备用）、内核堆自旋锁、dmesg 环
 
 详见 `docs/QK-0.2-第二十一批.md`。
 
+## 第二十二批：TCP 与第一个 HTTP 请求
+
+- `kernel/tcp.c`：4 个连接槽、每槽 16 KiB 接收缓冲；主动连接三次握手、停等发送（1460 字节/段，
+  800 ms RTO、最多 5 次重发）、只接按序段、重复与乱序段回当前 ACK、FIN/ACK 关闭；校验和带伪首部。
+- `net.c` 新增 `net_ip_send()` 与 `next_hop()`：目的不在本网段时把帧交给网关，IP 目的地址不变。
+  这是第一版连不上任何外网地址的真正原因。
+- `tcp_selftest()`：解析 example.com → 连 80 → `GET / HTTP/1.0` → 打印状态行与正文开头。
+
+实测：`[http] example.com 888 bytes, status: HTTP/1.1 200 OK`。
+
+明确没做：拥塞控制、窗口缩放、SACK、乱序重组、TLS、HTTP/1.1 分块。
+
+详见 `docs/QK-0.2-第二十二批.md`。
+
 ## 版权
 
 © 2026 Quiddre (LZM). All Rights Reserved. 30 年不闭源。

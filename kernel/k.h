@@ -355,6 +355,19 @@ int net_ping(const uint8_t ip[4], int seq, uint32_t timeout_ms);
 int net_resolve(const char *name, uint8_t ip[4], uint32_t timeout_ms);
 uint64_t net_rx_frames(void);
 uint64_t net_tx_frames(void);
+void net_pump(void);
+int net_ip_send(const uint8_t dip[4], uint8_t proto, const void *pl, int n);
+
+/* ---------- 第二十二批：TCP（tcp.c） ----------
+ * 主动连接、停等发送、按序接收、超时重传。拥塞控制留白。 */
+void tcp_input(const uint8_t *src, const uint8_t *tcp, int n);
+int tcp_connect(const uint8_t ip[4], uint16_t port, uint32_t timeout_ms);
+int tcp_send(int idx, const void *buf, int len);
+int tcp_recv(int idx, void *buf, int cap, uint32_t timeout_ms);
+int tcp_close(int idx);
+int tcp_state(int idx);
+int tcp_peer_closed(int idx);
+void tcp_selftest(void);
 void net_task(void);                      /* 开机自检线程：DHCP -> ping -> DNS */
 
 /* AHCI 交给 ring3 文件服务的东西：寄存器窗口 + DMA 区的物理地址 */

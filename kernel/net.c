@@ -316,7 +316,7 @@ static void net_dispatch(const uint8_t *f, int n) {
     }
 }
 
-static void net_pump(void) {
+void net_pump(void) {
     uint8_t buf[FRAME_MAX];
     int n;
     while ((n = net_recv_frame(buf, FRAME_MAX)) > 0) {
@@ -355,6 +355,40 @@ static int ip_send_from(const uint8_t sip[4], const uint8_t dm[6], const uint8_t
 static int ip_send(const uint8_t dm[6], const uint8_t dip[4], uint8_t proto,
                    const void *payload, int n) {
     return ip_send_from(g_ip, dm, dip, proto, payload, n);
+}
+
+/* 给 tcp.c 用：自己查 ARP（没有就先问一次），再发。
+ * 上层只关心"把这段字节送到这个 IP"，MAC 与以太网头不该漏到 TCP 里。 */
+static const uint8_t *next_hop(const uint8_t dip[4]) {
+    for (int i = 0; i < 4; i++) {
+        if ((dip[i] & g_mask[i]) != (g_ip[i] & g_mask[i])) {
+            return g_gw; /* 不在本网段：以太网帧交给网关，IP 目的地址不变 */
+        }
+    }
+    return dip;
+}
+
+int net_ip_send(const uint8_t dip[4], uint8_t proto, const void *pl, int n) {
+    uint8_t mac[6];
+    const uint8_t *hop = next_hop(dip);
+    if (g_state != 1) {
+        return -1;
+    }
+    if (!arp_lookup(hop, mac)) {
+        arp_send(1, hop, hop);
+        uint64_t t0 = timer_ticks();
+        while (timer_ticks() - t0 < 1000) {
+            net_pump();
+            if (arp_lookup(hop, mac)) {
+                break;
+            }
+            sched_sleep(2);
+        }
+        if (!arp_lookup(hop, mac)) {
+            return -1;
+        }
+    }
+    return ip_send(mac, dip, proto, pl, n);
 }
 
 static int udp_send_from(const uint8_t sip[4], const uint8_t dm[6], const uint8_t dip[4],
@@ -810,6 +844,8 @@ static void ip_in(const uint8_t *p, int n) {
         icmp_in(src, p + ihl, tot - ihl);
     } else if (proto == 17) {
         udp_in(src, p + ihl, tot - ihl);
+    } else if (proto == 6) {
+        tcp_input(src, p + ihl, tot - ihl);
     }
 }
 
@@ -985,6 +1021,7 @@ void net_task(void) {
     } else {
         kprintf("[net] dns www.baidu.com failed\n");
     }
+    tcp_selftest();
     kprintf("[net] rx=%u tx=%u\n", (unsigned)g_rx_frames, (unsigned)g_tx_frames);
     sched_exit();
 }
