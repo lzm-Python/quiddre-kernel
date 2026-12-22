@@ -393,6 +393,44 @@ int gcm_decrypt(const uint8_t key[16], const uint8_t nonce[12], const uint8_t *a
                 const uint8_t *in, int n, uint8_t *out);
 void x25519(uint8_t out[32], const uint8_t scalar[32], const uint8_t point[32]);
 int crypto_selftest(void);
+void sha384(const void *data, int n, uint8_t out[48]);
+void sha512(const void *data, int n, uint8_t out[64]);
+
+/* ---------- 第二十四批：公钥验签（pk.c） ----------
+ * 只有"验"，没有"签"；大数 2048 位；P-256/P-384 + RSA PKCS#1 v1.5。 */
+enum { CURVE_P256 = 1, CURVE_P384 = 2 };
+int ecdsa_verify(int curve_id, const uint8_t *pub, int publen, const uint8_t *hash, int hlen,
+                 const uint8_t *sig, int siglen);
+int rsa_pkcs1_verify(const uint8_t *n, int nlen, const uint8_t *e, int elen, const uint8_t *sig,
+                     int siglen, const uint8_t *hash, int hlen, int hash_id);
+
+/* ---------- 第二十四批：X.509（x509.c + roots.c） ---------- */
+struct x509_key {
+    int kind; /* 1 EC, 2 RSA */
+    int curve;
+    const uint8_t *pub;
+    int publen;
+    const uint8_t *n;
+    int nlen;
+    const uint8_t *e;
+    int elen;
+};
+
+struct x509_root {
+    const uint8_t *der;
+    int len;
+};
+
+extern const struct x509_root g_roots[];
+extern const int g_root_count;
+extern const uint8_t g_root_testenv[];
+extern const int g_root_testenv_len;
+
+int x509_leaf_key(const uint8_t *der, int len, struct x509_key *k);
+int x509_sig_check(const struct x509_key *k, int alg, const uint8_t *msg, int mlen, const uint8_t *sig,
+                   int siglen);
+int x509_verify(const uint8_t **ders, const int *lens, int count, const char *host, char *why,
+                int whycap, char *cn_out, int cncap);
 
 /* ---------- 第二十三批：TLS 1.3 客户端（tls.c） ----------
  * 只支持 TLS_AES_128_GCM_SHA256 + x25519；不做证书验证（日志里会明说）。 */

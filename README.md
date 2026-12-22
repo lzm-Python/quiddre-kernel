@@ -319,6 +319,25 @@ APIC/IOAPIC 接管中断（8259 退回备用）、内核堆自旋锁、dmesg 环
 
 详见 `docs/QK-0.2-第二十三批.md`。
 
+## 第二十四批：证书链验证
+
+- `kernel/pk.c`：2048 位大数、CIOS Montgomery、模幂与模逆；P-256 / P-384 的
+  Jacobian 点运算与 ECDSA 验签；RSA PKCS#1 v1.5 验签。
+- `kernel/crypto.c`：追加 SHA-384 / SHA-512。
+- `kernel/x509.c`：DER 零拷贝解析、拼链、逐级验签、内置根锚定、
+  SAN 域名比对（含单层通配）。
+- `kernel/roots.c`：16 张公共根 + 1 张测试环境网关根（每次命中都标
+  `TEST-ENV alb gateway, NOT a public CA`）。
+- `tls.c`：验 CertificateVerify（证明服务器持有叶子私钥）、检验完整证书链，
+  失败即断；日志不再出现 `cert NOT verified`。
+
+实测：`[x509] tamper test: tampered=rejected restored=trusted`，
+`chain TRUSTED ... (CN=example.com)` 之后仍拿到 888 字节的 200 OK。
+
+明确没做：有效期（内核无 RTC）、吊销、RSA-PSS、Ed25519。
+
+详见 `docs/QK-0.2-第二十四批.md`。
+
 ## 版权
 
 © 2026 Quiddre (LZM). All Rights Reserved. 30 年不闭源。

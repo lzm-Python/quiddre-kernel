@@ -623,7 +623,7 @@ struct fsrep {
     unsigned char pad[3];
 };
 enum { FS_OP_INFO = 1, FS_OP_LIST = 2, FS_OP_READ = 3, FS_OP_WRITE = 4, FS_OP_DEL = 5,
-       FS_OP_CFG = 7 };
+       FS_OP_CFG = 7, FS_OP_RENAME = 8 };
 
 /* b31：拼音候选栏。悬在输入行下面，不抢终端的正文位置。 */
 static void draw_ime(int x, int y, int rx, int maxw) {
@@ -1026,6 +1026,21 @@ static int hit_body(struct win *w, int x, int y) {
 }
 
 /* 当前获得焦点的窗口：栈顶那个没被最小化的 */
+static int focused_win(void);
+
+/* Alt+Tab：从当前焦点往后找一个真正开着的窗口叫起来 */
+static void cycle_win(void) {
+    int cur = focused_win();
+    for (int step = 1; step <= NWIN; step++) {
+        int i = (cur + step + NWIN) % NWIN;
+        if (wins[i].shown) {
+            wins[i].min = 0;
+            raise_win(i);
+            return;
+        }
+    }
+}
+
 static int focused_win(void) {
     for (int k = NWIN - 1; k >= 0; k--) {
         int i = order[k];
@@ -2347,6 +2362,12 @@ static struct { char name[40]; unsigned size; } fents[FILES_MAX];
 static int fn;
 static int fsel = -1;
 static int fpage;
+static int fedit;          /* 正在改名 */
+static int fnew;           /* 这次是新建，第一次敲字就把预填名整体换掉 */
+static char fnam[40];
+static int fcur;
+static unsigned long long fdel_ns;   /* 删除确认的时间戳，0 表示未武装 */
+static char ftip[64];      /* 工具条上的一行反馈 */
 static char fprev[1600];
 static int fprevn;
 static int floaded;
@@ -2414,6 +2435,19 @@ static int files_cols(int w) {
     return c < 1 ? 1 : c;
 }
 
+/* 一屏能放多少张卡：翻页、新建后定位都要用同一份算法 */
+static int files_per(struct win *w) {
+    int pad = 14;
+    int inner = w->w - 2 * pad;
+    int gridy = w->y + 48 + 42;
+    int prevh = (w->h > 420) ? 104 : 66;
+    int gridh = w->y + w->h - 12 - prevh - gridy;
+    int cols = files_cols(inner);
+    int rows = gridh / FCELL_H;
+    if (rows < 1) rows = 1;
+    return cols * rows;
+}
+
 /* 按扩展名给卡片上色，纯视觉约定，不参与逻辑 */
 static unsigned files_tone(const char *nm) {
     int i = 0, dot = -1;
@@ -2429,6 +2463,100 @@ static unsigned files_tone(const char *nm) {
     return 0x3E7BD6u;
 }
 
+
+static int fs_rename(const char *oldn, const char *newn);
+static int fs_erase(const char *nm);
+static int fnam_eq(const char *a, const char *b);
+
+/* 文件管理器工具条上的小按钮：k=0 刷新 1 删除 2 改名 3 新建 */
+static int fbtn_x(struct win *w, int k) {
+    return w->x + w->w - 14 - 52 - k * 60;
+}
+
+static void fbtn(int x, int y, int wd, const char *t, int hot, unsigned edge) {
+    round_fill(x, y, wd, 22, 7, hot ? 0x1A2C48u : 0x16263Cu);
+    round_stroke(x, y, wd, 22, 7, edge, 1);
+    int tw = text_width(t);
+    draw_text(x + (wd - tw) / 2, y + 3, t, hot ? 0xF2F8FFu : 0xB8C6DAu);
+}
+
+static void ftip_set(const char *t) {
+    int q = 0;
+    while (t[q] && q < 63) {
+        ftip[q] = t[q];
+        q++;
+    }
+    ftip[q] = 0;
+}
+
+/* 改名提交：只动目录项，不搬数据 */
+static void files_rename_commit(void) {
+    if (!fedit) {
+        return;
+    }
+    fedit = 0;
+    fnew = 0;
+    if (fsel < 0 || fsel >= fn || !fnam[0]) {
+        ftip_set("名字不能为空");
+        return;
+    }
+    for (int i = 0; fnam[i]; i++) {
+        if (fnam[i] == ' ' || fnam[i] == '/' || fnam[i] == '\\') {
+            ftip_set("名字里不能有空格或斜杠");
+            return;
+        }
+    }
+    char oldn[40];
+    int k = 0;
+    while (fents[fsel].name[k] && k < 39) {
+        oldn[k] = fents[fsel].name[k];
+        k++;
+    }
+    oldn[k] = 0;
+    if (fnam_eq(oldn, fnam)) {
+        ftip_set("");
+        return;
+    }
+    int rc = fs_rename(oldn, fnam);
+    if (rc == 0) {
+        files_load();
+        for (int j = 0; j < fn; j++) {
+            if (fnam_eq(fents[j].name, fnam)) {
+                int per = files_per(&wins[WIN_FILES]);
+                fsel = j;
+                fpage = per > 0 ? j / per : 0;
+                files_preview(j);
+                break;
+            }
+        }
+        ftip_set("已改名");
+    } else if (rc == -6) {
+        ftip_set("这个名字已经有了");
+    } else if (rc == -30) {
+        ftip_set("这张盘是只读的，改不了");
+    } else {
+        ftip_set("改名失败");
+    }
+}
+
+static void files_del_now(void) {
+    if (fsel < 0 || fsel >= fn) {
+        return;
+    }
+    int rc = fs_erase(fents[fsel].name);
+    fdel_ns = 0;
+    if (rc == 0) {
+        files_load();
+        fsel = -1;
+        fprevn = 0;
+        ftip_set("已删除");
+    } else if (rc == -30) {
+        ftip_set("这张盘是只读的，删不了");
+    } else {
+        ftip_set("删除失败");
+    }
+}
+
 static void draw_files(struct win *w) {
     if (!floaded) {
         files_load();
@@ -2438,25 +2566,39 @@ static void draw_files(struct win *w) {
     int top = w->y + 48;
     int inner = w->w - 2 * pad;
 
-    /* 工具条 */
+    /* 工具条：左边是路径/改名输入框，右边四个动作 */
     round_fill(x0, top, inner, 30, 9, 0x0E1828u);
-    draw_text(x0 + 12, top + 7, "此电脑 / QFS 根目录", 0xB8C6DAu);
-    {
-        char b[32];
-        int k = 0;
-        for (const char *p = "共 "; *p; p++) b[k++] = *p;
-        char num[12];
-        utoa10((unsigned)fn, num);
-        for (int q = 0; num[q]; q++) b[k++] = num[q];
-        for (const char *p = " 个文件"; *p; p++) b[k++] = *p;
-        b[k] = 0;
-        int bw = text_width(b);
-        draw_text(x0 + inner - bw - 12, top + 7, b, 0x7E93ACu);
-        /* 刷新：盘上文件变了，点一下重读 */
-        int rfx = x0 + inner - bw - 12 - 62;
-        round_fill(rfx, top + 4, 52, 22, 7, 0x16263Cu);
-        round_stroke(rfx, top + 4, 52, 22, 7, 0x4E7FA8u, 1);
-        draw_text(rfx + 10, top + 7, "刷新", 0xB8C6DAu);
+    if (fedit) {
+        round_fill(x0 + 10, top + 4, 372, 22, 7, 0x0A1526u);
+        round_stroke(x0 + 10, top + 4, 372, 22, 7, C_ACCENT, 1);
+        draw_text(x0 + 18, top + 7, fnam, 0xF2F8FFu);
+        int cw2 = text_width(fnam);
+        fill_rect(x0 + 18 + cw2 + 1, top + 7, 1, 15, 0x7FE3FFu);
+        draw_text(x0 + 392, top + 7, "回车确认  Esc 取消", 0x7E93ACu);
+    } else {
+        draw_text(x0 + 12, top + 7, "QFS 根目录", 0xB8C6DAu);
+        {
+            char b[24];
+            int k = 0;
+            char num[12];
+            utoa10((unsigned)fn, num);
+            for (int q = 0; num[q]; q++) b[k++] = num[q];
+            for (const char *p = " 个文件"; *p; p++) b[k++] = *p;
+            b[k] = 0;
+            draw_text(x0 + 96, top + 7, b, 0x7E93ACu);
+        }
+        if (ftip[0]) {
+            draw_text(x0 + 178, top + 7, ftip, 0x7FA8C8u);
+        }
+    }
+    if (!fedit) {
+        fbtn(fbtn_x(w, 3), top + 4, 52, "新建", 0, 0x4E7FA8u);
+        fbtn(fbtn_x(w, 2), top + 4, 52, "改名", fsel >= 0, 0x4E7FA8u);
+        fbtn(fbtn_x(w, 1), top + 4, 52,
+             (fdel_ns && (unsigned long long)sys_clock() - fdel_ns < 4000000000ull) ? "确认" : "删除",
+             fsel >= 0,
+             (fdel_ns && (unsigned long long)sys_clock() - fdel_ns < 4000000000ull) ? 0xFF6E6Eu : 0x4E7FA8u);
+        fbtn(fbtn_x(w, 0), top + 4, 52, "刷新", 0, 0x4E7FA8u);
     }
 
     /* 卡片网格 */
@@ -2591,6 +2733,105 @@ static void draw_files(struct win *w) {
     }
 }
 
+static int fs_rename(const char *oldn, const char *newn) {
+    int l = 0;
+    while (newn[l] && l < 39) l++;
+    return fs_call2(FS_OP_RENAME, oldn, 0, (unsigned)l, (unsigned int)g_admin, newn, 0, 0);
+}
+
+static int fs_make(const char *nm) {
+    return fs_call2(FS_OP_WRITE, nm, 0, 1, (unsigned int)g_admin, "\n", 0, 0);
+}
+
+static int fs_erase(const char *nm) {
+    return fs_call2(FS_OP_DEL, nm, 0, 0, (unsigned int)g_admin, 0, 0, 0);
+}
+
+static int fnam_eq(const char *a, const char *b) {
+    while (*a && *b) {
+        if (*a != *b) return 0;
+        a++;
+        b++;
+    }
+    return *a == *b;
+}
+
+/* 新建：找一个没被占用的 newN.txt */
+static void files_new(void) {
+    char nm[40];
+    for (int i = 1; i < 100; i++) {
+        int k = 0;
+        const char *p = "new";
+        while (*p) nm[k++] = *p++;
+        char d[4];
+        int m = 0, v = i;
+        if (v >= 10) d[m++] = (char)('0' + v / 10);
+        d[m++] = (char)('0' + v % 10);
+        for (int q = 0; q < m; q++) nm[k++] = d[q];
+        const char *e = ".txt";
+        while (*e) nm[k++] = *e++;
+        nm[k] = 0;
+        int used = 0;
+        for (int j = 0; j < fn; j++) {
+            if (fnam_eq(fents[j].name, nm)) {
+                used = 1;
+                break;
+            }
+        }
+        if (used) {
+            continue;
+        }
+        int rc = fs_make(nm);
+        if (rc == 0) {
+            files_load();
+            for (int j = 0; j < fn; j++) {
+                if (fnam_eq(fents[j].name, nm)) {
+                    int per = files_per(&wins[WIN_FILES]);
+                    fsel = j;
+                    fpage = per > 0 ? j / per : 0;
+                    files_preview(j);
+                    break;
+                }
+            }
+            /* 建完直接进改名，省得再去点一次 */
+            int k2 = 0;
+            while (nm[k2] && k2 < 38) {
+                fnam[k2] = nm[k2];
+                k2++;
+            }
+            fnam[k2] = 0;
+            fcur = k2;
+            fedit = 1;
+            {
+                const char *t = "已新建，改个名字按回车";
+                int q = 0;
+                while (t[q] && q < 63) {
+                    ftip[q] = t[q];
+                    q++;
+                }
+                ftip[q] = 0;
+            }
+        } else if (rc == -30) {
+            const char *t = "这张盘是只读的，写不进去";
+            int q = 0;
+            while (t[q] && q < 63) {
+                ftip[q] = t[q];
+                q++;
+            }
+            ftip[q] = 0;
+        } else {
+            const char *t = "新建失败";
+            int q = 0;
+            while (t[q] && q < 63) {
+                ftip[q] = t[q];
+                q++;
+            }
+            ftip[q] = 0;
+        }
+        return;
+    }
+}
+
 static void files_run(int idx) {
     if (idx < 0 || idx >= fn) {
         return;
@@ -2654,19 +2895,45 @@ static void files_click(struct win *w, int x, int y) {
             }
         }
     }
-    /* 工具条：刷新按钮 */
-    if (y >= w->y + 48 + 4 && y < w->y + 48 + 26) {
-        char b[32];
-        int k = 0;
-        for (const char *p = "共 "; *p; p++) b[k++] = *p;
-        char num[12];
-        utoa10((unsigned)fn, num);
-        for (int q = 0; num[q]; q++) b[k++] = num[q];
-        for (const char *p = " 个文件"; *p; p++) b[k++] = *p;
-        b[k] = 0;
-        int rfx = x0 + inner - text_width(b) - 12 - 62;
-        if (x >= rfx && x < rfx + 52) {
-            files_load();
+    /* 工具条：新建 / 改名 / 删除 / 刷新 */
+    if (!fedit && y >= w->y + 48 + 4 && y < w->y + 48 + 26) {
+        for (int k = 0; k < 4; k++) {
+            int bx = fbtn_x(w, k);
+            if (x < bx || x >= bx + 52) {
+                continue;
+            }
+            if (k == 0) {
+                files_load();
+                ftip_set("");
+            } else if (k == 3) {
+                fdel_ns = 0;
+                files_new();
+                fnew = 1;
+            } else if (k == 2) {
+                if (fsel >= 0 && fsel < fn) {
+                    int q = 0;
+                    while (fents[fsel].name[q] && q < 38) {
+                        fnam[q] = fents[fsel].name[q];
+                        q++;
+                    }
+                    fnam[q] = 0;
+                    fcur = q;
+                    fedit = 1;
+                    fnew = 0;
+                    fdel_ns = 0;
+                    ftip_set("改名：输完按回车");
+                }
+            } else {
+                if (fsel >= 0 && fsel < fn) {
+                    unsigned long long now = (unsigned long long)sys_clock();
+                    if (fdel_ns && now - fdel_ns < 4000000000ull) {
+                        files_del_now();
+                    } else {
+                        fdel_ns = now;
+                        ftip_set("再点一次删除，4 秒内有效");
+                    }
+                }
+            }
             return;
         }
     }
@@ -3269,16 +3536,22 @@ static void draw_dock(void) {
         }
         dock_glyph(i, cx0, cy0, g_dock_hover == i ? 0xEAF4FFu : 0xBDD2E6u);
 
-        int run = 0;
-        if (i == 0 || i == 1) {
+        int run = 0, rmin = 0;
+        if (i == 0) {
             run = wins[WIN_TERM].shown;
+            rmin = wins[WIN_TERM].min;
+        } else if (i == 1) {
+            run = wins[WIN_FILES].shown;
+            rmin = wins[WIN_FILES].min;
         } else if (i == 2) {
-            run = wins[WIN_APP1].shown;
+            run = wins[WIN_APP1].shown || wins[WIN_APP2].shown;
+            rmin = wins[WIN_APP1].shown ? wins[WIN_APP1].min : wins[WIN_APP2].min;
         } else if (i == 3) {
-            run = (i == 3) ? wins[WIN_SET].shown : wins[WIN_SYS].shown;
+            run = wins[WIN_SET].shown;
+            rmin = wins[WIN_SET].min;
         }
         if (run) {
-            fill_rect(cx0 - 2, y + s + 6, 5, 3, 0x7FE3FFu);
+            fill_rect(cx0 - 2, y + s + 6, 5, 3, rmin ? 0x3D6E92u : 0x7FE3FFu);
         }
     }
 
@@ -4468,7 +4741,32 @@ int main(void) {
                 if (n < 1) {
                     break;
                 }
-                if (ch == 0x1F) {
+                if (fedit && focused_win() == WIN_FILES) {
+                    if (ch == '\n' || ch == '\r') {
+                        files_rename_commit();
+                    } else if (ch == 27) {
+                        fedit = 0;
+                        fnew = 0;
+                        ftip_set("已取消");
+                    } else if (ch == 8 || ch == 127) {
+                        if (fcur > 0) {
+                            fcur--;
+                            fnam[fcur] = 0;
+                        }
+                    } else if (ch >= 32 && ch < 127 && fcur < 36) {
+                        if (fnew) {
+                            fcur = 0;
+                            fnam[0] = 0;
+                            fnew = 0;
+                        }
+                        fnam[fcur++] = ch;
+                        fnam[fcur] = 0;
+                    }
+                    continue;
+                }
+                if (ch == 0x18) {
+                    cycle_win();
+                } else if (ch == 0x1F) {
                     g_ime_on = !g_ime_on;
                     g_ime = g_ime_on;
                     plen = 0;

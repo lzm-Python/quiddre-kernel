@@ -56,7 +56,7 @@ struct qfs_super {
 };
 
 enum { FS_OP_INFO = 1, FS_OP_LIST, FS_OP_READ, FS_OP_WRITE, FS_OP_DEL, FS_OP_MKFS,
-       FS_OP_CFG };
+       FS_OP_CFG, FS_OP_RENAME };
 
 /* 写权限占位符：等能力位做完之前，只有带这个口令的请求能动盘 */
 /* 第十七批：不再写死口令，开机向内核领一个随机授权字，只有 fsd/wm/init 领得到 */
@@ -845,7 +845,8 @@ static int qfs_mkfs(void) {
     g_sb.file_count = 0;
     g_sb.table_sector = QFS_TABLE_SEC;
     g_sb.data_sector = QFS_DATA_SEC;
-    g_sb.total_sectors = g_sectors;
+    /* 最后 512 字节留给设置区（主题/网格/深浅色），文件数据不许用它 */
+    g_sb.total_sectors = g_sectors > 8 ? g_sectors - 1 : g_sectors;
     g_sb.reserved[0] = g_sb.reserved[1] = g_sb.reserved[2] = 0;
     unsigned char *sb = (unsigned char *)&g_sb;
     for (unsigned i = sizeof(g_sb); i < 512; i++) {
@@ -1027,11 +1028,49 @@ static void serve_user(struct fsreq *q) {
         }
         r.status = qfs_mkfs();
         u_send(&r, 0, 0);
+    } else if (q->op == FS_OP_RENAME) {
+        /* 只改目录项名字，数据区一个字节都不搬 —— 重命名大文件也安全 */
+        if (g_admin == 0 || (q->flags & 0xFFFF) != (g_admin & 0xFFFFu)) {
+            r.status = -13;
+            u_send(&r, 0, 0);
+            return;
+        }
+        if (g_backend == 2) {
+            r.status = -30; /* EROFS */
+            u_send(&r, 0, 0);
+            return;
+        }
+        struct qfs_entry *e = tbl_find(q->name);
+        if (!e) {
+            r.status = -4;
+            u_send(&r, 0, 0);
+            return;
+        }
+        unsigned int nl = q->len;
+        if (nl == 0 || nl > 39) {
+            r.status = -22;
+            u_send(&r, 0, 0);
+            return;
+        }
+        if (read_exact(g_req, (unsigned char *)lb, (int)nl) != (int)nl) {
+            r.status = -12;
+            u_send(&r, 0, 0);
+            return;
+        }
+        lb[nl] = 0;
+        if (tbl_find(lb) && tbl_find(lb) != e) {
+            r.status = -6; /* 重名 */
+            u_send(&r, 0, 0);
+            return;
+        }
+        entry_set_name(e, lb);
+        r.status = qfs_sync();
+        u_send(&r, 0, 0);
     } else if (q->op == FS_OP_CFG) {
         /* 盘最末尾一个扇区当设置区，和 QFS 不打架，没格式化也能用 */
         /* QFS 数据区上限一律看超级块：ata 与 ramdisk 两条路都会填 g_sb */
         unsigned int lim = g_sb.total_sectors;
-        if (!g_present || g_ata_sec < lim + 4) {
+        if (!g_present || g_ata_sec < 4 || g_ata_sec < lim) {
             r.status = -31; /* ENOSPC：盘上没有留给设置的尾巴 */
             u_send(&r, 0, 0);
             return;
@@ -1076,6 +1115,56 @@ static void serve_user(struct fsreq *q) {
     }
 }
 
+/* 盘上还得是空白：只有前 512 字节全 0 才敢动手格式化，
+   盘里已经有别人的东西就绝不碰，退回只读的内存盘。 */
+static int disk_is_blank(void) {
+    if (!g_present) {
+        return 0;
+    }
+    if (ata_read(0, 1, g_sec) != 0) {
+        return 0;
+    }
+    for (int i = 0; i < 512; i++) {
+        if (g_sec[i] != 0) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* 第一次上机：把 ISO 内嵌的那份 qfs（22 个示例程序）搬进真盘，
+   顺手把盘格式化成 QFS。这样装完盘就是可读写的，不是空壳。 */
+static int seed_disk_from_mod(void) {
+    if (g_mod_len < 512) {
+        return -1;
+    }
+    static struct qfs_entry save[QFS_MAX_FILES];
+    unsigned long base = (unsigned long)QFS_TABLE_SEC * 512;
+    for (int i = 0; i < QFS_MAX_FILES; i++) {
+        for (int k = 0; k < 64; k++) {
+            ((unsigned char *)&save[i])[k] = MOD_VA[base + i * 64 + k];
+        }
+    }
+    int mrc = qfs_mkfs();
+    if (mrc != 0) {
+        printf("[fsd] mkfs failed rc=%d\n", mrc);
+        return -2;
+    }
+    int n = 0;
+    for (int i = 0; i < QFS_MAX_FILES; i++) {
+        if (!save[i].name[0] || save[i].size == 0) {
+            continue;
+        }
+        const unsigned char *src = MOD_VA + (unsigned long)save[i].start * 512;
+        if (qfs_write_file(save[i].name, src, save[i].size) == 0) {
+            n++;
+        }
+    }
+    ata_flush();
+    printf("[fsd] blank disk: mkfs + moved %d files from ISO\n", n);
+    return 0;
+}
+
 static void serve_kernel(struct fsreq *q) {
     struct fsrep r;
     unsigned char *rp = (unsigned char *)&r;
@@ -1091,6 +1180,13 @@ static void serve_kernel(struct fsreq *q) {
            现在只认长度：>=512 字节就当作内核把整块 qfs.img 递过来了。 */
         if (q->len >= 512) {
             g_mod_len = q->len;
+            if (!g_backend && g_present && disk_is_blank()) {
+                /* 全新盘：格式化并搬示例文件，从此这台机器可读可写 */
+                if (seed_disk_from_mod() == 0) {
+                    int arc = mount_ata();
+                    printf("[fsd] disk ready: rc=%d files=%d\n", arc, (int)g_sb.file_count);
+                }
+            }
             if (!g_backend) {
                 int mrc = mount_mod();
                 if (mrc != 0) {

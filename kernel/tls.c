@@ -40,6 +40,17 @@ struct tls {
 
 static struct tls g_tls;
 
+/* 服务器证书链（DER 原样存，最长 6 张、共 24 KiB） */
+static uint8_t g_chain_pool[24576];
+static int g_chain_pool_used;
+static const uint8_t *g_chain_der[6];
+static int g_chain_len[6];
+static int g_chain_n;
+static struct x509_key g_leaf_key;
+static int g_leaf_key_ok;
+static char g_chain_why[128];
+static char g_chain_cn[96];
+
 static void mc(void *d, const void *s, int n) {
     uint8_t *a = (uint8_t *)d;
     const uint8_t *b = (const uint8_t *)s;
@@ -303,7 +314,7 @@ static int build_client_hello(struct tls *t, const char *host, uint8_t *out, int
     w16(&w, 8);
     w16(&w, 6);
     w16(&w, 0x0403); /* ecdsa_secp256r1_sha256 */
-    w16(&w, 0x0804); /* rsa_pss_rsae_sha256 */
+    w16(&w, 0x0503); /* ecdsa_secp384r1_sha384 */
     w16(&w, 0x0401); /* rsa_pkcs1_sha256 */
 
     /* supported_versions: TLS 1.3 */
@@ -335,6 +346,114 @@ static int build_client_hello(struct tls *t, const char *host, uint8_t *out, int
         return -1;
     }
     return end;
+}
+
+/* ---------- Certificate / CertificateVerify ---------- */
+static void chain_reset(void) {
+    g_chain_pool_used = 0;
+    g_chain_n = 0;
+    g_leaf_key_ok = 0;
+    g_chain_why[0] = 0;
+    g_chain_cn[0] = 0;
+}
+
+/* Certificate: context<1> + list<3>，每项 cert_data<3> + extensions<2> */
+static int parse_cert_message(const uint8_t *b, int n) {
+    chain_reset();
+    if (n < 4) {
+        return 0;
+    }
+    int i = 0;
+    int ctx = b[i++];
+    i += ctx;
+    if (i + 3 > n) {
+        return 0;
+    }
+    int list = (b[i] << 16) | (b[i + 1] << 8) | b[i + 2];
+    i += 3;
+    int end = i + list;
+    if (end > n) {
+        end = n;
+    }
+    while (i + 3 <= end && g_chain_n < 6) {
+        int clen = (b[i] << 16) | (b[i + 1] << 8) | b[i + 2];
+        i += 3;
+        if (clen <= 0 || i + clen > end) {
+            return 0;
+        }
+        if (g_chain_pool_used + clen > (int)sizeof(g_chain_pool)) {
+            return 0;
+        }
+        mc(g_chain_pool + g_chain_pool_used, b + i, clen);
+        g_chain_der[g_chain_n] = g_chain_pool + g_chain_pool_used;
+        g_chain_len[g_chain_n] = clen;
+        g_chain_pool_used += clen;
+        g_chain_n++;
+        i += clen;
+        if (i + 2 > end) {
+            break;
+        }
+        int el = (b[i] << 8) | b[i + 1];
+        i += 2 + el;
+    }
+    if (!g_chain_n) {
+        return 0;
+    }
+    g_leaf_key_ok = x509_leaf_key(g_chain_der[0], g_chain_len[0], &g_leaf_key);
+    kprintf("[tls] certificate chain: %d cert(s), leaf key %s\n", g_chain_n,
+            g_leaf_key_ok ? (g_leaf_key.kind == 1 ? "ECDSA" : "RSA") : "unparsed");
+    return g_leaf_key_ok;
+}
+
+/* CertificateVerify: 签名覆盖 "64 个空格 + 上下文串 + 0 + transcript hash" */
+static int verify_cert_verify(struct tls *t, const uint8_t *b, int n) {
+    if (n < 4 || !g_leaf_key_ok) {
+        return 0;
+    }
+    int scheme = (b[0] << 8) | b[1];
+    int slen = (b[2] << 8) | b[3];
+    if (n < 4 + slen) {
+        return 0;
+    }
+    int alg;
+    switch (scheme) {
+    case 0x0403:
+        alg = 1;
+        break;
+    case 0x0503:
+        alg = 2;
+        break;
+    case 0x0401:
+        alg = 3;
+        break;
+    case 0x0501:
+        alg = 4;
+        break;
+    case 0x0601:
+        alg = 5;
+        break;
+    default:
+        kprintf("[tls] unsupported CertificateVerify scheme %04x\n", scheme);
+        return 0;
+    }
+    static uint8_t content[64 + 33 + 1 + 32];
+    int k = 0;
+    for (int i = 0; i < 64; i++) {
+        content[k++] = ' ';
+    }
+    const char *ctxs = "TLS 1.3, server CertificateVerify";
+    for (int i = 0; ctxs[i]; i++) {
+        content[k++] = (uint8_t)ctxs[i];
+    }
+    content[k++] = 0;
+    uint8_t th[32];
+    th_hash(t, th);
+    mc(content + k, th, 32);
+    k += 32;
+    if (!x509_sig_check(&g_leaf_key, alg, content, k, b + 4, slen)) {
+        return 0;
+    }
+    return 1;
 }
 
 /* ---------- ServerHello ---------- */
@@ -448,22 +567,33 @@ static int do_handshake(struct tls *t, const char *host) {
     expand_key_iv(s_hs, t->s_hs_key, t->s_hs_iv);
     t->state = 1;
     /* 明文握手的中间几位：EncryptedExtensions / Certificate / CertificateVerify / Finished */
-    int seen_cert = 0, seen_cv = 0, seen_fin = 0;
+    int seen_ee = 0, seen_cert = 0, seen_cv = 0, seen_fin = 0;
     for (;;) {
         if (!hs_next(t, &type, &body, &blen, 8000)) {
             kprintf("[tls] handshake stalled (cert=%d cv=%d fin=%d)\n", seen_cert, seen_cv, seen_fin);
             return 0;
         }
-        if (type == 8 || type == 11 || type == 15) {
-            if (type == 8) {
-                seen_cert |= 1;
+        if (type == 11) {
+            if (!parse_cert_message(body, blen)) {
+                kprintf("[tls] certificate message unusable\n");
+                return 0;
             }
-            if (type == 11) {
-                seen_cert |= 2;
+            seen_cert = 1;
+            hs_done(t, body, blen);
+            continue;
+        }
+        if (type == 15) {
+            if (!verify_cert_verify(t, body, blen)) {
+                kprintf("[tls] CertificateVerify FAILED\n");
+                return 0;
             }
-            if (type == 15) {
-                seen_cv = 1;
-            }
+            kprintf("[tls] CertificateVerify ok (leaf key proves possession)\n");
+            seen_cv = 1;
+            hs_done(t, body, blen);
+            continue;
+        }
+        if (type == 8) {
+            seen_ee = 1;
             hs_done(t, body, blen);
             continue;
         }
@@ -492,8 +622,21 @@ static int do_handshake(struct tls *t, const char *host) {
         /* 其它消息一律吃进 transcript 往前走 */
         hs_done(t, body, blen);
     }
-    if (!seen_cert || !seen_fin) {
-        kprintf("[tls] incomplete server flight\n");
+    if (!seen_ee || !seen_cert || !seen_cv || !seen_fin) {
+        kprintf("[tls] incomplete server flight (ee=%d cert=%d cv=%d fin=%d)\n", seen_ee, seen_cert,
+                seen_cv, seen_fin);
+        return 0;
+    }
+
+    /* 证书链：拼链、逐级验签、查内置根、比域名 */
+    if (g_chain_n == 0) {
+        kprintf("[tls] no certificate received\n");
+        return 0;
+    }
+    int trusted = x509_verify(g_chain_der, g_chain_len, g_chain_n, host, g_chain_why,
+                              sizeof(g_chain_why), g_chain_cn, sizeof(g_chain_cn));
+    kprintf("[tls] chain %s: %s (CN=%s)\n", trusted ? "TRUSTED" : "REJECTED", g_chain_why, g_chain_cn);
+    if (!trusted) {
         return 0;
     }
 
@@ -526,7 +669,7 @@ static int do_handshake(struct tls *t, const char *host) {
     t->wseq = 0;
     t->rseq = 0;
     t->state = 2;
-    kprintf("[tls] handshake done (cert NOT verified)\n");
+    kprintf("[tls] handshake done, server authentication ok\n");
     return 1;
 }
 
@@ -569,7 +712,9 @@ int tls_https_get(const char *host, const char *path, char *out, int cap) {
         uint8_t type;
         uint8_t *buf = t->rec;
         int bl;
-        if (!read_record(t, &type, buf, &bl, 4000)) {
+        if (!read_record(t, &type, buf, &bl, 10000)) {
+            kprintf("[tls] app read stopped (state=%d closed=%d got=%d)\n", tcp_state(t->conn),
+                    tcp_peer_closed(t->conn), total);
             break;
         }
         if (type == TLS_ALERT) {
@@ -591,7 +736,7 @@ int tls_https_get(const char *host, const char *path, char *out, int cap) {
     }
     out[total] = 0;
     tcp_close(t->conn);
-    return total;
+    return total > 0 ? total : -1;
 }
 
 static void https_probe(const char *host, const char *path) {
@@ -612,10 +757,29 @@ static void https_probe(const char *host, const char *path) {
     kprintf("\n");
 }
 
+/* 反证：把链上叶子的签名区改一个字节，验证必须失败；改回来必须恢复。
+ * 这一条比"验过了"更有说服力——它证明验签不是永远返回真。 */
+static void chain_tamper_test(const char *host) {
+    if (g_chain_n < 1 || g_chain_len[0] < 16) {
+        return;
+    }
+    uint8_t *der = (uint8_t *)g_chain_der[0];
+    int at = g_chain_len[0] - 8;
+    uint8_t save = der[at];
+    der[at] ^= 0x01;
+    char why[128], cn[96];
+    int bad = x509_verify(g_chain_der, g_chain_len, g_chain_n, host, why, sizeof(why), cn, sizeof(cn));
+    der[at] = save;
+    int good = x509_verify(g_chain_der, g_chain_len, g_chain_n, host, why, sizeof(why), cn, sizeof(cn));
+    kprintf("[x509] tamper test: tampered=%s restored=%s\n", bad ? "ACCEPTED(bug)" : "rejected",
+            good ? "trusted" : "still broken");
+}
+
 void tls_selftest(void) {
     if (!net_ready()) {
         return;
     }
     https_probe("example.com", "/");
+    chain_tamper_test("example.com");
     https_probe("www.baidu.com", "/");
 }

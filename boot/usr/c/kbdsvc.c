@@ -25,7 +25,7 @@ int main(void) {
     printf("[drv] register kbd -> %d\n", (int)sys_register("kbd", p[0]));
 
     sys_set_nonblock(3, 1);
-    int shift = 0, ctrl = 0, e0 = 0;
+    int shift = 0, ctrl = 0, e0 = 0, alt = 0;
     for (;;) {
         unsigned char sc = 0;
         long n = sys_read(3, &sc, 1);
@@ -39,6 +39,8 @@ int main(void) {
         }
         if (sc == 0x1D) { ctrl = 1; continue; }
         if (sc == 0x9D) { ctrl = 0; continue; }
+        if (sc == 0x38) { alt = 1; continue; }
+        if (sc == 0xB8) { alt = 0; continue; }
         if (sc == 0xE0) { e0 = 1; continue; }
         if (e0) {
             /* 扩展键：方向/Home/End/Delete，翻成 dsk 能认的控制字节 */
@@ -79,6 +81,12 @@ int main(void) {
                 char k = 0x1F;
                 sys_write(p[1], &k, 1);
             }
+            continue;
+        }
+        if (alt && c == '\t') {
+            /* Alt+Tab：切窗口，单独发一个码，别混进普通 Tab */
+            char k = 0x18;
+            sys_write(p[1], &k, 1);
             continue;
         }
         if (shift && c >= 'a' && c <= 'z') {
