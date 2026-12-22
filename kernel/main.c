@@ -79,12 +79,20 @@ void kmain_main(void) {
     mouse_init();
     fs_take_module();
 
+    /* 第二十一批：网卡只在这里认一次。认到了就起一个自检线程，
+     * 认不到整段安静跳过——没有网卡不该影响一台单机桌面。 */
+    kprintf("[boot] network\n");
+    net_init();
+
     kprintf("[boot] interrupts on\n");
     cpu_sti();
 
     kprintf("[boot] scheduler online\n");
     sched_boot();
 
+    if (net_ready()) {
+        sched_spawn("netd", net_task);
+    }
     if (sched_spawn("init", init_task) < 0) {
         panic("cannot spawn init");
     }

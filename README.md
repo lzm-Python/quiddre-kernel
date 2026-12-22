@@ -257,6 +257,36 @@ APIC/IOAPIC 接管中断（8259 退回备用）、内核堆自旋锁、dmesg 环
 - 顶栏固定显示 `QUIDDRE VEK OS 0.2 | QK 0.2 (BASIS) | RING3 SHELL`，开机 banner 出自 shell 自己。
 - 顺带补了 `readdir` 系统调用（43）和 `qfs_list_names`，给内核侧自检留个口子；shell 的 `ls` 走的是 fs 服务。
 
+## 第二十一批：网络栈第一段（链路层到 UDP）
+
+第十九批写着"网卡不做"，这一批把它做了——浏览器要联网，绕不过去。
+
+- `kernel/net.c`：e1000（82540EM 家族）驱动，MMIO BAR0 映 64 KiB、`CTRL.RST` 复位、
+  `SLU|ASDE` 拉链路、收发各 32 项环、每项一整页缓冲、关中断纯轮询、MAC 取 `RAL0/RAH0`。
+- ARP：请求/应答/8 项表；ICMP：echo request/reply，identifier `0x514B`。
+- UDP + DHCP 客户端：DISCOVER/REQUEST 重发，`xid` 混淆，选项 1/3/6。
+  坑：QEMU slirp 对 DISCOVER 直接回 ACK、不给 OFFER，状态机放宽到"ACK 带地址即成立"。
+- DNS：只问 A，处理压缩指针与 CNAME，源端口走 40000+。
+- 新增 `pci_cfg_read/write`、`pci_find_nic()`，网卡定位留在 `pci.c`。
+- 开机起 `netd` 自检线程（`net_task`）：DHCP → ping 网关 → 解析 example.com / www.baidu.com，
+  结果全打在串口。没有网卡就整段跳过，单机桌面不受影响。
+
+实测（QEMU pc + e1000 + slirp）：
+
+```
+[net] nic 8086:100e at 0:3.0 bar0=febc0000
+[net] up: mac 52:54:00:12:34:56 link=1
+[net] dhcp ack (server skipped offer) 10.0.2.15
+[net] addr 10.0.2.15/255.255.255.0 gw 10.0.2.2 dns 10.0.2.3
+[net] ping gw ok
+[net] dns example.com = 104.20.23.154
+[net] dns www.baidu.com = 182.61.200.110
+```
+
+明确没做：TCP、分片重组、ARP 老化、IPv6、中断收包（`netd.qe` 下沉时再改）。
+
+详见 `docs/QK-0.2-第二十一批.md`。
+
 ## 版权
 
 © 2026 Quiddre (LZM). All Rights Reserved. 30 年不闭源。

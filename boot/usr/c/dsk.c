@@ -46,6 +46,47 @@ static unsigned long g_admin;
 
 /* ---------------- 基础绘制 ---------------- */
 
+/* 浅色模式：所有 UI 颜色在写像素那一刻统一换算。
+   暗的表面提亮成冷白，亮的文字压成墨黑，彩色保住色相只翻亮度。
+   壁纸不走这里（它自己按主题表算色），所以浅色壁纸=浅色壁纸，不会被翻两次。 */
+static int g_light;
+
+static unsigned lc(unsigned c) {
+    if (!g_light) {
+        return c;
+    }
+    int r = (int)((c >> 16) & 255), g = (int)((c >> 8) & 255), b = (int)(c & 255);
+    int mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+    int mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+    int sat = mx - mn;
+    int lum = (r * 77 + g * 151 + b * 28) >> 8;
+    if (sat > 44) {
+        int nl = 255 - lum;
+        if (nl < 68) {
+            nl = 68;
+        }
+        if (nl > 208) {
+            nl = 208;
+        }
+        int base = lum ? lum : 1;
+        int rr = r * nl / base, gg = g * nl / base, bb = b * nl / base;
+        if (rr > 255) rr = 255;
+        if (gg > 255) gg = 255;
+        if (bb > 255) bb = 255;
+        return ((unsigned)rr << 16) | ((unsigned)gg << 8) | (unsigned)bb;
+    }
+    int nl = 255 - lum;
+    if (nl > 250) {
+        nl = 250;
+    }
+    if (nl < 16) {
+        nl = 16;
+    }
+    int bb = nl + 3;
+    if (bb > 255) bb = 255;
+    return ((unsigned)nl << 16) | ((unsigned)nl << 8) | (unsigned)bb;
+}
+
 static void fill_rect(int x, int y, int w, int h, unsigned c) {
     if (x < 0) { w += x; x = 0; }
     if (y < 0) { h += y; y = 0; }
@@ -54,10 +95,11 @@ static void fill_rect(int x, int y, int w, int h, unsigned c) {
     if (w <= 0 || h <= 0) {
         return;
     }
+    unsigned cc = lc(c);
     for (int j = 0; j < h; j++) {
         unsigned *row = cv + (unsigned long)(y + j) * W;
         for (int i = 0; i < w; i++) {
-            row[x + i] = c;
+            row[x + i] = cc;
         }
     }
 }
@@ -76,6 +118,7 @@ static void blend_rect(int x, int y, int w, int h, unsigned c, int a) {
     if (w <= 0 || h <= 0) {
         return;
     }
+    c = lc(c);
     unsigned sr = (c >> 16) & 0xFF, sg = (c >> 8) & 0xFF, sb = c & 0xFF;
     for (int j = 0; j < h; j++) {
         unsigned *row = cv + (unsigned long)(y + j) * W;
@@ -142,8 +185,9 @@ static void round_fill(int x, int y, int w, int h, int r, unsigned c) {
         unsigned *row = cv + (unsigned long)yy * W;
         int a = left < 0 ? 0 : left;
         int b = right >= W ? W - 1 : right;
+        unsigned cc = lc(c);
         for (int k = a; k <= b; k++) {
-            row[k] = c;
+            row[k] = cc;
         }
     }
 }
@@ -181,6 +225,7 @@ static void round_vgrad(int x, int y, int w, int h, int r, unsigned top, unsigne
             right = x + w - r + dx - 1;
         }
         unsigned c = mix(top, bot, h > 1 ? (j * 255) / (h - 1) : 0);
+        c = lc(c);
         unsigned *row = cv + (unsigned long)yy * W;
         for (int k = left; k <= right; k++) {
             if (k < 0 || k >= W) {
@@ -230,7 +275,7 @@ static void round_stroke(int x, int y, int w, int h, int r, unsigned c, int th) 
                     in_inner = corner_in(i - 1, j - 1, ww - 2, hh - 2, rr > 1 ? rr - 1 : 1);
                 }
                 if (in && !in_inner) {
-                    row[px] = c;
+                    row[px] = lc(c);
                 }
             }
         }
@@ -466,13 +511,14 @@ static void glyph_ascii(int x, int y, unsigned cp, unsigned fg) {
                 continue;
             }
             if (bits & (0x80u >> i)) {
-                row[xx] = fg;
+                row[xx] = lc(fg);
             }
         }
     }
 }
 
 static void glyph_cjk(int x, int y, const unsigned char *g, unsigned fg) {
+    fg = lc(fg);
     for (int j = 0; j < CJK_H; j++) {
         int yy = y + j;
         if (yy < 0 || yy >= H) {
@@ -1614,6 +1660,7 @@ static void blend_px(int x, int y, unsigned c, int a) {
     if (a <= 0) {
         return;
     }
+    c = lc(c);
     unsigned *p = cv + (unsigned long)y * W + x;
     if (a >= 255) {
         *p = c;
@@ -1637,6 +1684,7 @@ static void blend_round(int x, int y, int w, int h, int r, unsigned c, int a) {
     if (r > w / 2) { r = w / 2; }
     if (r > h / 2) { r = h / 2; }
     if (r < 0) { r = 0; }
+    c = lc(c);
     unsigned sr = (c >> 16) & 0xFF, sg = (c >> 8) & 0xFF, sb = c & 0xFF;
     unsigned ia = (unsigned)(255 - a);
     for (int j = 0; j < h; j++) {
@@ -1794,20 +1842,26 @@ static int draw_tracked(int x, int y, const char *s, unsigned c, int sp) {
 /* ---------------- 壁纸：深蓝径向光 + 淡网格 + 星点 ---------------- */
 
 /* 壁纸主题：设置面板里可切，颜色只是三档渐变的端点 */
-#define THEME_N 8
+#define THEME_N 12
 static const char *theme_name[THEME_N] = {
-    "深空", "深海", "极夜", "暖褐", "青瓷", "紫夜", "玫瑰", "石墨"
+    "深空", "深海", "极夜", "暖褐", "青瓷", "紫夜", "玫瑰", "石墨",
+    "云白", "米灰", "淡青", "薄雾"
 };
+/* 后四套是浅色：壁纸反过来用亮端点，同时把整个 UI 切到浅色模式 */
+static const int theme_light[THEME_N] = { 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1 };
 /* 六档配色都沿用原来那套算法：中心偏左 26%、三档径向渐变、边缘压到近黑。
    只换端点颜色，不改形状——所以每一档跟原来的深空是同一个"长相"。 */
 static const unsigned theme_near[THEME_N] = {
-    0x14263Fu, 0x0C3340u, 0x221838u, 0x32241Bu, 0x14302Eu, 0x281A42u, 0x371A26u, 0x212932u
+    0x14263Fu, 0x0C3340u, 0x221838u, 0x32241Bu, 0x14302Eu, 0x281A42u, 0x371A26u, 0x212932u,
+    0xFAFCFFu, 0xFBF7F0u, 0xF2FAFAu, 0xFDF7F9u
 };
 static const unsigned theme_mid[THEME_N] = {
-    0x0A1526u, 0x061A22u, 0x110C22u, 0x1A100Bu, 0x091A18u, 0x130D24u, 0x1C0C13u, 0x111820u
+    0x0A1526u, 0x061A22u, 0x110C22u, 0x1A100Bu, 0x091A18u, 0x130D24u, 0x1C0C13u, 0x111820u,
+    0xE9EFF7u, 0xEDE6DAu, 0xDDEDECu, 0xF1E3E8u
 };
 static const unsigned theme_far[THEME_N] = {
-    0x03060Bu, 0x02070Au, 0x040309u, 0x070302u, 0x020605u, 0x040309u, 0x070305u, 0x04070Au
+    0x03060Bu, 0x02070Au, 0x040309u, 0x070302u, 0x020605u, 0x040309u, 0x070305u, 0x04070Au,
+    0xC9D6E6u, 0xD2C7B4u, 0xB9D4D2u, 0xD8C2CBu
 };
 static int g_theme;
 static int g_grid_on = 1;
@@ -2910,6 +2964,8 @@ static void set_click(struct win *w, int x, int y) {
         int by = set_row_y(w, i);
         if (x >= bx && x < bx + cw && y >= by && y < by + ch) {
             g_theme = i;
+            g_light = theme_light[i];
+            printf("[dsk] theme=%d light=%d\n", i, g_light);
             return;
         }
     }
@@ -2933,9 +2989,9 @@ static void open_set(void) {
     w->accent = 0xC28A3Eu;
     if (!w->w) {
         w->x = 110;
-        w->y = TB + 30;
+        w->y = TB + 26;
         w->w = 552;
-        w->h = 536;
+        w->h = 592;
         if (w->x + w->w > W - 16) w->x = W - 16 - w->w;
         if (w->y + w->h > H - TASKBAR - 16) w->h = H - TASKBAR - 16 - w->y;
     }

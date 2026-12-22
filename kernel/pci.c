@@ -119,3 +119,76 @@ uint64_t pci_find_ahci(uint32_t *ports_out) {
     }
     return 0;
 }
+
+/* 第二十一批：网卡要自己读配置空间，把底层的两个函数露出来。
+ * 上层（net.c）不重复实现 0xCF8/0xCFC 那一套，PCI 的事只住在 pci.c。 */
+uint32_t pci_cfg_read(uint8_t bus, uint8_t slot, uint8_t func, uint8_t off) {
+    return cfg_read(bus, slot, func, off);
+}
+
+void pci_cfg_write(uint8_t bus, uint8_t slot, uint8_t func, uint8_t off, uint32_t v) {
+    cfg_write32(bus, slot, func, off, v);
+}
+
+/* 找一块以太网卡：优先点名 e1000 家族，认不出来就退到"Intel 的 class 02"。
+ * 只认 Intel 是有意的——驱动只写了一份 e1000，把 Realtek 认进来只会白跑。 */
+int pci_find_nic(struct pci_dev *out) {
+    static const uint16_t ids[] = {0x100E, 0x100F, 0x1015, 0x10D3, 0x10F6, 0x1533, 0x153A, 0x15B8};
+    int have_fallback = 0;
+    struct pci_dev fb;
+    for (int bus = 0; bus < 8; bus++) {
+        for (int slot = 0; slot < 32; slot++) {
+            for (int func = 0; func < 8; func++) {
+                uint32_t v = cfg_read((uint8_t)bus, (uint8_t)slot, (uint8_t)func, 0);
+                uint16_t vendor = (uint16_t)(v & 0xFFFF);
+                if (vendor == 0xFFFF) {
+                    if (func == 0) {
+                        break;
+                    }
+                    continue;
+                }
+                uint16_t device = (uint16_t)((v >> 16) & 0xFFFF);
+                uint32_t cls = cfg_read((uint8_t)bus, (uint8_t)slot, (uint8_t)func, 8);
+                int ethernet = (((cls >> 24) & 0xFF) == 0x02 && ((cls >> 16) & 0xFF) == 0x00);
+                int named = (vendor == 0x8086);
+                if (named) {
+                    for (unsigned i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
+                        if (device == ids[i]) {
+                            goto take;
+                        }
+                    }
+                }
+                if (ethernet && named && !have_fallback) {
+                    have_fallback = 1;
+                    fb.bus = (uint8_t)bus;
+                    fb.slot = (uint8_t)slot;
+                    fb.func = (uint8_t)func;
+                    fb.vendor = vendor;
+                    fb.device = device;
+                }
+                if (func == 0 && ((cfg_read((uint8_t)bus, (uint8_t)slot, 0, 0x0C) >> 16) & 0x80) == 0) {
+                    break;
+                }
+                continue;
+            take:
+                out->bus = (uint8_t)bus;
+                out->slot = (uint8_t)slot;
+                out->func = (uint8_t)func;
+                out->vendor = vendor;
+                out->device = device;
+                for (int b = 0; b < 6; b++) {
+                    out->bar[b] = cfg_read((uint8_t)bus, (uint8_t)slot, (uint8_t)func, (uint8_t)(0x10 + b * 4));
+                }
+                return 1;
+            }
+        }
+    }
+    if (have_fallback) {
+        *out = fb;
+        for (int b = 0; b < 6; b++) {
+            out->bar[b] = cfg_read(fb.bus, fb.slot, fb.func, (uint8_t)(0x10 + b * 4));
+        }
+        return 1;
+    }
+    return 0;
+}

@@ -327,6 +327,36 @@ int pci_scan(char *buf, int max);
 /* 找 AHCI 控制器：返回 ABAR（BAR5）物理基址，0 表示没有 */
 uint64_t pci_find_ahci(uint32_t *ports_out);
 
+/* 第二十一批：PCI 配置空间与网卡定位 */
+struct pci_dev {
+    uint8_t bus, slot, func;
+    uint16_t vendor, device;
+    uint32_t bar[6];
+};
+uint32_t pci_cfg_read(uint8_t bus, uint8_t slot, uint8_t func, uint8_t off);
+void pci_cfg_write(uint8_t bus, uint8_t slot, uint8_t func, uint8_t off, uint32_t v);
+int pci_find_nic(struct pci_dev *out);
+
+/* ---------- 第二十一批：网络栈第一段（net.c） ----------
+ * 只有链路层到 UDP 这一截：e1000、ARP、IPv4/ICMP、UDP、DHCP、DNS。
+ * TCP 不在这里，等这块实机跑通再往上垒。 */
+enum { NET_IF_DOWN = 0, NET_IF_UP = 1 };
+int net_init(void);                       /* 找卡、复位、建环；返回 1 = 就绪 */
+int net_ready(void);
+int net_link_up(void);
+void net_get_mac(uint8_t mac[6]);
+void net_get_ip(uint8_t ip[4]);
+void net_get_mask(uint8_t mask[4]);
+void net_get_gw(uint8_t gw[4]);
+void net_get_dns(uint8_t dns[4]);
+int net_set_ip(const uint8_t ip[4], const uint8_t mask[4], const uint8_t gw[4]);
+int net_dhcp(uint32_t timeout_ms);        /* 拿地址；1 = 成功 */
+int net_ping(const uint8_t ip[4], int seq, uint32_t timeout_ms);
+int net_resolve(const char *name, uint8_t ip[4], uint32_t timeout_ms);
+uint64_t net_rx_frames(void);
+uint64_t net_tx_frames(void);
+void net_task(void);                      /* 开机自检线程：DHCP -> ping -> DNS */
+
 /* AHCI 交给 ring3 文件服务的东西：寄存器窗口 + DMA 区的物理地址 */
 struct ahci_share {
     uint32_t abar_va;    /* 寄存器窗口的用户虚拟地址，0 = 没有控制器 */
