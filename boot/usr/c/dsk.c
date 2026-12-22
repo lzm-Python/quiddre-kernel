@@ -622,7 +622,8 @@ struct fsrep {
     char model[41];
     unsigned char pad[3];
 };
-enum { FS_OP_INFO = 1, FS_OP_LIST = 2, FS_OP_READ = 3, FS_OP_WRITE = 4, FS_OP_DEL = 5 };
+enum { FS_OP_INFO = 1, FS_OP_LIST = 2, FS_OP_READ = 3, FS_OP_WRITE = 4, FS_OP_DEL = 5,
+       FS_OP_CFG = 7 };
 
 /* b31：拼音候选栏。悬在输入行下面，不抢终端的正文位置。 */
 static void draw_ime(int x, int y, int rx, int maxw) {
@@ -787,6 +788,7 @@ static int fs_call(int op, const char *name, unsigned int off, unsigned int len,
                    char *o, int omax) {
     return fs_call2(op, name, off, len, 0, 0, o, omax);
 }
+
 
 /* ---------------- 终端缓冲 ---------------- */
 
@@ -1865,6 +1867,68 @@ static const unsigned theme_far[THEME_N] = {
 };
 static int g_theme = 8;   /* 开机默认浅色·云白 */
 static int g_grid_on = 1;
+
+/* ---------------- 设置持久化：盘末尾一个扇区 ---------------- */
+/* 文本格式 "CFG1 <theme> <grid> <light>"，跨版本、跨是否格式化都稳 */
+static void cfg_save(void) {
+    if (!g_admin) {
+        return;
+    }
+    char b[40];
+    int n = 0;
+    const char *t = "CFG1 ";
+    while (*t) b[n++] = *t++;
+    if (g_theme >= 10) {
+        b[n++] = (char)('0' + (g_theme / 10));
+    }
+    b[n++] = (char)('0' + (g_theme % 10));
+    b[n++] = ' ';
+    b[n++] = (char)('0' + (g_grid_on ? 1 : 0));
+    b[n++] = ' ';
+    b[n++] = (char)('0' + (g_light ? 1 : 0));
+    b[n] = 0;
+    int rc = fs_call2(FS_OP_CFG, b, 1, 0, (unsigned int)g_admin, 0, 0, 0);
+    printf("[dsk] cfg save '%s' rc=%d\n", b, rc);
+}
+
+static int cfg_num(const char **pp) {
+    int v = 0;
+    while (**pp >= '0' && **pp <= '9') {
+        v = v * 10 + (**pp - '0');
+        (*pp)++;
+    }
+    return v;
+}
+
+static void cfg_load(void) {
+    char b[40];
+    for (int i = 0; i < 40; i++) b[i] = 0;
+    int n = fs_call2(FS_OP_CFG, 0, 0, 0, 0, 0, b, 32);
+    if (n < 6) {
+        printf("[dsk] cfg none (%d)\n", n);
+        return;
+    }
+    if (!(b[0] == 'C' && b[1] == 'F' && b[2] == 'G' && b[3] == '1')) {
+        printf("[dsk] cfg blank\n");
+        return;
+    }
+    const char *p = b + 5;
+    int t = cfg_num(&p);
+    if (*p == ' ') p++;
+    int gd = cfg_num(&p);
+    if (*p == ' ') p++;
+    int lt = cfg_num(&p);
+    if (t >= 0 && t < THEME_N) {
+        g_theme = t;
+        g_light = theme_light[t];
+        if (lt == 0 || lt == 1) {
+            g_light = lt;
+        }
+    }
+    g_grid_on = gd ? 1 : 0;
+    printf("[dsk] cfg loaded theme=%d grid=%d light=%d\n", g_theme, g_grid_on, g_light);
+}
+
 
 static void draw_wallpaper(void) {
     int gx = (W * 26) / 100, gy = H / 2;
@@ -2967,6 +3031,7 @@ static void set_click(struct win *w, int x, int y) {
             g_theme = i;
             g_light = theme_light[i];
             printf("[dsk] theme=%d light=%d\n", i, g_light);
+            cfg_save();
             return;
         }
     }
@@ -2976,6 +3041,7 @@ static void set_click(struct win *w, int x, int y) {
         int swx = x0 + inner - 46;
         if (x >= swx - 8 && x <= swx + 56) {
             g_grid_on = !g_grid_on;
+            cfg_save();
             return;
         }
     }
@@ -4226,6 +4292,7 @@ int main(void) {
     }
 
     g_admin = (unsigned long)sys_fs_key();
+    cfg_load();
 
     for (int i = 0; i < NWIN; i++) {
         wins[i].shown = 0;

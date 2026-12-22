@@ -55,7 +55,8 @@ struct qfs_super {
     unsigned int table_sector, data_sector, total_sectors, reserved[3];
 };
 
-enum { FS_OP_INFO = 1, FS_OP_LIST, FS_OP_READ, FS_OP_WRITE, FS_OP_DEL, FS_OP_MKFS };
+enum { FS_OP_INFO = 1, FS_OP_LIST, FS_OP_READ, FS_OP_WRITE, FS_OP_DEL, FS_OP_MKFS,
+       FS_OP_CFG };
 
 /* 写权限占位符：等能力位做完之前，只有带这个口令的请求能动盘 */
 /* 第十七批：不再写死口令，开机向内核领一个随机授权字，只有 fsd/wm/init 领得到 */
@@ -85,6 +86,7 @@ static int g_present;
 static int g_backend; /* 0 无 1 ata 2 ramdisk */
 static char g_model[41];
 static unsigned int g_sectors;
+static unsigned int g_ata_sec;   /* 真实盘扇区数：QFS 镜像的 total 会盖掉 g_sectors，配置扇区不能跟着漂 */
 static unsigned int g_mod_len;
 
 /* ---------------- ATA PIO ---------------- */
@@ -153,7 +155,10 @@ static int ata_init(void) {
                       ((unsigned int)id[122] << 16) | ((unsigned int)id[123] << 24);
     unsigned int hi = (unsigned int)id[124] | ((unsigned int)id[125] << 8) |
                       ((unsigned int)id[126] << 16) | ((unsigned int)id[127] << 24);
-    g_sectors = hi ? hi : lo;
+    /* words 124-127 不是容量，只有 120-123 才是 LBA28 扇区数；
+       之前 hi 优先，读出来是 224MB 这种假容量，盘尾地址直接越界 */
+    g_sectors = lo ? lo : hi;
+    g_ata_sec = g_sectors;
     g_present = 1;
     return 1;
 }
@@ -460,7 +465,10 @@ static int ahci_init(void) {
                       ((unsigned int)id[122] << 16) | ((unsigned int)id[123] << 24);
     unsigned int hi = (unsigned int)id[124] | ((unsigned int)id[125] << 8) |
                       ((unsigned int)id[126] << 16) | ((unsigned int)id[127] << 24);
-    g_sectors = hi ? hi : lo;
+    /* words 124-127 不是容量，只有 120-123 才是 LBA28 扇区数；
+       之前 hi 优先，读出来是 224MB 这种假容量，盘尾地址直接越界 */
+    g_sectors = lo ? lo : hi;
+    g_ata_sec = g_sectors;
     g_present = 1;
     return 1;
 }
@@ -1019,6 +1027,49 @@ static void serve_user(struct fsreq *q) {
         }
         r.status = qfs_mkfs();
         u_send(&r, 0, 0);
+    } else if (q->op == FS_OP_CFG) {
+        /* 盘最末尾一个扇区当设置区，和 QFS 不打架，没格式化也能用 */
+        /* QFS 数据区上限一律看超级块：ata 与 ramdisk 两条路都会填 g_sb */
+        unsigned int lim = g_sb.total_sectors;
+        if (!g_present || g_ata_sec < lim + 4) {
+            r.status = -31; /* ENOSPC：盘上没有留给设置的尾巴 */
+            u_send(&r, 0, 0);
+            return;
+        }
+        unsigned int cs = g_ata_sec - 1;
+        if (q->off == 0) {
+            int rr = ata_read(cs, 1, g_sec);
+            printf("[fsd] cfg rd lba=%u rc=%d ahci=%d\n", cs, rr, g_ahci_port);
+            if (rr != 0) {
+                r.status = -2;
+                u_send(&r, 0, 0);
+                return;
+            }
+            r.len = 16;
+            u_send(&r, g_sec, 16);
+        } else {
+            if (g_admin == 0 || (q->flags & 0xFFFF) != (g_admin & 0xFFFFu)) {
+                r.status = -13;
+                u_send(&r, 0, 0);
+                return;
+            }
+            for (int k = 0; k < 512; k++) {
+                g_sec[k] = 0;
+            }
+            for (int k = 0; k < 16; k++) {
+                g_sec[k] = (unsigned char)q->name[k];
+            }
+            int wr = ata_write(cs, 1, g_sec);
+            printf("[fsd] cfg wr lba=%u rc=%d\n", cs, wr);
+            if (wr != 0) {
+                r.status = -3;
+                u_send(&r, 0, 0);
+                return;
+            }
+            ata_flush();
+            printf("[fsd] cfg saved lba=%u\n", cs);
+            u_send(&r, 0, 0);
+        }
     } else {
         r.status = -5; /* 未知操作 */
         u_send(&r, 0, 0);

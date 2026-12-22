@@ -1022,6 +1022,7 @@ void net_task(void) {
         kprintf("[net] dns www.baidu.com failed\n");
     }
     tcp_selftest();
+    tls_selftest();
     kprintf("[net] rx=%u tx=%u\n", (unsigned)g_rx_frames, (unsigned)g_tx_frames);
     sched_exit();
 }

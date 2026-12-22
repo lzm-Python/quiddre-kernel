@@ -81,6 +81,10 @@ void kmain_main(void) {
 
     /* 第二十一批：网卡只在这里认一次。认到了就起一个自检线程，
      * 认不到整段安静跳过——没有网卡不该影响一台单机桌面。 */
+    /* 第二十三批：TLS 的底座先自证——向量对不上，后面握手全是空谈 */
+    kprintf("[boot] crypto\n");
+    crypto_selftest();
+
     kprintf("[boot] network\n");
     net_init();
 

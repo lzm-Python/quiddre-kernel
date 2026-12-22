@@ -40,13 +40,16 @@ def main():
     ap.add_argument("--cpu", default="qemu64")
     ap.add_argument("--dclick", default="")   # "x,y"：移动过去双击两下
     ap.add_argument("--seq", default="")      # 动作序列，见下
+    ap.add_argument("--diskimg", default="")   # 用现成的盘，别拿 build/qfs.img 覆盖
     ap.add_argument("--ahci", action="store_true")  # q35 + AHCI 硬盘，验证真盘驱动
     a = ap.parse_args()
 
     for p in (MON, a.log):
         if os.path.exists(p):
             os.unlink(p)
-    shutil.copyfile(os.path.join(ROOT, "build/qfs.img"), DISK)
+    disk = a.diskimg if a.diskimg else DISK
+    if not a.diskimg:
+        shutil.copyfile(os.path.join(ROOT, "build/qfs.img"), DISK)
 
     env = dict(os.environ)
     env["QEMU_MODULE_DIR"] = "/home/user/local/root/usr/lib/x86_64-linux-gnu/qemu"
@@ -54,11 +57,11 @@ def main():
 
     if a.ahci:
         qargs = ["-M", "q35", "-cdrom", a.iso,
-                 "-drive", "file=%s,format=raw,if=none,id=d0,file.locking=off" % DISK,
+                 "-drive", "file=%s,format=raw,if=none,id=d0,file.locking=off" % disk,
                  "-device", "ide-hd,drive=d0,bus=ide.0"]
     else:
         qargs = ["-M", "pc", "-cdrom", a.iso,
-                 "-drive", "file=%s,format=raw,if=ide,index=0,file.locking=off" % DISK]
+                 "-drive", "file=%s,format=raw,if=ide,index=0,file.locking=off" % disk]
     p = subprocess.Popen(
         ["qemu-system-x86_64", "-L", "/home/user/local/root/usr/share/qemu", "-nic", "none"] + qargs + ["-cpu", a.cpu, "-m", "256M",
          "-serial", "file:%s" % a.log, "-display", "none",

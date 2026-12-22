@@ -368,6 +368,36 @@ int tcp_close(int idx);
 int tcp_state(int idx);
 int tcp_peer_closed(int idx);
 void tcp_selftest(void);
+
+/* ---------- 第二十三批：密码学（crypto.c） ---------- */
+struct sha256 {
+    uint32_t h[8];
+    uint64_t len;
+    uint8_t buf[64];
+    int fill;
+};
+void crypto_random(uint8_t *out, int n);
+void sha256_init(struct sha256 *s);
+void sha256_update(struct sha256 *s, const void *data, int n);
+void sha256_final(struct sha256 *s, uint8_t out[32]);
+void sha256(const void *data, int n, uint8_t out[32]);
+void hmac_sha256(const uint8_t *key, int klen, const uint8_t *data, int dlen, uint8_t out[32]);
+void hkdf_extract(const uint8_t *salt, int slen, const uint8_t *ikm, int ilen, uint8_t out[32]);
+void hkdf_expand_label(const uint8_t secret[32], const char *label, const uint8_t *ctx, int clen,
+                       uint8_t *out, int olen);
+void aes128_expand(const uint8_t key[16], uint8_t rk[176]);
+void aes128_encrypt_block(const uint8_t rk[176], const uint8_t in[16], uint8_t out[16]);
+void gcm_encrypt(const uint8_t key[16], const uint8_t nonce[12], const uint8_t *aad, int alen,
+                 const uint8_t *in, int n, uint8_t *out);
+int gcm_decrypt(const uint8_t key[16], const uint8_t nonce[12], const uint8_t *aad, int alen,
+                const uint8_t *in, int n, uint8_t *out);
+void x25519(uint8_t out[32], const uint8_t scalar[32], const uint8_t point[32]);
+int crypto_selftest(void);
+
+/* ---------- 第二十三批：TLS 1.3 客户端（tls.c） ----------
+ * 只支持 TLS_AES_128_GCM_SHA256 + x25519；不做证书验证（日志里会明说）。 */
+int tls_https_get(const char *host, const char *path, char *out, int cap);
+void tls_selftest(void);
 void net_task(void);                      /* 开机自检线程：DHCP -> ping -> DNS */
 
 /* AHCI 交给 ring3 文件服务的东西：寄存器窗口 + DMA 区的物理地址 */
