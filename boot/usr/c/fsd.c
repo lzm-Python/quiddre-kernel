@@ -1308,6 +1308,11 @@ int main(void) {
         puts("[fsd] no write key from kernel, disk will stay read-only");
     }
     puts("[fsd] fsd.qe up: ata ports and qfs layout are mine now");
+    /* 内核要把两条管道塞到固定的 fd 3（读请求）和 fd 4（写答复）。
+       要是我们抢在它前面 sys_pipe，fd 4 会被自己的管道占掉，内核只好把
+       答复端挪到 fd 5，而下面 reply() 是写 fd 4 的——真机上就是这么丢答复、
+       让 init 判"文件服务超时"的。先让内核把 fd 3/4 安置好再建自己的管道。 */
+    sys_sleep(50);
 
 
     /* 开两条自己的管道，把"能被别的用户态程序连"的那两端登记成名字 */
