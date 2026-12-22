@@ -685,8 +685,16 @@ static int mount_ata(void) {
     if (!g_present) {
         return -1;
     }
-    if (ata_read(0, 1, &g_sb) != 0) {
-        return -2;
+    /* 读一整个扇区必须进 512 字节缓冲：直接写 &g_sb 会把结构体后面
+       那些全局（g_sectors 之类）一起踩掉，之前就是这么把扇区数踩成 0 的。 */
+    {
+        static unsigned char sb[512] __attribute__((aligned(16)));
+        if (ata_read(0, 1, sb) != 0) {
+            return -2;
+        }
+        for (unsigned i = 0; i < sizeof(g_sb); i++) {
+            ((unsigned char *)&g_sb)[i] = sb[i];
+        }
     }
     if (!super_ok(&g_sb)) {
         return -3;
@@ -789,6 +797,9 @@ static int qfs_write_file(const char *name, const unsigned char *data, unsigned 
     if (e->name[0] && need <= sec_of(e)) {
         start = e->start;
     } else if (find_free_run(need, e->name[0] ? e : 0, &start) != 0) {
+        printf("[fsd] no room: name=%s need=%d total=%d data=%d cnt=%d\n",
+               name, (int)need, (int)g_sb.total_sectors, (int)g_sb.data_sector,
+               (int)g_sb.file_count);
         return -4;
     }
     unsigned int done = 0;
@@ -797,7 +808,9 @@ static int qfs_write_file(const char *name, const unsigned char *data, unsigned 
         for (unsigned int k = 0; k < 512; k++) {
             g_sec[k] = (k < chunk) ? data[done + k] : 0;
         }
-        int wrc = ata_write512(start + done / 512);
+        /* 别直接走 PIO：VMware 的 SATA 没有兼容模式，PIO 写会失败。
+           ata_write 会按有没有 AHCI 端口自己挑路。 */
+        int wrc = ata_write(start + done / 512, 1, g_sec);
         if (wrc != 0) {
             return -5;
         }
@@ -846,7 +859,10 @@ static int qfs_mkfs(void) {
     g_sb.table_sector = QFS_TABLE_SEC;
     g_sb.data_sector = QFS_DATA_SEC;
     /* 最后 512 字节留给设置区（主题/网格/深浅色），文件数据不许用它 */
-    g_sb.total_sectors = g_sectors > 8 ? g_sectors - 1 : g_sectors;
+    {
+        unsigned int phys = g_ata_sec ? g_ata_sec : g_sectors;
+        g_sb.total_sectors = phys > 8 ? phys - 1 : phys;
+    }
     g_sb.reserved[0] = g_sb.reserved[1] = g_sb.reserved[2] = 0;
     unsigned char *sb = (unsigned char *)&g_sb;
     for (unsigned i = sizeof(g_sb); i < 512; i++) {
@@ -1132,37 +1148,58 @@ static int disk_is_blank(void) {
     return 1;
 }
 
-/* 第一次上机：把 ISO 内嵌的那份 qfs（22 个示例程序）搬进真盘，
-   顺手把盘格式化成 QFS。这样装完盘就是可读写的，不是空壳。 */
-static int seed_disk_from_mod(void) {
+/* 第一次上机：空盘要格式化成 QFS，再把 ISO 里那 22 个示例程序搬上去。
+   搬的时候一个个来——真机 AHCI 比 QEMU 慢得多，一口气搬完会把 INFO 卡到
+   init 那边超时，整个文件服务就被判死了。 */
+static struct qfs_entry g_seed[QFS_MAX_FILES];
+static int g_seed_left;
+static int g_fmt;   /* 2 = 待检查/待格式化，0 = 没事 */
+
+static int seed_begin(void) {
     if (g_mod_len < 512) {
         return -1;
     }
-    static struct qfs_entry save[QFS_MAX_FILES];
     unsigned long base = (unsigned long)QFS_TABLE_SEC * 512;
+    int n = 0;
     for (int i = 0; i < QFS_MAX_FILES; i++) {
         for (int k = 0; k < 64; k++) {
-            ((unsigned char *)&save[i])[k] = MOD_VA[base + i * 64 + k];
+            ((unsigned char *)&g_seed[i])[k] = MOD_VA[base + i * 64 + k];
+        }
+        if (g_seed[i].name[0] && g_seed[i].size) {
+            n++;
         }
     }
     int mrc = qfs_mkfs();
     if (mrc != 0) {
-        printf("[fsd] mkfs failed rc=%d\n", mrc);
+        printf("[fsd] format failed rc=%d\n", mrc);
+        g_seed_left = 0;
         return -2;
     }
-    int n = 0;
+    g_backend = 1;
+    g_seed_left = n;
+    printf("[fsd] blank disk formatted, %d files queued\n", n);
+    return 0;
+}
+
+/* 每次主循环搬一个，搬完清 g_seed_left */
+static void seed_step(void) {
+    if (g_seed_left <= 0) {
+        return;
+    }
     for (int i = 0; i < QFS_MAX_FILES; i++) {
-        if (!save[i].name[0] || save[i].size == 0) {
+        if (!g_seed[i].name[0] || g_seed[i].size == 0) {
             continue;
         }
-        const unsigned char *src = MOD_VA + (unsigned long)save[i].start * 512;
-        if (qfs_write_file(save[i].name, src, save[i].size) == 0) {
-            n++;
+        const unsigned char *src = MOD_VA + (unsigned long)g_seed[i].start * 512;
+        int rc = qfs_write_file(g_seed[i].name, src, g_seed[i].size);
+        g_seed[i].name[0] = 0;
+        g_seed_left--;
+        if (g_seed_left <= 0) {
+            printf("[fsd] seed done rc=%d\n", rc);
         }
+        return;
     }
-    ata_flush();
-    printf("[fsd] blank disk: mkfs + moved %d files from ISO\n", n);
-    return 0;
+    g_seed_left = 0;
 }
 
 static void serve_kernel(struct fsreq *q) {
@@ -1180,13 +1217,6 @@ static void serve_kernel(struct fsreq *q) {
            现在只认长度：>=512 字节就当作内核把整块 qfs.img 递过来了。 */
         if (q->len >= 512) {
             g_mod_len = q->len;
-            if (!g_backend && g_present && disk_is_blank()) {
-                /* 全新盘：格式化并搬示例文件，从此这台机器可读可写 */
-                if (seed_disk_from_mod() == 0) {
-                    int arc = mount_ata();
-                    printf("[fsd] disk ready: rc=%d files=%d\n", arc, (int)g_sb.file_count);
-                }
-            }
             if (!g_backend) {
                 int mrc = mount_mod();
                 if (mrc != 0) {
@@ -1194,6 +1224,11 @@ static void serve_kernel(struct fsreq *q) {
                 } else {
                     printf("[fsd] ramdisk mounted: %d files, %d sectors\n",
                            (int)g_sb.file_count, (int)g_sectors);
+                    /* 先把 INFO 答了，格式化留给主循环。VMware 的 AHCI 一慢，
+                       在这里写目录表能让 init 直接判文件服务超时。 */
+                    if (g_present) {
+                        g_fmt = 2;
+                    }
                 }
             }
         }
@@ -1239,15 +1274,12 @@ static void serve_kernel(struct fsreq *q) {
     }
 }
 
-int main(void) {
-    int fd3 = 3;
-    long k = sys_fs_key();
-    g_admin = k > 0 ? (unsigned int)k : 0;
-    if (g_admin == 0) {
-        puts("[fsd] no write key from kernel, disk will stay read-only");
-    }
-    puts("[fsd] fsd.qe up: ata ports and qfs layout are mine now");
+/* 摸盘放在服务上线之后。VMware 的 AHCI 一 reset 就要好几秒，
+   摆在这里会把 init 等 INFO 的那点超时耗光，文件服务直接被判死。 */
+static int g_probed;
 
+static void probe_disk(void) {
+    g_probed = 1;
     int have_ata = ahci_init();
     if (have_ata) {
         printf("[fsd] ahci port %d online\n", g_ahci_port);
@@ -1260,6 +1292,22 @@ int main(void) {
     if (rc != 0) {
         printf("[fsd] qfs on disk: rc=%d\n", rc);
     }
+    /* 探完别在这儿判空盘：这里还占着 init 等 INFO 的那点时间预算。
+       只挂个待办（g_fmt=2），主循环下一轮再读 LBA0、再格式化。 */
+    if (g_backend != 1 && g_present && g_mod_len >= 512) {
+        g_fmt = 2;
+    }
+}
+
+int main(void) {
+    int fd3 = 3;
+    long k = sys_fs_key();
+    g_admin = k > 0 ? (unsigned int)k : 0;
+    if (g_admin == 0) {
+        puts("[fsd] no write key from kernel, disk will stay read-only");
+    }
+    puts("[fsd] fsd.qe up: ata ports and qfs layout are mine now");
+
 
     /* 开两条自己的管道，把"能被别的用户态程序连"的那两端登记成名字 */
     int rq[2];
@@ -1288,6 +1336,23 @@ int main(void) {
         n = sys_read(fd3, &q, sizeof(q));
         if (n == (long)sizeof(q)) {
             serve_kernel(&q);
+            continue;
+        }
+        if (!g_probed) {
+            probe_disk();
+            continue;
+        }
+        if (g_fmt == 2) {
+            g_fmt = 0;
+            printf("[fsd] fmt check blank=%d\n", disk_is_blank());
+            if (disk_is_blank()) {
+                printf("[fsd] blank disk, formatting in background\n");
+                seed_begin();
+            }
+            continue;
+        }
+        if (g_seed_left > 0) {
+            seed_step();
             continue;
         }
         sys_sleep(2);
