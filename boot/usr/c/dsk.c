@@ -746,7 +746,7 @@ static int fs_call(int op, const char *name, unsigned int off, unsigned int len,
 
 #define TERM_LINES 200
 #define TERM_LINE_BYTES 160
-#define NBUF 4
+#define NBUF 5
 
 /* b24：每块屏幕缓冲一份——终端一块，每个应用窗口各一块。
  * 下面的 tline / tcount 是宏，指向"当前正在操作的那块"（CB）。 */
@@ -889,10 +889,11 @@ struct win {
 #define WIN_SYS  1
 #define WIN_APP1 2
 #define WIN_APP2 3
-#define NWIN 4
+#define WIN_FILES 4
+#define NWIN 5
 
 static struct win wins[NWIN];
-static int order[NWIN] = { 3, 2, 1, 0 };
+static int order[NWIN] = { 4, 3, 2, 1, 0 };
 static int g_menu;
 static int g_drag;
 static int drag_dx, drag_dy;
@@ -2186,6 +2187,372 @@ static void draw_terminal(struct win *w) {
     draw_ime(inx, iny - 34, w->x + w->w - pad, w->w - 2 * pad);
 }
 
+/* ---------------- 文件管理器 ----------------
+ * b35：真正图形化的文件列表。左边磁盘名字与统计，中间卡片网格，
+ * 点一下选中并预览内容，双击 .qe 直接跑起来。QFS 是平铺的，没有目录层级。 */
+#define FILES_MAX 96
+#define FCELL_W 118
+#define FCELL_H 100
+static struct { char name[40]; unsigned size; } fents[FILES_MAX];
+static int fn;
+static int fsel = -1;
+static int fpage;
+static char fprev[1600];
+static int fprevn;
+static int floaded;
+static unsigned long long fclick_ns;
+static int fclick_idx = -1;
+
+static void files_load(void) {
+    fn = 0;
+    fsel = -1;
+    fpage = 0;
+    fprevn = 0;
+    floaded = 1;
+    int n = fs_call(FS_OP_LIST, 0, 0, 0, lbuf, (int)sizeof(lbuf));
+    if (n <= 0) {
+        return;
+    }
+    int i = 0;
+    while (i < n && fn < FILES_MAX) {
+        char nm[40];
+        int k = 0;
+        while (i < n && lbuf[i] != ' ' && lbuf[i] != '\n' && k < 39) {
+            nm[k++] = lbuf[i++];
+        }
+        nm[k] = 0;
+        unsigned sz = 0;
+        if (i < n && lbuf[i] == ' ') {
+            i++;
+            while (i < n && lbuf[i] >= '0' && lbuf[i] <= '9') {
+                sz = sz * 10u + (unsigned)(lbuf[i] - '0');
+                i++;
+            }
+        }
+        while (i < n && lbuf[i] != '\n') i++;
+        if (i < n) i++;
+        if (!nm[0]) continue;
+        for (int q = 0; q <= k; q++) fents[fn].name[q] = nm[q];
+        fents[fn].size = sz;
+        fn++;
+    }
+}
+
+static void files_preview(int idx) {
+    fprevn = 0;
+    fprev[0] = 0;
+    if (idx < 0 || idx >= fn) {
+        return;
+    }
+    int n = fs_call(FS_OP_READ, fents[idx].name, 0, 1400, fprev, (int)sizeof(fprev) - 1);
+    if (n > 0) {
+        int bin = 0;
+        for (int i = 0; i < n && i < 200; i++) {
+            if (fprev[i] == 0) { bin = 1; break; }
+        }
+        if (bin) {
+            fprevn = 0;
+            return;
+        }
+        fprevn = n;
+        fprev[n] = 0;
+    }
+}
+
+static int files_cols(int w) {
+    int c = (w - 26 + 12) / (FCELL_W + 12);
+    return c < 1 ? 1 : c;
+}
+
+/* 按扩展名给卡片上色，纯视觉约定，不参与逻辑 */
+static unsigned files_tone(const char *nm) {
+    int i = 0, dot = -1;
+    while (nm[i]) {
+        if (nm[i] == '.') dot = i;
+        i++;
+    }
+    if (dot >= 0) {
+        const char *e = nm + dot + 1;
+        if (e[0] == 'q' && e[1] == 'e') return 0x8A6AD6u;
+        if (e[0] == 't' && e[1] == 'x' && e[2] == 't') return 0x2F8F6Du;
+    }
+    return 0x3E7BD6u;
+}
+
+static void draw_files(struct win *w) {
+    if (!floaded) {
+        files_load();
+    }
+    int pad = 14;
+    int x0 = w->x + pad;
+    int top = w->y + 48;
+    int inner = w->w - 2 * pad;
+
+    /* 工具条 */
+    round_fill(x0, top, inner, 30, 9, 0x0E1828u);
+    draw_text(x0 + 12, top + 7, "此电脑 / QFS 根目录", 0xB8C6DAu);
+    {
+        char b[32];
+        int k = 0;
+        for (const char *p = "共 "; *p; p++) b[k++] = *p;
+        char num[12];
+        utoa10((unsigned)fn, num);
+        for (int q = 0; num[q]; q++) b[k++] = num[q];
+        for (const char *p = " 个文件"; *p; p++) b[k++] = *p;
+        b[k] = 0;
+        int bw = text_width(b);
+        draw_text(x0 + inner - bw - 12, top + 7, b, 0x7E93ACu);
+        /* 刷新：盘上文件变了，点一下重读 */
+        int rfx = x0 + inner - bw - 12 - 62;
+        round_fill(rfx, top + 4, 52, 22, 7, 0x16263Cu);
+        round_stroke(rfx, top + 4, 52, 22, 7, 0x4E7FA8u, 1);
+        draw_text(rfx + 10, top + 7, "刷新", 0xB8C6DAu);
+    }
+
+    /* 卡片网格 */
+    int cols = files_cols(inner);
+    int gridy = top + 42;
+    int prevh = (w->h > 420) ? 104 : 66;
+    int gridh = w->y + w->h - 12 - prevh - gridy;
+    int rows = gridh / FCELL_H;
+    if (rows < 1) rows = 1;
+    int per = cols * rows;
+    if (per < 1) per = 1;
+
+    int total_pages = (fn + per - 1) / per;
+    if (total_pages < 1) total_pages = 1;
+    if (fpage >= total_pages) fpage = total_pages - 1;
+
+    for (int i = 0; i < per; i++) {
+        int idx = fpage * per + i;
+        if (idx >= fn) break;
+        int r = i / cols, c = i % cols;
+        int bx = x0 + c * (FCELL_W + 12);
+        int by = gridy + r * FCELL_H;
+        int on = (idx == fsel);
+        round_fill(bx, by, FCELL_W, FCELL_H - 14, 10, on ? 0x182B4Cu : 0x101B2Cu);
+        if (on) {
+            round_stroke(bx, by, FCELL_W, FCELL_H - 14, 10, C_ACCENT, 1);
+        }
+        unsigned tone = files_tone(fents[idx].name);
+        int ic = FCELL_W / 2 - 22;
+        round_fill(bx + ic, by + 10, 44, 44, 11, tone);
+        {
+            const char *nm = fents[idx].name;
+            const char *e = nm;
+            while (*e) e++;
+            while (e > nm && e[-1] != '.') e--;
+            char mark[2];
+            mark[0] = (e > nm && e[-1] == '.') ? *e : 'F';
+            if (mark[0] >= 'a' && mark[0] <= 'z') mark[0] = (char)(mark[0] - 'a' + 'A');
+            mark[1] = 0;
+            if (mark[0] < 32 || mark[0] > 126) mark[0] = 'F';
+            draw_text(bx + ic + 16, by + 22, mark, 0xF2F8FFu);
+        }
+        /* 名字：超宽就截断 */
+        {
+            char nm[26];
+            int k = 0, px = 0;
+            const char *p = fents[idx].name;
+            while (*p && k < 24) {
+                unsigned int cp = 0;
+                int n = utf8_next(p, &cp);
+                int cw = (cp < 0x80) ? FONT_W : CJK_W;
+                if (px + cw > FCELL_W - 12) break;
+                for (int q = 0; q < n && k < 25; q++) nm[k++] = p[q];
+                px += cw;
+                p += n;
+            }
+            nm[k] = 0;
+            draw_text(bx + (FCELL_W - px) / 2, by + 60, nm, on ? 0xEAF2FFu : 0xB8C6DAu);
+        }
+        {
+            char b[24];
+            int k = 0;
+            char num[12];
+            utoa10(fents[idx].size, num);
+            for (int q = 0; num[q]; q++) b[k++] = num[q];
+            b[k++] = ' ';
+            b[k++] = 'B';
+            b[k] = 0;
+            int bw = text_width(b);
+            draw_text(bx + (FCELL_W - bw) / 2, by + 78, b, 0x6B7F97u);
+        }
+    }
+
+    /* 预览区：从最后一行网格下面一直铺到窗口底 */
+    int py = gridy + rows * FCELL_H - 6;
+    int ph = w->y + w->h - 12 - py;
+    if (ph < 64) {
+        py = w->y + w->h - 12 - 64;
+        ph = 64;
+    }
+    round_fill(x0, py, inner, ph, 10, 0x0C1626u);
+    if (fsel >= 0 && fsel < fn) {
+        draw_text(x0 + 12, py + 9, fents[fsel].name, C_ACCENT);
+        /* 打开按钮：双击之外的第二条路，触屏/远程桌面也顺手 */
+        int bwx = x0 + inner - 80;
+        round_fill(bwx, py + 5, 68, 24, 8, 0x1C3358u);
+        round_stroke(bwx, py + 5, 68, 24, 8, 0x5AA9FFu, 1);
+        draw_text(bwx + 14, py + 9, "打开", 0xCFE3FBu);
+        int ly = py + 33;
+        int li = 0;
+        while (li < fprevn && ly < py + ph - 16) {
+            char line[120];
+            int k = 0;
+            while (li < fprevn && fprev[li] != '\n' && k < 110) {
+                char ch = fprev[li++];
+                if ((unsigned char)ch < 32 && ch != '\t') ch = ' ';
+                line[k++] = ch;
+            }
+            if (li < fprevn && fprev[li] == '\n') li++;
+            line[k] = 0;
+            draw_text(x0 + 12, ly, line, 0xA8BBD2u);
+            ly += 19;
+        }
+        if (fprevn == 0) {
+            draw_text(x0 + 12, py + 33, "（没有可预览的文本，双击可以运行）", 0x667A92u);
+        }
+    } else {
+        draw_text(x0 + 12, py + 9, "点一个文件看内容", 0x667A92u);
+    }
+
+    /* 翻页：‹ 1/3 › */
+    if (total_pages > 1) {
+        int cx2 = w->x + w->w - 150;
+        int cy2 = py - 32;
+        round_fill(cx2, cy2, 30, 22, 7, (fpage > 0) ? 0x1C3358u : 0x131E2Eu);
+        draw_text(cx2 + 9, cy2 + 3, "<", (fpage > 0) ? 0xCFE3FBu : 0x4A5B72u);
+        round_fill(cx2 + 92, cy2, 30, 22, 7,
+                   (fpage + 1 < total_pages) ? 0x1C3358u : 0x131E2Eu);
+        draw_text(cx2 + 99, cy2 + 3, ">",
+                  (fpage + 1 < total_pages) ? 0xCFE3FBu : 0x4A5B72u);
+        char b[16];
+        int k = 0;
+        char num[8];
+        utoa10((unsigned)(fpage + 1), num);
+        for (int q = 0; num[q]; q++) b[k++] = num[q];
+        b[k++] = '/';
+        utoa10((unsigned)total_pages, num);
+        for (int q = 0; num[q]; q++) b[k++] = num[q];
+        b[k] = 0;
+        int bw = text_width(b);
+        draw_text(cx2 + 61 - bw / 2, cy2 + 3, b, 0x7E93ACu);
+    }
+}
+
+static void files_run(int idx) {
+    if (idx < 0 || idx >= fn) {
+        return;
+    }
+    char nm[40];
+    int i = 0;
+    while (fents[idx].name[i] && i < 39) { nm[i] = fents[idx].name[i]; i++; }
+    nm[i] = 0;
+    puts("[dsk] files_run ");
+    puts(nm);
+    puts("\n");
+    long r = app_launch(WIN_APP2, nm, nm);
+    if (r <= 0) {
+        puts("[dsk] launch failed\n");
+    }
+}
+
+/* 网格坐标反查条目：单击选中并预览，连点两下 .qe 直接运行 */
+static void files_click(struct win *w, int x, int y) {
+    int pad = 14;
+    int x0 = w->x + pad;
+    int inner = w->w - 2 * pad;
+    int gridy = w->y + 48 + 42;
+    int prevh = (w->h > 420) ? 104 : 66;
+    int gridh = w->y + w->h - 12 - prevh - gridy;
+    int cols = files_cols(inner);
+    int rows = gridh / FCELL_H;
+    if (rows < 1) rows = 1;
+    int per = cols * rows;
+    {
+        int py = gridy + rows * FCELL_H - 6;
+        int ph = w->y + w->h - 12 - py;
+        if (ph < 64) {
+            py = w->y + w->h - 12 - 64;
+            ph = 64;
+        }
+        if (fsel >= 0 && x >= x0 + inner - 80 && x < x0 + inner - 12 &&
+            y >= py + 5 && y < py + 29) {
+            files_run(fsel);
+            return;
+        }
+        /* 翻页箭头 */
+        int total_pages = (fn + per - 1) / per;
+        if (total_pages < 1) total_pages = 1;
+        if (total_pages > 1) {
+            int cx2 = w->x + w->w - 150;
+            int cy2 = py - 32;
+            if (y >= cy2 && y < cy2 + 22) {
+                if (x >= cx2 && x < cx2 + 30 && fpage > 0) {
+                    fpage--;
+                    fsel = -1;
+                    fprevn = 0;
+                    return;
+                }
+                if (x >= cx2 + 92 && x < cx2 + 122 && fpage + 1 < total_pages) {
+                    fpage++;
+                    fsel = -1;
+                    fprevn = 0;
+                    return;
+                }
+            }
+        }
+    }
+    /* 工具条：刷新按钮 */
+    if (y >= w->y + 48 + 4 && y < w->y + 48 + 26) {
+        char b[32];
+        int k = 0;
+        for (const char *p = "共 "; *p; p++) b[k++] = *p;
+        char num[12];
+        utoa10((unsigned)fn, num);
+        for (int q = 0; num[q]; q++) b[k++] = num[q];
+        for (const char *p = " 个文件"; *p; p++) b[k++] = *p;
+        b[k] = 0;
+        int rfx = x0 + inner - text_width(b) - 12 - 62;
+        if (x >= rfx && x < rfx + 52) {
+            files_load();
+            return;
+        }
+    }
+    if (y < gridy) {
+        return;
+    }
+    int c = (x - x0) / (FCELL_W + 12);
+    int r = (y - gridy) / FCELL_H;
+    if (c < 0 || c >= cols || r < 0 || r >= rows) {
+        return;
+    }
+    if ((x - x0) - c * (FCELL_W + 12) >= FCELL_W) return;
+    if ((y - gridy) - r * FCELL_H >= FCELL_H - 14) return;
+    int idx = fpage * per + r * cols + c;
+    if (idx >= fn) {
+        return;
+    }
+    unsigned long long now = (unsigned long long)sys_clock();
+    if (fclick_idx == idx && now - fclick_ns < 550000000ull) {
+        fclick_idx = -1;
+        const char *nm = fents[idx].name;
+        int l = 0;
+        while (nm[l]) l++;
+        if (l > 3 && nm[l - 3] == '.' && nm[l - 2] == 'q' && nm[l - 1] == 'e') {
+            files_run(idx);
+        } else {
+            files_preview(idx);
+        }
+        return;
+    }
+    fclick_idx = idx;
+    fclick_ns = now;
+    fsel = idx;
+    files_preview(idx);
+}
+
 /* 应用窗口：标题栏下面这一块全归进程所有，它写什么就滚什么 */
 static void draw_app(struct win *w) {
     int pad = 16;
@@ -2961,6 +3328,8 @@ static void render(void) {
             draw_terminal(&wins[i]);
         } else if (wins[i].kind == 2) {
             draw_app(&wins[i]);
+        } else if (wins[i].kind == 3) {
+            draw_files(&wins[i]);
         } else {
             draw_syswin(&wins[i]);
         }
@@ -2980,6 +3349,32 @@ static void open_term(void) {
     wins[WIN_TERM].shown = 1;
     wins[WIN_TERM].min = 0;
     raise_win(WIN_TERM);
+    g_menu = 0;
+}
+
+static void open_files(void) {
+    struct win *w = &wins[WIN_FILES];
+    w->shown = 1;
+    w->min = 0;
+    w->maxed = 0;
+    w->kind = 3;
+    w->accent = 0x2F8F6Du;
+    if (!w->w || w->w < 300) {
+        w->x = 54;
+        w->y = TB + 30;
+        w->w = 780;
+        w->h = 500;
+        if (w->x + w->w > W - 16) w->x = W - 16 - w->w;
+        if (w->y + w->h > H - TASKBAR - 16) w->h = H - TASKBAR - 16 - w->y;
+    }
+    {
+        const char *t = "文件";
+        int i = 0;
+        while (t[i]) { w->title[i] = t[i]; i++; }
+        w->title[i] = 0;
+    }
+    files_load();
+    raise_win(WIN_FILES);
     g_menu = 0;
 }
 
@@ -3019,9 +3414,7 @@ static void menu_pick(int i) {
         open_term();
         break;
     case 1:
-        open_term();
-        term_clear();
-        cmd_ls();
+        open_files();
         break;
     case 2:
         open_sys();
@@ -3103,9 +3496,7 @@ static void handle_click(int x, int y) {
                 if (app == 0) {
                     open_term();
                 } else if (app == 1) {
-                    open_term();
-                    term_clear();
-                    cmd_ls();
+                    open_files();
                 } else if (app == 2) {
                     app_launch(WIN_APP1, "demo.qe", "演示程序");
                 } else if (app == 3) {
@@ -3150,9 +3541,11 @@ static void handle_click(int x, int y) {
                         open_term();
                     }
                 } else if (i == 1) {
-                    open_term();
-                    term_clear();
-                    cmd_ls();
+                    if (wins[WIN_FILES].shown && !wins[WIN_FILES].min && focused_win() == WIN_FILES) {
+                        wins[WIN_FILES].min = 1;
+                    } else {
+                        open_files();
+                    }
                 } else if (i == 2) {
                     if (wins[WIN_APP1].shown) {
                         if (focused_win() == WIN_APP1 && !wins[WIN_APP1].min) {
@@ -3234,6 +3627,9 @@ static void handle_click(int x, int y) {
                 return;
             }
             raise_win(i);
+            if (w->kind == 3) {
+                files_click(w, x, y);
+            }
             return;
         }
     }
