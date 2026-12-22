@@ -49,7 +49,7 @@ static unsigned long g_admin;
 /* 浅色模式：所有 UI 颜色在写像素那一刻统一换算。
    暗的表面提亮成冷白，亮的文字压成墨黑，彩色保住色相只翻亮度。
    壁纸不走这里（它自己按主题表算色），所以浅色壁纸=浅色壁纸，不会被翻两次。 */
-static int g_light;
+static int g_light = 1;   /* 与默认主题一致 */
 
 static unsigned lc(unsigned c) {
     if (!g_light) {
@@ -1863,7 +1863,7 @@ static const unsigned theme_far[THEME_N] = {
     0x03060Bu, 0x02070Au, 0x040309u, 0x070302u, 0x020605u, 0x040309u, 0x070305u, 0x04070Au,
     0xB8C8DCu, 0xC9BAA4u, 0xAECDCBu, 0xCFB6C2u
 };
-static int g_theme;
+static int g_theme = 8;   /* 开机默认浅色·云白 */
 static int g_grid_on = 1;
 
 static void draw_wallpaper(void) {
