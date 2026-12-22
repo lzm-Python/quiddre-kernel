@@ -1277,6 +1277,7 @@ static void serve_kernel(struct fsreq *q) {
 /* 摸盘放在服务上线之后。VMware 的 AHCI 一 reset 就要好几秒，
    摆在这里会把 init 等 INFO 的那点超时耗光，文件服务直接被判死。 */
 static int g_probed;
+static int g_wait_ticks;
 
 static void probe_disk(void) {
     g_probed = 1;
@@ -1339,6 +1340,14 @@ int main(void) {
             continue;
         }
         if (!g_probed) {
+            /* 服务刚注册好，先让 init 把 INFO 问过来再摸盘。
+               真机 AHCI 一 reset 就是好几秒，抢在前面摸盘会把 init 的等待耗光，
+               它一判超时，整个文件服务就没人用了。 */
+            if (g_wait_ticks < 3000) {
+                g_wait_ticks++;
+                sys_sleep(1);
+                continue;
+            }
             probe_disk();
             continue;
         }
