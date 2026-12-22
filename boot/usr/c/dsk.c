@@ -255,7 +255,8 @@ static int g_ime;              /* 中文模式 */
 static int g_ime_on;           /* 用户是否开着（Ctrl+Space 切） */
 static char pbuf[24];
 static int plen;
-static unsigned short pcd[64][2];   /* [0]=真字个数 1 或 2，词占两格 */
+static unsigned short pcd[64][8];   /* 每个候选最多 8 个汉字（短语可到 6） */
+static unsigned char pcdn[64];      /* 该候选实际字数 */
 static int pcn;
 static int ppage;              /* 候选页，9 个一页 */
 
@@ -274,31 +275,80 @@ static int syl_len(const char *s) {
     return n;
 }
 
+/* 把输入串按音节贪心切开（最长匹配），失败返回 -1 */
+static int split_syl(unsigned short *out, int maxn) {
+    int i = 0, n = 0;
+    while (i < plen && n < maxn) {
+        int best = -1, bl = 0;
+        for (int s = 0; s < PY_SYL; s++) {
+            const char *sy = py_pool[s];
+            int l = syl_len(sy);
+            if (l <= bl || i + l > plen) continue;
+            int ok = 1;
+            for (int k = 0; k < l; k++) {
+                if (sy[k] != pbuf[i + k]) { ok = 0; break; }
+            }
+            if (ok) { best = s; bl = l; }
+        }
+        if (best < 0) return -1;
+        out[n++] = (unsigned short)best;
+        i += bl;
+    }
+    return (i == plen) ? n : -1;
+}
+
 /* 词优先、再单字。
- * 词匹配靠"两个音节拼起来正好等于输入串"，不做切分歧义——双字词只有一种切法。 */
+ * 词的音节数可以 2/3/4，判据是"各音节串首尾相接 == 输入串"，不切分不猜。 */
 static void py_lookup(void) {
     pcn = 0;
     if (plen <= 0) {
         return;
     }
-    /* 1) 双字词 */
+    /* 1) 词：2~4 字，长度先比 pyl 能挡掉绝大多数 */
     for (int i = 0; i < CI_N && pcn < 64; i++) {
-        const char *a = py_pool[ci_ent[i].s1];
-        int la = syl_len(a), lb = syl_len(py_pool[ci_ent[i].s2]);
-        if (la + lb != plen) continue;
-        int ok = 1;
-        for (int k = 0; k < la; k++) {
-            if (a[k] != pbuf[k]) { ok = 0; break; }
+        if (ci_ent[i].pyl != plen) continue;
+        int off = 0, ok = 1, n = ci_ent[i].n;
+        for (int g = 0; g < n && ok; g++) {
+            const char *sy = ci_pool[ci_ent[i].s[g]];
+            int l = syl_len(sy);
+            if (off + l > plen) { ok = 0; break; }
+            for (int k = 0; k < l; k++) {
+                if (sy[k] != pbuf[off + k]) { ok = 0; break; }
+            }
+            off += l;
         }
-        if (!ok) continue;
-        const char *b = py_pool[ci_ent[i].s2];
-        for (int k = 0; k < lb; k++) {
-            if (b[k] != pbuf[la + k]) { ok = 0; break; }
-        }
-        if (!ok) continue;
-        pcd[pcn][0] = ci_ent[i].c1;
-        pcd[pcn][1] = ci_ent[i].c2;
+        if (!ok || off != plen) continue;
+        for (int g = 0; g < n; g++) pcd[pcn][g] = ci_ent[i].cp[g];
+        for (int g = n; g < 8; g++) pcd[pcn][g] = 0;
+        pcdn[pcn] = (unsigned char)n;
         pcn++;
+    }
+    /* 1.5) 启发式整句：按音节切开，每段取最高频字。
+     * 没有语言模型，但 wo|ai|ni -> 我爱你 这种常见短语能一把出来，
+     * 排在真词之后、单字之前。 */
+    {
+        unsigned short ss[8];
+        int n = split_syl(ss, 8);
+        if (n >= 2 && pcn < 64) {
+            int dup = 0;
+            for (int i = 0; i < pcn; i++) {
+                if (pcdn[i] == (unsigned char)n) {
+                    int same = 1;
+                    for (int g = 0; g < n; g++) {
+                        if (pcd[i][g] != py_ent[py_first[ss[g]]].cp) { same = 0; break; }
+                    }
+                    if (same) { dup = 1; break; }
+                }
+            }
+            if (!dup) {
+                for (int g = 0; g < n; g++) {
+                    pcd[pcn][g] = py_ent[py_first[ss[g]]].cp;
+                }
+                for (int g = n; g < 8; g++) pcd[pcn][g] = 0;
+                pcdn[pcn] = (unsigned char)n;
+                pcn++;
+            }
+        }
     }
     /* 2) 单字：精确匹配整块在前，再做前缀 */
     int exact = -1;
@@ -311,7 +361,8 @@ static void py_lookup(void) {
     if (exact >= 0) {
         for (int i = py_first[exact]; i < py_first[exact + 1] && pcn < 64; i++) {
             pcd[pcn][0] = py_ent[i].cp;
-            pcd[pcn][1] = 0;
+            for (int g = 1; g < 8; g++) pcd[pcn][g] = 0;
+            pcdn[pcn] = 1;
             pcn++;
         }
     }
@@ -323,17 +374,24 @@ static void py_lookup(void) {
         if (k != plen) continue;
         for (int i = py_first[s]; i < py_first[s + 1] && pcn < 64; i++) {
             pcd[pcn][0] = py_ent[i].cp;
-            pcd[pcn][1] = 0;
+            for (int g = 1; g < 8; g++) pcd[pcn][g] = 0;
+            pcdn[pcn] = 1;
             pcn++;
         }
     }
-    /* 3) 简拼：全拼一个都没命中时才补，zg -> 中国。免得正常全拼时被简拼噪声淹没 */
-    if (pcn == 0 && plen == 2) {
+    /* 3) 简拼：全拼一个都没命中时才补。zg -> 中国，wmy -> 我们俩 */
+    if (pcn == 0 && plen >= 2 && plen <= 4) {
         for (int i = 0; i < CI_N && pcn < 64; i++) {
-            if (py_pool[ci_ent[i].s1][0] != pbuf[0]) continue;
-            if (py_pool[ci_ent[i].s2][0] != pbuf[1]) continue;
-            pcd[pcn][0] = ci_ent[i].c1;
-            pcd[pcn][1] = ci_ent[i].c2;
+            int n = ci_ent[i].n;
+            if (n != plen) continue;
+            int ok = 1;
+            for (int g = 0; g < n; g++) {
+                if (ci_pool[ci_ent[i].s[g]][0] != pbuf[g]) { ok = 0; break; }
+            }
+            if (!ok) continue;
+            for (int g = 0; g < n; g++) pcd[pcn][g] = ci_ent[i].cp[g];
+            for (int g = n; g < 8; g++) pcd[pcn][g] = 0;
+            pcdn[pcn] = (unsigned char)n;
             pcn++;
         }
     }
@@ -341,7 +399,8 @@ static void py_lookup(void) {
 
 static void ime_commit(int idx) {
     char u[4];
-    for (int g = 0; g < 2; g++) {
+    int cnt = pcdn[idx];
+    for (int g = 0; g < cnt; g++) {
         unsigned short cp = pcd[idx][g];
         if (!cp) break;
         int n = utf8_enc(cp, u);
@@ -546,14 +605,14 @@ static void draw_ime(int x, int y, int rx, int maxw) {
     for (;;) {
         int need = 0;
         for (int i = 0; i < show; i++) {
-            need += (pcd[ppage * 9 + i][1] ? (11 + CJK_W * 2 + 12) : 40);
+            need += 11 + CJK_W * pcdn[ppage * 9 + i] + 12;
         }
         if (show <= 0 || need <= room) break;
         show--;
     }
     int need = 0;
     for (int i = 0; i < show; i++) {
-        need += (pcd[ppage * 9 + i][1] ? (11 + CJK_W * 2 + 12) : 40);
+        need += 11 + CJK_W * pcdn[ppage * 9 + i] + 12;
     }
     int w = box + need + 12;
     if (w > maxw) w = maxw;
@@ -569,16 +628,16 @@ static void draw_ime(int x, int y, int rx, int maxw) {
         num[0] = (char)('1' + i);
         num[1] = 0;
         draw_text(px + 2, y + 5, num, hi ? C_GREEN : C_TEXT_DIM);
-        char u[8];
+        char u[16];
         int un = 0;
-        for (int g = 0; g < 2; g++) {
+        for (int g = 0; g < pcdn[ppage * 9 + i]; g++) {
             unsigned short cp = pcd[ppage * 9 + i][g];
             if (!cp) break;
             un += utf8_enc(cp, u + un);
         }
         u[un] = 0;
         draw_text(px + 11, y + 5, u, hi ? C_TEXT : 0xB8C6DAu);
-        px += pcd[ppage * 9 + i][1] ? (11 + CJK_W * 2 + 12) : 40;
+        px += 11 + CJK_W * pcdn[ppage * 9 + i] + 12;
     }
 }
 
@@ -3517,7 +3576,9 @@ int main(void) {
                     /* 中文态按住 Shift 打字 = 走 ASCII，终端命令不用切输入法 */
                     tinput[tlen++] = (char)(ch - 'A' + 'a');
                     tinput[tlen] = 0;
-                } else if (g_ime && ch >= 'a' && ch <= 'z' && plen < 20) {
+                } else if (g_ime && ch >= 'a' && ch <= 'z' && plen >= 20) {
+                    /* 拼音缓冲满了就丢掉这个键，别把它漏进命令行 */
+                } else if (g_ime && ch >= 'a' && ch <= 'z') {
                     pbuf[plen++] = ch;
                     pbuf[plen] = 0;
                     ppage = 0;
