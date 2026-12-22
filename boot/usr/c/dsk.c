@@ -746,7 +746,7 @@ static int fs_call(int op, const char *name, unsigned int off, unsigned int len,
 
 #define TERM_LINES 200
 #define TERM_LINE_BYTES 160
-#define NBUF 5
+#define NBUF 6
 
 /* b24：每块屏幕缓冲一份——终端一块，每个应用窗口各一块。
  * 下面的 tline / tcount 是宏，指向"当前正在操作的那块"（CB）。 */
@@ -890,10 +890,11 @@ struct win {
 #define WIN_APP1 2
 #define WIN_APP2 3
 #define WIN_FILES 4
-#define NWIN 5
+#define WIN_SET 5
+#define NWIN 6
 
 static struct win wins[NWIN];
-static int order[NWIN] = { 4, 3, 2, 1, 0 };
+static int order[NWIN] = { 5, 4, 3, 2, 1, 0 };
 static int g_menu;
 static int g_drag;
 static int drag_dx, drag_dy;
@@ -921,6 +922,9 @@ static int g_dock_hover = -1;      /* Dock 第几个钮 */
 static int g_dock_press = -1;      /* Dock 被按下的钮，做回弹 */
 static int g_power;                /* 电源菜单 */
 static int g_power_hover = -1;
+static int g_cal;                 /* 顶栏日历面板 */
+static int g_cal_y, g_cal_m;
+static int g_cal_hot = -1;        /* 悬停的格位 */
 
 #define ICON_N 4
 static const char *icon_label[ICON_N] = { "终端", "文件", "演示", "系统" };
@@ -1789,9 +1793,19 @@ static int draw_tracked(int x, int y, const char *s, unsigned c, int sp) {
 
 /* ---------------- 壁纸：深蓝径向光 + 淡网格 + 星点 ---------------- */
 
+/* 壁纸主题：设置面板里可切，颜色只是三档渐变的端点 */
+#define THEME_N 4
+static const char *theme_name[THEME_N] = { "深空", "深海", "极夜", "暖褐" };
+static const unsigned theme_near[THEME_N] = { 0x14263Fu, 0x0E3A46u, 0x241A3Eu, 0x34251Cu };
+static const unsigned theme_mid[THEME_N] = { 0x0A1526u, 0x071F29u, 0x130D24u, 0x1C120Cu };
+static const unsigned theme_far[THEME_N] = { 0x03060Bu, 0x02090Du, 0x05030Au, 0x080403u };
+static int g_theme;
+static int g_grid_on = 1;
+
 static void draw_wallpaper(void) {
     int gx = (W * 26) / 100, gy = H / 2;
-    const unsigned near_c = 0x14263Fu, mid_c = 0x0A1526u, far_c = 0x03060Bu;
+    int th = (g_theme >= 0 && g_theme < THEME_N) ? g_theme : 0;
+    const unsigned near_c = theme_near[th], mid_c = theme_mid[th], far_c = theme_far[th];
     for (int y = 0; y < H; y++) {
         unsigned *row = cv + (unsigned long)y * W;
         int dy = y - gy;
@@ -1812,11 +1826,13 @@ static void draw_wallpaper(void) {
         }
     }
     /* 网格：72px 一格，几乎看不见，只是让画面有尺度 */
+    if (g_grid_on)
     for (int x = 36; x < W; x += 72) {
         for (int y = 0; y < H; y++) {
             blend_px(x, y, 0x78B4FFu, 5);
         }
     }
+    if (g_grid_on)
     for (int y = 36; y < H; y += 72) {
         for (int x = 0; x < W; x++) {
             blend_px(x, y, 0x78B4FFu, 5);
@@ -1905,7 +1921,7 @@ static int dock_btn_x(int i) { return dock_x0() + 14 + i * (DOCK_S() + DOCK_GAP(
 static int dock_btn_y(void) { return DOCK_Y(); }
 
 #define DOCK_N 6
-static const char *dock_label[DOCK_N] = { "终端", "文件", "演示", "系统", "应用", "电源" };
+static const char *dock_label[DOCK_N] = { "终端", "文件", "演示", "设置", "应用", "电源" };
 
 /* 六个按钮里的图形：都用几何笔画，不依赖图标字体 */
 static void dock_glyph(int i, int cx, int cy, unsigned c) {
@@ -1926,10 +1942,15 @@ static void dock_glyph(int i, int cx, int cy, unsigned c) {
             fill_rect(cx - 4, cy + j, hw, 1, c);
         }
         break;
-    case 3: /* 系统：i */
-        fill_rect(cx - 1, cy - 11, 3, 3, c);
-        fill_rect(cx - 1, cy - 6, 3, 13, c);
+    case 3: { /* 设置：齿轮 */
+        static const short gx8[8] = { 0, 7, 10, 7, 0, -7, -10, -7 };
+        static const short gy8[8] = { -10, -7, 0, 7, 10, 7, 0, -7 };
+        for (int a = 0; a < 8; a++) {
+            fill_rect(cx + gx8[a] - 1, cy + gy8[a] - 1, 3, 3, c);
+        }
+        draw_ring(cx, cy, 7, 2, c, 235);
         break;
+    }
     case 4: /* 应用：3x3 网格 */
         for (int a = 0; a < 3; a++) {
             for (int b = 0; b < 3; b++) {
@@ -2553,6 +2574,342 @@ static void files_click(struct win *w, int x, int y) {
     files_preview(idx);
 }
 
+/* ---------------- 顶栏日历 ---------------- */
+static int dim_of(int y, int m) {
+    static const int dm[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    if (m == 2 && ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0)) {
+        return 29;
+    }
+    if (m < 1 || m > 12) {
+        return 31;
+    }
+    return dm[m - 1];
+}
+
+static int dow_of(int y, int m, int d) {
+    static const int t[12] = { 0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4 };
+    if (m < 3) {
+        y -= 1;
+    }
+    int w = (y + y / 4 - y / 100 + y / 400 + t[m - 1] + d) % 7;
+    return w < 0 ? w + 7 : w;
+}
+
+#define CAL_W 300
+#define CAL_H 302
+
+static int cal_px(void) { return W - CAL_W - 16; }
+static int cal_py(void) { return TB + 8; }
+
+static void cal_sync(void) {
+    int v[7];
+    if (sys_time(v) >= 0) {
+        g_cal_y = v[0];
+        g_cal_m = v[1];
+    } else if (g_cal_y == 0) {
+        g_cal_y = 2026;
+        g_cal_m = 12;
+    }
+    if (g_cal_m < 1) g_cal_m = 1;
+    if (g_cal_m > 12) g_cal_m = 12;
+}
+
+static void draw_calendar(void) {
+    int px = cal_px(), py = cal_py();
+    round_fill(px, py, CAL_W, CAL_H, 14, 0x0E1828u);
+    round_stroke(px, py, CAL_W, CAL_H, 14, 0x4E7FA8u, 1);
+
+    int v[7];
+    int today_y = 0, today_m = 0, today_d = 0;
+    if (sys_time(v) >= 0) {
+        today_y = v[0];
+        today_m = v[1];
+        today_d = v[2];
+    }
+
+    /* 头部：年 月 + 翻月 */
+    char hb[24];
+    int k = 0;
+    char num[8];
+    utoa10((unsigned)g_cal_y, num);
+    for (int q = 0; num[q]; q++) hb[k++] = num[q];
+    const char *p = " 年 ";
+    while (*p) hb[k++] = *p++;
+    utoa10((unsigned)g_cal_m, num);
+    for (int q = 0; num[q]; q++) hb[k++] = num[q];
+    const char *p2 = " 月";
+    while (*p2) hb[k++] = *p2++;
+    hb[k] = 0;
+    draw_text(px + 18, py + 14, hb, 0xE6EDF7u);
+
+    int lx = px + CAL_W - 74, rx = px + CAL_W - 34;
+    round_fill(lx, py + 10, 30, 24, 8, 0x1A2A42u);
+    draw_text(lx + 9, py + 14, "<", 0xCFE3FBu);
+    round_fill(rx, py + 10, 30, 24, 8, 0x1A2A42u);
+    draw_text(rx + 9, py + 14, ">", 0xCFE3FBu);
+
+    /* 星期表头 */
+    static const char *wd[7] = { "日", "一", "二", "三", "四", "五", "六" };
+    int gx0 = px + 14;
+    int cw = (CAL_W - 28) / 7;
+    for (int i = 0; i < 7; i++) {
+        int tw = text_width(wd[i]);
+        draw_text(gx0 + i * cw + (cw - tw) / 2, py + 48, wd[i],
+                  (i == 0 || i == 6) ? 0x7E93ACu : 0x9FB4CBu);
+    }
+    for (int x = gx0; x < gx0 + cw * 7; x += 2) {
+        blend_px(x, py + 68, 0x78B4FFu, 40);
+    }
+
+    /* 日期格 */
+    int first = dow_of(g_cal_y, g_cal_m, 1);
+    int nd = dim_of(g_cal_y, g_cal_m);
+    int cy0 = py + 74;
+    int chh = 28;
+    g_cal_hot = -1;
+    if (cx >= gx0 && cx < gx0 + cw * 7 && cy >= cy0 && cy < cy0 + 6 * chh) {
+        int c0 = (cx - gx0) / cw, r0 = (cy - cy0) / chh;
+        int d0 = r0 * 7 + c0 - first + 1;
+        if (d0 >= 1 && d0 <= nd) {
+            g_cal_hot = d0;
+        }
+    }
+    for (int d = 1; d <= nd; d++) {
+        int idx = first + d - 1;
+        int c = idx % 7, r = idx / 7;
+        int cx2 = gx0 + c * cw;
+        int cy2 = cy0 + r * chh;
+        int is_today = (g_cal_y == today_y && g_cal_m == today_m && d == today_d);
+        if (is_today) {
+            round_fill(cx2 + 4, cy2, cw - 8, chh - 4, 8, 0x2E6FD0u);
+        } else if (g_cal_hot == d) {
+            round_fill(cx2 + 4, cy2, cw - 8, chh - 4, 8, 0x17273Fu);
+        }
+        char dn[8];
+        utoa10((unsigned)d, dn);
+        int nw = text_width(dn);
+        unsigned col = is_today ? 0xFFFFFFu : ((c == 0 || c == 6) ? 0x8FA5BDu : 0xC7D6E8u);
+        draw_text(cx2 + (cw - nw) / 2, cy2 + 5, dn, col);
+    }
+
+    /* 底部：今天 */
+    if (today_y) {
+        char fb[48];
+        int n = 0;
+        const char *p3 = "今天 ";
+        while (*p3) fb[n++] = *p3++;
+        utoa10((unsigned)today_y, num);
+        for (int q = 0; num[q]; q++) fb[n++] = num[q];
+        fb[n++] = '-';
+        if (today_m < 10) fb[n++] = '0';
+        utoa10((unsigned)today_m, num);
+        for (int q = 0; num[q]; q++) fb[n++] = num[q];
+        fb[n++] = '-';
+        if (today_d < 10) fb[n++] = '0';
+        utoa10((unsigned)today_d, num);
+        for (int q = 0; num[q]; q++) fb[n++] = num[q];
+        fb[n] = 0;
+        draw_text(px + 18, py + CAL_H - 30, fb, 0x7E93ACu);
+        static const char *wkn[7] = { "周日", "周一", "周二", "周三", "周四", "周五", "周六" };
+        draw_text(px + CAL_W - 66, py + CAL_H - 30, wkn[dow_of(today_y, today_m, today_d)],
+                  0x7E93ACu);
+    }
+}
+
+/* 返回 1 表示这次点击被日历吃掉了 */
+static int cal_click(int x, int y) {
+    int px = cal_px(), py = cal_py();
+    if (x < px || x >= px + CAL_W || y < py || y >= py + CAL_H) {
+        return 0;
+    }
+    int lx = px + CAL_W - 74, rx = px + CAL_W - 34;
+    if (y >= py + 10 && y < py + 34) {
+        if (x >= lx && x < lx + 30) {
+            if (--g_cal_m < 1) {
+                g_cal_m = 12;
+                g_cal_y--;
+            }
+            return 1;
+        }
+        if (x >= rx && x < rx + 30) {
+            if (++g_cal_m > 12) {
+                g_cal_m = 1;
+                g_cal_y++;
+            }
+            return 1;
+        }
+    }
+    return 1;   /* 点在面板里但没点中按钮：吃掉，别穿透到桌面 */
+}
+
+/* ---------------- 设置面板 ----------------
+ * b36：壁纸主题、桌面网格、关于本机。纯 ring3 自绘，没有外部配置依赖。 */
+static int set_card_w(int inner) {
+    int cw = (inner - 36) / THEME_N;
+    return cw < 40 ? 40 : cw;
+}
+
+static void draw_setting(struct win *w) {
+    int pad = 18;
+    int x0 = w->x + pad;
+    int inner = w->w - 2 * pad;
+    int wy = w->y + 52;
+    int cw = set_card_w(inner);
+    int ch = 74;
+
+    /* 壁纸 */
+    draw_text(x0, wy, "壁纸", 0x7E93ACu);
+    for (int i = 0; i < THEME_N; i++) {
+        int bx = x0 + i * (cw + 12);
+        int by = wy + 24;
+        for (int r = 0; r < ch; r++) {
+            unsigned c = mix(theme_near[i], theme_far[i], (r * 255) / ch);
+            for (int q = 0; q < cw; q++) {
+                int px = bx + q, py = by + r;
+                if (px < 0 || px >= W || py < 0 || py >= H) {
+                    continue;
+                }
+                int dx2 = q < cw - 1 - q ? q : cw - 1 - q;
+                int dy2 = r < ch - 1 - r ? r : ch - 1 - r;
+                if (dx2 < 9 && dy2 < 9 && (9 - dx2) * (9 - dx2) + (9 - dy2) * (9 - dy2) > 81) {
+                    continue;      /* 圆角外不画 */
+                }
+                cv[(unsigned long)py * W + px] = c;
+            }
+        }
+        round_stroke(bx, by, cw, ch, 10, (i == g_theme) ? C_ACCENT : 0x2B3F58u, 1);
+        if (i == g_theme) {
+            round_stroke(bx + 1, by + 1, cw - 2, ch - 2, 9, C_ACCENT, 1);
+        }
+        int nw = text_width(theme_name[i]);
+        draw_text(bx + (cw - nw) / 2, by + ch + 5,
+                  theme_name[i], (i == g_theme) ? 0xE6EDF7u : 0x7E93ACu);
+    }
+
+    /* 桌面 */
+    int dy = wy + 24 + ch + 26 + 20;
+    draw_text(x0, dy, "桌面", 0x7E93ACu);
+    int sy = dy + 26;
+    draw_text(x0, sy + 3, "显示桌面网格", 0xC7D6E8u);
+    {
+        int swx = x0 + inner - 46;
+        round_fill(swx, sy, 46, 24, 12, g_grid_on ? 0x2E6FD0u : 0x1A2637u);
+        round_stroke(swx, sy, 46, 24, 12, g_grid_on ? C_ACCENT : 0x3A4E66u, 1);
+        int kx = g_grid_on ? swx + 24 : swx + 3;
+        round_fill(kx, sy + 3, 18, 18, 9, g_grid_on ? 0xF2F8FFu : 0x7E93ACu);
+    }
+
+    /* 关于本机 */
+    int ay = sy + 44;
+    draw_text(x0, ay, "关于本机", 0x7E93ACu);
+    int ly = ay + 24;
+    draw_text(x0, ly, "系统：Quiddre VEK OS 0.2", 0xA8BBD2u);
+    draw_text(x0, ly + 21, "内核：QK 0.2 Basis（自研微内核）", 0xA8BBD2u);
+    {
+        char b[48];
+        int k = 0;
+        const char *p = "分辨率：";
+        while (*p) b[k++] = *p++;
+        char num[12];
+        utoa10((unsigned)W, num);
+        for (int q = 0; num[q]; q++) b[k++] = num[q];
+        b[k++] = ' ';
+        b[k++] = 'x';
+        b[k++] = ' ';
+        utoa10((unsigned)H, num);
+        for (int q = 0; num[q]; q++) b[k++] = num[q];
+        b[k] = 0;
+        draw_text(x0, ly + 42, b, 0xA8BBD2u);
+    }
+    {
+        char b[48];
+        int k = 0;
+        const char *p = "磁盘：QFS ";
+        while (*p) b[k++] = *p++;
+        char num[12];
+        utoa10((unsigned)g_last.files, num);
+        for (int q = 0; num[q]; q++) b[k++] = num[q];
+        const char *p2 = " 个文件";
+        while (*p2) b[k++] = *p2++;
+        b[k] = 0;
+        draw_text(x0, ly + 63, b, 0xA8BBD2u);
+    }
+    {
+        int n = (int)sys_tasks(lbuf, (int)sizeof(lbuf));
+        int cnt = 0;
+        for (int i = 0; i < n; i++) {
+            if (lbuf[i] == '\n') {
+                cnt++;
+            }
+        }
+        char b[48];
+        int k = 0;
+        const char *p = "任务：";
+        while (*p) b[k++] = *p++;
+        char num[12];
+        utoa10((unsigned)cnt, num);
+        for (int q = 0; num[q]; q++) b[k++] = num[q];
+        const char *p2 = " 个（含本桌面）";
+        while (*p2) b[k++] = *p2++;
+        b[k] = 0;
+        draw_text(x0, ly + 84, b, 0xA8BBD2u);
+    }
+}
+
+static void set_click(struct win *w, int x, int y) {
+    int pad = 18;
+    int x0 = w->x + pad;
+    int inner = w->w - 2 * pad;
+    int wy = w->y + 52;
+    int cw = set_card_w(inner);
+    int ch = 74;
+
+    if (y >= wy + 24 && y < wy + 24 + ch) {
+        for (int i = 0; i < THEME_N; i++) {
+            int bx = x0 + i * (cw + 12);
+            if (x >= bx && x < bx + cw) {
+                g_theme = i;
+                return;
+            }
+        }
+    }
+    int dy = wy + 24 + ch + 26 + 20;
+    int sy = dy + 26;
+    if (y >= sy - 4 && y < sy + 28) {
+        int swx = x0 + inner - 46;
+        if (x >= swx - 8 && x <= swx + 56) {
+            g_grid_on = !g_grid_on;
+            return;
+        }
+    }
+}
+
+static void open_set(void) {
+    struct win *w = &wins[WIN_SET];
+    w->shown = 1;
+    w->min = 0;
+    w->maxed = 0;
+    w->kind = 4;
+    w->accent = 0xC28A3Eu;
+    if (!w->w) {
+        w->x = 120;
+        w->y = TB + 46;
+        w->w = 540;
+        w->h = 430;
+        if (w->x + w->w > W - 16) w->x = W - 16 - w->w;
+        if (w->y + w->h > H - TASKBAR - 16) w->h = H - TASKBAR - 16 - w->y;
+    }
+    {
+        const char *t = "设置";
+        int i = 0;
+        while (t[i]) { w->title[i] = t[i]; i++; }
+        w->title[i] = 0;
+    }
+    fs_call(FS_OP_INFO, 0, 0, 0, 0, 0);
+    raise_win(WIN_SET);
+    g_menu = 0;
+}
+
 /* 应用窗口：标题栏下面这一块全归进程所有，它写什么就滚什么 */
 static void draw_app(struct win *w) {
     int pad = 16;
@@ -2755,7 +3112,7 @@ static void draw_dock(void) {
         } else if (i == 2) {
             run = wins[WIN_APP1].shown;
         } else if (i == 3) {
-            run = wins[WIN_SYS].shown;
+            run = (i == 3) ? wins[WIN_SET].shown : wins[WIN_SYS].shown;
         }
         if (run) {
             fill_rect(cx0 - 2, y + s + 6, 5, 3, 0x7FE3FFu);
@@ -3330,6 +3687,8 @@ static void render(void) {
             draw_app(&wins[i]);
         } else if (wins[i].kind == 3) {
             draw_files(&wins[i]);
+        } else if (wins[i].kind == 4) {
+            draw_setting(&wins[i]);
         } else {
             draw_syswin(&wins[i]);
         }
@@ -3339,6 +3698,9 @@ static void render(void) {
     draw_orbit();
     draw_ctxmenu();
     draw_power_menu();
+    if (g_cal) {
+        draw_calendar();
+    }
     draw_cursor();
     blit();
 }
@@ -3455,6 +3817,23 @@ static void ctx_pick(int i) {
 static void handle_click(int x, int y) {
     int dy0 = DOCK_Y();
 
+    /* 0. 日历面板最大：点在面板里就归它，点外面先收起再继续 */
+    if (g_cal) {
+        if (cal_click(x, y)) {
+            return;
+        }
+        g_cal = 0;
+    }
+    /* 顶栏右半段（时间/日期/表盘）是日历按钮 */
+    if (y < TB && x >= W - 170) {
+        g_cal = 1;
+        cal_sync();
+        g_power = 0;
+        g_core_open = 0;
+        g_ctx = 0;
+        return;
+    }
+
     /* 1. 桌面右键菜单优先：点在菜单里就选，点在外面就关掉 */
     if (g_ctx) {
         if (x >= g_ctx_x && x < g_ctx_x + CTX_W && y >= g_ctx_y && y < g_ctx_y + CTX_H) {
@@ -3500,7 +3879,7 @@ static void handle_click(int x, int y) {
                 } else if (app == 2) {
                     app_launch(WIN_APP1, "demo.qe", "演示程序");
                 } else if (app == 3) {
-                    open_sys();
+                    open_set();
                 } else {
                     sys_power(0);
                 }
@@ -3558,10 +3937,10 @@ static void handle_click(int x, int y) {
                         app_launch(WIN_APP1, "demo.qe", "演示程序");
                     }
                 } else if (i == 3) {
-                    if (wins[WIN_SYS].shown && !wins[WIN_SYS].min && focused_win() == WIN_SYS) {
-                        wins[WIN_SYS].min = 1;
+                    if (wins[WIN_SET].shown && !wins[WIN_SET].min && focused_win() == WIN_SET) {
+                        wins[WIN_SET].min = 1;
                     } else {
-                        open_sys();
+                        open_set();
                     }
                 } else if (i == 4) {
                     g_core_open = !g_core_open;
@@ -3629,6 +4008,8 @@ static void handle_click(int x, int y) {
             raise_win(i);
             if (w->kind == 3) {
                 files_click(w, x, y);
+            } else if (w->kind == 4) {
+                set_click(w, x, y);
             }
             return;
         }
