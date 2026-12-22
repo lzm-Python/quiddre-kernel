@@ -301,6 +301,24 @@ APIC/IOAPIC 接管中断（8259 退回备用）、内核堆自旋锁、dmesg 环
 
 详见 `docs/QK-0.2-第二十二批.md`。
 
+## 第二十三批：TLS 1.3 与第一页 HTTPS
+
+- `kernel/crypto.c`：SHA-256 / HMAC / HKDF-Extract / HKDF-Expand-Label / AES-128 /
+  GCM / X25519 / 随机数，五组标准向量开机自检。
+- `kernel/tls.c`：TLS 1.3 客户端，只支持 `TLS_AES_128_GCM_SHA256` + x25519；
+  ClientHello（SNI、key_share、ALPN）、握手密钥调度、服务器 Finished 校验、
+  应用密钥切换、`tls_https_get()`。
+- 修了 `hkdf_expand_label` 把 HKDF-Expand 写成裸 SHA-256 的错——PRK 没参与，
+  握手第一块加密记录必然解不开。
+- **不做证书验证**，日志每行都写 `cert NOT verified`。
+
+实测：`[https] example.com 888 bytes, status: HTTP/1.1 200 OK`、
+`[https] www.baidu.com 1533 bytes, status: HTTP/1.0 200 OK`。
+
+明确没做：TLS 1.2、会话恢复、0-RTT、ChaCha20、证书链验签。
+
+详见 `docs/QK-0.2-第二十三批.md`。
+
 ## 版权
 
 © 2026 Quiddre (LZM). All Rights Reserved. 30 年不闭源。

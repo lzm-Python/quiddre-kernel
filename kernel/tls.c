@@ -40,18 +40,6 @@ struct tls {
 
 static struct tls g_tls;
 
-#define TLS_DEBUG 0
-static void hx(const char *tag, const uint8_t *p, int n) {
-    if (!TLS_DEBUG) {
-        return;
-    }
-    kprintf("[dbg] %s ", tag);
-    for (int i = 0; i < n; i++) {
-        kprintf("%02x", p[i]);
-    }
-    kprintf("\n");
-}
-
 static void mc(void *d, const void *s, int n) {
     uint8_t *a = (uint8_t *)d;
     const uint8_t *b = (const uint8_t *)s;
@@ -164,13 +152,6 @@ static int read_record(struct tls *t, uint8_t *type, uint8_t *out, int *outlen, 
             if (len < 17) {
                 return 0;
             }
-#if TLS_DEBUG
-            {
-                hx("rec_hdr", t->raw, 5);
-                hx("rec_ct", t->raw + 5, 16);
-                hx("nonce", nonce, 12);
-            }
-#endif
             if (!gcm_decrypt(key, nonce, t->raw, 5, t->raw + 5, len - 16, out)) {
                 kprintf("[tls] record auth FAIL (len %d)\n", len);
                 return 0;
@@ -466,14 +447,6 @@ static int do_handshake(struct tls *t, const char *host) {
     expand_key_iv(c_hs, t->c_hs_key, t->c_hs_iv);
     expand_key_iv(s_hs, t->s_hs_key, t->s_hs_iv);
     t->state = 1;
-#if TLS_DEBUG
-    hx("shared", shared, 32);
-    hx("thSH", th, 32);
-    hx("c_hs_key", t->c_hs_key, 16);
-    hx("s_hs_key", t->s_hs_key, 16);
-    hx("s_hs_iv", t->s_hs_iv, 12);
-#endif
-
     /* 明文握手的中间几位：EncryptedExtensions / Certificate / CertificateVerify / Finished */
     int seen_cert = 0, seen_cv = 0, seen_fin = 0;
     for (;;) {
