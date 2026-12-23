@@ -981,7 +981,9 @@ static unsigned icon_color[ICON_N] = { 0x3E7BD6u, 0x2F8F6Du, 0x8A6AD6u, 0xC28A3E
 static int ICON_X = 28, ICON_Y0 = TB + 28, ICON_DY = 108, ICON_S = 76;
 
 #define MENU_N 6
-static const char *menu_label[MENU_N] = { "打开终端", "文件列表", "系统信息", "演示程序", "重新启动", "关机" };
+/* b42：第四个入口换成本机浏览器——它是第一方能上网的程序，比演示程序有说服力 */
+static const char *menu_label[MENU_N] = { "打开终端", "文件列表", "系统信息", "Quiddre 浏览器",
+                                          "重新启动", "关机" };
 static int MENU_W = 232, MENU_ITEM = 38;
 
 /* 桌面右键菜单 */
@@ -4232,7 +4234,7 @@ static void menu_pick(int i) {
         open_sys();
         break;
     case 3:
-        app_launch(WIN_APP1, "demo.qe", "演示程序");
+        app_launch(WIN_APP1, "qbrowser.qe", "Quiddre 浏览器");
         break;
     case 4:
         sys_power(1);
@@ -4327,7 +4329,7 @@ static void handle_click(int x, int y) {
                 } else if (app == 1) {
                     open_files();
                 } else if (app == 2) {
-                    app_launch(WIN_APP1, "demo.qe", "演示程序");
+                    app_launch(WIN_APP1, "qbrowser.qe", "Quiddre 浏览器");
                 } else if (app == 3) {
                     open_set();
                 } else {
@@ -4384,7 +4386,7 @@ static void handle_click(int x, int y) {
                             raise_win(WIN_APP1);
                         }
                     } else {
-                        app_launch(WIN_APP1, "demo.qe", "演示程序");
+                        app_launch(WIN_APP1, "qbrowser.qe", "Quiddre 浏览器");
                     }
                 } else if (i == 3) {
                     if (wins[WIN_SET].shown && !wins[WIN_SET].min && focused_win() == WIN_SET) {

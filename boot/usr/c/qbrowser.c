@@ -263,10 +263,22 @@ static int block_tag(const char *t) {
 
 static char g_title[80];
 
+/* 前缀比较：eqi 要求两串一起到头，用来认标签会永远不成立（后面还有 '>'） */
+static int eqpre(const char *a, const char *b) {
+    while (*b) {
+        if (low(*a) != low(*b)) {
+            return 0;
+        }
+        a++;
+        b++;
+    }
+    return 1;
+}
+
 static void grab_title(const char *s, int n) {
     int at = -1;
     for (int i = 0; i + 6 < n; i++) {
-        if (s[i] == '<' && eqi(s + i + 1, "title")) {
+        if (s[i] == '<' && eqpre(s + i + 1, "title")) {
             at = i + 6;
             break;
         }
@@ -333,6 +345,11 @@ static void html_render(const char *s, int n) {
             }
             pending_nl = 0;
         }
+        /* 在 head/script/style 里：正文一个字都不要，只认标签（为了找到结束标签） */
+        if (skip && s[i] != '<') {
+            i++;
+            continue;
+        }
         if (s[i] == '<') {
             if (i + 3 < n && s[i + 1] == '!' && s[i + 2] == '-' && s[i + 3] == '-') {
                 int e = i + 4;
@@ -354,6 +371,16 @@ static void html_render(const char *s, int n) {
                 if (closing && eqi(tn, skip_tag)) {
                     skip = 0;
                 }
+                continue;
+            }
+            /* <head> 里的 title 已经单独抽过一遍，剩下的 meta/link/style 都不要混进正文 */
+            if (!closing && eqi(tn, "head")) {
+                skip = 1;
+                skip_tag[0] = 'h';
+                skip_tag[1] = 'e';
+                skip_tag[2] = 'a';
+                skip_tag[3] = 'd';
+                skip_tag[4] = 0;
                 continue;
             }
             if (!closing && (eqi(tn, "script") || eqi(tn, "style"))) {
@@ -396,7 +423,9 @@ static void html_render(const char *s, int n) {
                 continue;
             }
         }
-        int c = s[i];
+        /* 必须当无符号读：s[i] 是 char，中文的首字节 0xE4 按有符号看是 -28，
+         * 会被下面 "c < 0x20 当控制字符丢掉" 那一条整段吞掉，表现为中文一个字不剩 */
+        unsigned char c = (unsigned char)s[i];
         if (c == '\r' || c == '\n' || c == '\t' || c == ' ') {
             if (lw > 0 && lw < COLS) {
                 put_bytes(" ", 1, 1);
@@ -493,14 +522,16 @@ static int split_response(int n) {
         }
         g_resp.status = v;
     }
+    /* 头部结束标记是 \r\n\r\n——是四个字节，别按三个字节去凑 */
     int hend = -1;
     for (i = 0; i + 1 < n; i++) {
         if (page[i] == '\n' && page[i + 1] == '\n') {
             hend = i + 2;
             break;
         }
-        if (i + 2 < n && page[i] == '\r' && page[i + 1] == '\n' && page[i + 2] == '\n') {
-            hend = i + 3;
+        if (i + 3 < n && page[i] == '\r' && page[i + 1] == '\n' && page[i + 2] == '\r' &&
+            page[i + 3] == '\n') {
+            hend = i + 4;
             break;
         }
     }
@@ -578,6 +609,34 @@ static void rule(char c, int n, const char *l, const char *r) {
     out_raw("\n", 1);
 }
 
+#ifdef QB_HOST_TEST
+/* 主机端单测（tools/test_qbrowser.c）只借壳：把解析函数原样拉出来跑真响应，
+ * 不碰 syscall。这几个钩子只在测试编译时存在。 */
+void qb_set_out(int fd) { T = fd; }
+void qb_load(const char *src, int n) {
+    int i;
+    for (i = 0; i < n && i < PAGE_MAX - 1; i++) {
+        page[i] = src[i];
+    }
+    page[i] = 0;
+}
+int qb_split(int n) { return split_response(n); }
+int qb_status(void) { return g_resp.status; }
+int qb_body_len(int n) {
+    if (g_resp.chunked) {
+        return dechunk(page + g_resp.body_off, n - g_resp.body_off);
+    }
+    int bn = n - g_resp.body_off;
+    for (int i = 0; i < bn; i++) {
+        body[i] = page[g_resp.body_off + i];
+    }
+    body[bn] = 0;
+    return bn;
+}
+const char *qb_body(void) { return body; }
+#endif
+
+#ifndef QB_HOST_TEST
 int main(void) {
     char args[128];
     char url[256];
@@ -742,3 +801,4 @@ int main(void) {
     flush_line();
     return 0;
 }
+#endif /* QB_HOST_TEST */

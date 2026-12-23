@@ -338,6 +338,19 @@ APIC/IOAPIC 接管中断（8259 退回备用）、内核堆自旋锁、dmesg 环
 
 详见 `docs/QK-0.2-第二十四批.md`。
 
+## 第二十五批：qbrowser.qe，第一个第一方浏览器
+
+- `boot/usr/c/qbrowser.c`：HTTP 响应解析（含 chunked）、HTML 掏正文（跳 head/script/style）、
+  30 个实体 + 数字实体、UTF-8 折行（中文双列宽），整页画进应用窗口。
+- `kernel/proc.c`：46 号系统调用 `https(url, buf, cap)`——ring3 取页的唯一入口，只认
+  `https://`；内核侧代跑 TLS 1.3 与证书链验签，验不过就不给页。
+- `kernel/net.c`：`net_wait_ready()`；`net_pump()` 加收环互斥（两个任务同时收环会抢包）。
+- `kernel/tls.c`：`tls_https_get()` 加互斥锁（TLS 客户端是单实例静态状态）。
+- `kernel/sched.c`：任务内核栈 16 KiB → 64 KiB（验签链把 16 KiB 吃穿，表现为 GP）。
+- `boot/usr/c/dsk.c`：桌面菜单第四项 = Quiddre 浏览器。
+- `tools/test_qbrowser.c`：主机端解析层单测，喂真实响应文件，不用跑 QEMU。
+详见 `docs/QK-0.2-第二十五批.md`。
+
 ## 版权
 
 © 2026 Quiddre (LZM). All Rights Reserved. 30 年不闭源。
