@@ -674,7 +674,7 @@ static int do_handshake(struct tls *t, const char *host) {
 }
 
 /* ---------- 对外：https 取一页 ---------- */
-int tls_https_get(const char *host, const char *path, char *out, int cap) {
+static int tls_https_get_locked(const char *host, const char *path, char *out, int cap) {
     struct tls *t = &g_tls;
     ms(t, 0, sizeof(*t));
     uint8_t ip[4];
@@ -737,6 +737,26 @@ int tls_https_get(const char *host, const char *path, char *out, int cap) {
     out[total] = 0;
     tcp_close(t->conn);
     return total > 0 ? total : -1;
+}
+
+/* b42：TLS 客户端是单实例静态状态（一条连接、一份握手上下文、一条证书链），
+ * ring3 的取页请求和 netd 的自检同时进来就会互相踩栈——b42 第一次跑就是
+ * 两个 tls_https_get 撞在一起，握手后直接 GP。这里用一把粗锁串起来，
+ * 同一时刻只允许一个取页在跑。 */
+static volatile int g_fetch_lock;
+
+int tls_https_get(const char *host, const char *path, char *out, int cap) {
+    uint64_t t0 = timer_ticks();
+    while (g_fetch_lock) {
+        if ((int)(timer_ticks() - t0) >= 20000) {
+            return -2; /* 等不到锁：宁可报错，也不要两条连接踩一块状态 */
+        }
+        sched_sleep(5);
+    }
+    g_fetch_lock = 1;
+    int r = tls_https_get_locked(host, path, out, cap);
+    g_fetch_lock = 0;
+    return r;
 }
 
 static void https_probe(const char *host, const char *path) {

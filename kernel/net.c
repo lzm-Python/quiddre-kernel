@@ -316,13 +316,24 @@ static void net_dispatch(const uint8_t *f, int n) {
     }
 }
 
+/* b42：同一时刻只允许一个任务去收环。
+ * 以前 netd 自己收，ring3 的取页请求又收一遍，两块代码同时改环尾，
+ * 结果是 DHCP 抢不到应答、ARP 抢不到回包——日志里那些偶发的
+ * "no arp for server" 和 [tls] 握手失败都是这个来源。 */
+static volatile int g_pump_busy;
+
 void net_pump(void) {
+    if (g_pump_busy) {
+        return; /* 别的任务正在收，让它收完 */
+    }
+    g_pump_busy = 1;
     uint8_t buf[FRAME_MAX];
     int n;
     while ((n = net_recv_frame(buf, FRAME_MAX)) > 0) {
         g_rx_frames++;
         net_dispatch(buf, n);
     }
+    g_pump_busy = 0;
 }
 
 /* ---------- IPv4 / UDP 发送 ---------- */

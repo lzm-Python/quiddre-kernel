@@ -267,6 +267,7 @@ static int ahci_issue(unsigned int lba, unsigned int nsec, int write, int mode) 
             break;
         }
         if (i > 499000) {
+            printf("[fsd] ahci busy ci=%x tfd=%x\n", ahci_r(base + 0x38), ahci_r(base + 0x20));
             return -2;
         }
     }
@@ -347,12 +348,16 @@ static int ahci_issue(unsigned int lba, unsigned int nsec, int write, int mode) 
     for (int i = 0; i < 3000000; i++) {
         unsigned int tfd = ahci_r(base + 0x20);
         if (tfd & 0x01u) {
+            printf("[fsd] ahci err tfd=%x ci=%x serr=%x is=%x cmd=%x mode=%d wr=%d\n",
+                   tfd, ahci_r(base + 0x38), ahci_r(base + 0x30),
+                   ahci_r(base + 0x10), ahci_r(base + 0x28), mode, write);
             return -3;
         }
         if ((ahci_r(base + 0x38) & 1u) == 0 && (tfd & 0x80u) == 0) {
             break;
         }
         if (i > 2990000) {
+            printf("[fsd] ahci timeout tfd=%x ci=%x\n", ahci_r(base + 0x20), ahci_r(base + 0x38));
             return -4;
         }
     }
@@ -760,6 +765,8 @@ static int mount_ata(void) {
         return -4;
     }
     g_backend = 1;
+    printf("[fsd] ata mounted: %d files, total=%d data=%d\n",
+           (int)g_sb.file_count, (int)g_sb.total_sectors, (int)g_sb.data_sector);
     return 0;
 }
 
@@ -1316,6 +1323,7 @@ static void serve_kernel(struct fsreq *q) {
         reply(&r);
     } else if (q->op == FS_OP_WRITE) {
         int w = qfs_write_file(q->name, (const unsigned char *)WIN_VA, q->len);
+        printf("[fsd] write '%s' len=%d rc=%d\n", q->name, (int)q->len, w);
         r.status = w;
         r.len = w == 0 ? q->len : 0;
         reply(&r);

@@ -13,7 +13,10 @@
 
 #define MAX_TASKS   SCHED_TASKS
 #define SLICE_TICKS 12
-#define KSTACK_SIZE 16384
+/* b42：16 KiB 不够了。取页这条链要走 syscall → TLS 握手 → 证书链验签
+ * （P-256/P-384 蒙哥马利运算的局部数组都在这条栈上），实测会把 16 KiB 吃穿，
+ * 表现是 isr iretq 时 GP。加到 64 KiB 留够余量。 */
+#define KSTACK_SIZE 65536
 
 enum { T_FREE = 0, T_RUNNABLE, T_SLEEPING, T_BLOCKED, T_DEAD };
 

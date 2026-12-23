@@ -650,7 +650,25 @@ int main(void) {
 
     out_str("  正在取页 ...\n");
     flush_line();
-    long got = sys_https(url, page, PAGE_MAX);
+
+    /* 取一次不够就再取：中间人网关和 slirp 都会偶发半截响应，
+     * 浏览器该自己扛住，别把半页丢给用户看。 */
+    long got = 0;
+    int n = 0;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        got = sys_https(url, page, PAGE_MAX);
+        if (got > 0) {
+            n = (int)got;
+            if (split_response(n) == 0 && g_resp.status >= 200 && g_resp.status < 400) {
+                break;
+            }
+        }
+        if (attempt < 2) {
+            out_str("  响应不完整，重试 ...\n");
+            flush_line();
+            sys_sleep(400);
+        }
+    }
     if (got <= 0) {
         out_str("\n  取页失败（");
         out_num((unsigned)(-got));
@@ -664,7 +682,6 @@ int main(void) {
         return 0;
     }
 
-    int n = (int)got;
     if (split_response(n) < 0) {
         out_str("\n  响应里没有找到头部结束的空行，放弃解析\n");
         flush_line();

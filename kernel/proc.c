@@ -1012,7 +1012,13 @@ void syscall_dispatch(struct regs *r) {
             r->rax = (uint64_t)-12;
             return;
         }
+        /* 网卡刚上线的头几百毫秒偶发丢包，重试一次比让用户看到"取页失败"体面 */
         int got = tls_https_get(host, path, tmp, cap);
+        for (int attempt = 0; got <= 0 && attempt < 1; attempt++) {
+            kprintf("[https] retry %s%s\n", host, path);
+            sched_sleep(600);
+            got = tls_https_get(host, path, tmp, cap);
+        }
         if (got <= 0) {
             kfree(tmp);
             r->rax = (uint64_t)-5;
