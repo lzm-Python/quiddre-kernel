@@ -11,7 +11,7 @@
  */
 
 #define SURF_VA      0x7000000ull
-#define SURF_MAX_PGS 96 /* 384 KiB，够 400x200 的 ARGB */
+#define SURF_MAX_PGS 256 /* 1 MiB，够浏览器 640x400 */
 
 struct surface {
     int used;

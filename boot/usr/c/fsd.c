@@ -493,19 +493,28 @@ static int ahci_read(unsigned int lba, unsigned int count, void *out) {
     return 0;
 }
 
+/* VMware 的 SATA 对一次写几十个扇区很挑：一发大块就 ABRT 报 ERR。
+   拆成每次 8 个扇区（正好一项 4 KiB PRDT），失败重试三次。 */
 static int ahci_write(unsigned int lba, unsigned int count, const void *src) {
     const unsigned char *s = (const unsigned char *)src;
     unsigned int done = 0;
     while (done < count) {
         unsigned int n = count - done;
-        if (n > 32) {
-            n = 32;
+        if (n > 8) {
+            n = 8;
         }
         for (unsigned int i = 0; i < n * 512u; i++) {
             AHCI_VA_DATA[i] = s[done * 512u + i];
         }
         __asm__ volatile("mfence" ::: "memory");
-        if (ahci_issue(lba + done, n, 1, 0) != 0) {
+        int rc = -1;
+        for (int tryn = 0; tryn < 3; tryn++) {
+            rc = ahci_issue(lba + done, n, 1, 0);
+            if (rc == 0) {
+                break;
+            }
+        }
+        if (rc != 0) {
             return -3;
         }
         done += n;

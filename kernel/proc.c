@@ -926,6 +926,74 @@ void syscall_dispatch(struct regs *r) {
         r->rax = err < 0 ? (uint64_t)-14 : (uint64_t)got;
         return;
     }
+    case 46: { /* https(url, buf, cap)：内核代 ring3 取一页，返回字节数或负错误码
+               *
+               * 网络栈还在内核里（第二十一到二十四批），下沉成 netd.qe 之前，
+               * 这是唯一一条给用户态取网页的路。tls.c 里那份握手中途会 sched_sleep，
+               * 所以在系统调用里阻塞是安全的（和 fs_read 等 RPC 的等待方式一致）。 */
+        uint64_t pml4 = sched_cr3(sched_current());
+        if (!pml4) {
+            r->rax = (uint64_t)-11;
+            return;
+        }
+        int cap = (int)r->rdx;
+        if (cap <= 0 || cap > 32768) {
+            r->rax = (uint64_t)-22;
+            return;
+        }
+        char url[512];
+        int err = vmm_copy_from_user(pml4, url, r->rdi, sizeof(url) - 1);
+        if (err < 0) {
+            r->rax = (uint64_t)-14;
+            return;
+        }
+        url[sizeof(url) - 1] = 0;
+        /* 只接 https://，http:// 留给下一批（明文没必要在浏览器里假装安全） */
+        const char *h = url;
+        if (h[0] == 'h' && h[1] == 't' && h[2] == 't' && h[3] == 'p' && h[4] == 's' && h[5] == ':' &&
+            h[6] == '/' && h[7] == '/') {
+            h += 8;
+        } else {
+            r->rax = (uint64_t)-1;
+            return;
+        }
+        char host[160];
+        char path[256];
+        int hn = 0, pn = 0;
+        while (h[hn] && h[hn] != '/' && hn < (int)sizeof(host) - 1) {
+            host[hn] = h[hn];
+            hn++;
+        }
+        host[hn] = 0;
+        if (!hn) {
+            r->rax = (uint64_t)-1;
+            return;
+        }
+        if (h[hn] == '/') {
+            while (h[hn + pn] && pn < (int)sizeof(path) - 1) {
+                path[pn] = h[hn + pn];
+                pn++;
+            }
+        } else {
+            path[pn++] = '/';
+        }
+        path[pn] = 0;
+        char *tmp = (char *)kmalloc((uint64_t)cap);
+        if (!tmp) {
+            r->rax = (uint64_t)-12;
+            return;
+        }
+        int got = tls_https_get(host, path, tmp, cap);
+        if (got <= 0) {
+            kfree(tmp);
+            r->rax = (uint64_t)-5;
+            return;
+        }
+        err = vmm_copy_to_user(pml4, r->rsi, tmp, (uint32_t)got);
+        kfree(tmp);
+        r->rax = err < 0 ? (uint64_t)-14 : (uint64_t)got;
+        return;
+    }
     case 45: { /* ahci(buf)：把 AHCI 窗口与 DMA 物理地址交给 ring3 文件服务 */
         uint64_t pml4 = sched_cr3(sched_current());
         if (!pml4) {

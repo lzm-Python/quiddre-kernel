@@ -50,6 +50,7 @@ int sys_thread(void (*entry)(void *), void *stack_top, void *arg);
 int sys_kill(int tid, int sig);
 unsigned long sys_clock(void);
 long sys_ahci(void *buf);
+long sys_https(const char *url, void *buf, int cap);   /* b42：内核代取 https，返回正文字节数 */
 
 int printf(const char *fmt, ...);
 int puts(const char *s);
