@@ -1358,6 +1358,15 @@ static void probe_disk(void) {
     if (rc != 0) {
         printf("[fsd] qfs on disk: rc=%d\n", rc);
     }
+    /* 自检：开机自己写一个小文件再删掉，把 AHCI 写这条路走通或走死，
+       不用等人点"新建"才知道盘到底能不能写。 */
+    if (g_backend == 1) {
+        int prc = qfs_write_file("qkprobe", (const unsigned char *)"QKPROBE", 7);
+        printf("[fsd] selftest write rc=%d\n", prc);
+        if (prc == 0) {
+            printf("[fsd] selftest del rc=%d\n", qfs_delete("qkprobe"));
+        }
+    }
     /* 探完别在这儿判空盘：这里还占着 init 等 INFO 的那点时间预算。
        只挂个待办（g_fmt=2），主循环下一轮再读 LBA0、再格式化。 */
     if (g_backend != 1 && g_present && g_mod_len >= 512) {

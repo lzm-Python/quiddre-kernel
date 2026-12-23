@@ -664,7 +664,11 @@ int main(void) {
             }
         }
         if (attempt < 2) {
-            out_str("  响应不完整，重试 ...\n");
+            out_str("  响应不完整（收到 ");
+            out_num((unsigned)n);
+            out_str(" 字节，状态 ");
+            out_num((unsigned)g_resp.status);
+            out_str("），重试 ...\n");
             flush_line();
             sys_sleep(400);
         }
