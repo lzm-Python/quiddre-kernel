@@ -695,7 +695,7 @@ static int tls_https_get_locked(const char *host, const char *path, char *out, i
     uint8_t req[512];
     int n = 0;
     const char *parts[7] = {"GET ", path, " HTTP/1.0\r\nHost: ", host,
-                            "\r\nUser-Agent: qk/0.2\r\nAccept: */*\r\nConnection: close\r\n\r\n", 0, 0};
+                            "\r\nUser-Agent: qk/0.2\r\nAccept: */*\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n", 0, 0};
     for (int k = 0; k < 5; k++) {
         for (int i = 0; parts[k][i] && n < 500; i++) {
             req[n++] = (uint8_t)parts[k][i];

@@ -9,13 +9,19 @@
  */
 #include "libc.h"
 
-#define PAGE_MAX 16384
+/* b43：解压与 URL 拼接放在 qinflat.c，直接编进同一个编译单元——
+ * QK 的 .qe 是 crt0+libc+一个 .o 链出来的，多一个 .o 就得改 Makefile 规则，
+ * 而这两块本来就只服务浏览器。 */
+#include "qinflat.c"
+
+#define PAGE_MAX 65536
 #define COLS 72
 
 static int T = -1;          /* 应用窗口的控制台服务 */
 static char g_svc[10] = "tty";
-static char page[PAGE_MAX];
-static char body[PAGE_MAX];
+static char page[PAGE_MAX];   /* 原始响应，头 + 正文 */
+static char body[PAGE_MAX];   /* 正文（已解块、已解压） */
+static char plain[PAGE_MAX];  /* gzip/deflate 解开之后的明文 */
 
 /* ---------------- 输出：按列宽折行 ---------------- */
 
@@ -28,10 +34,27 @@ static void out_raw(const char *s, int n) {
     }
 }
 
+/* b43：应用窗口只有 200 行，长页要能分页看。
+ * g_skip 之前的行只数不显示，g_show 是本页已显示行数，g_more 是还没显示的。 */
+static int g_skip;
+static int g_seen;
+static int g_show;
+static int g_more;
+
+#define PAGE_LINES 150
+
 static void flush_line(void) {
     lb[ll] = 0;
-    out_raw(lb, ll);
-    out_raw("\n", 1);
+    g_seen++;
+    if (g_seen > g_skip) {
+        if (g_show < PAGE_LINES) {
+            out_raw(lb, ll);
+            out_raw("\n", 1);
+            g_show++;
+        } else {
+            g_more++;
+        }
+    }
     ll = 0;
     lw = 0;
 }
@@ -505,6 +528,48 @@ static int hdr_tok(const char *h, int n, const char *name, const char *tok) {
     return 0;
 }
 
+/* 取某个头的值（去掉首尾空白），成功返回 1 */
+static int hdr_get(const char *h, int n, const char *name, char *out, int omax) {
+    int nl = 0;
+    while (name[nl]) {
+        nl++;
+    }
+    int i = 0;
+    while (i < n) {
+        int ls = i;
+        while (i < n && h[i] != '\n') {
+            i++;
+        }
+        int le = i;
+        int p = ls;
+        while (p < le && (h[p] == ' ' || h[p] == '\t')) {
+            p++;
+        }
+        int m = 0;
+        while (p + m < le && m < nl && low(h[p + m]) == low(name[m])) {
+            m++;
+        }
+        if (m == nl && p + m < le && h[p + m] == ':') {
+            p += m + 1;
+            while (p < le && (h[p] == ' ' || h[p] == '\t')) {
+                p++;
+            }
+            int ve = le;
+            while (ve > p && (h[ve - 1] == '\r' || h[ve - 1] == ' ' || h[ve - 1] == '\t')) {
+                ve--;
+            }
+            int k = 0;
+            while (p < ve && k < omax - 1) {
+                out[k++] = h[p++];
+            }
+            out[k] = 0;
+            return 1;
+        }
+        i = le + 1;
+    }
+    return 0;
+}
+
 static int split_response(int n) {
     int i = 0;
     g_resp.status = 0;
@@ -638,8 +703,9 @@ const char *qb_body(void) { return body; }
 
 #ifndef QB_HOST_TEST
 int main(void) {
-    char args[128];
+    char args[160];
     char url[256];
+    char cur[256];
     args[0] = 0;
     url[0] = 0;
     sys_args(args, (int)sizeof(args));
@@ -656,11 +722,21 @@ int main(void) {
         if (!k) {
             continue;
         }
-        if (k > 8 && tok[0] == 'h' && tok[1] == 't' && tok[2] == 't' && tok[3] == 'p' &&
-            tok[4] == 's' && tok[5] == ':') {
+        if (k > 8 && tok[0] == 'h' && tok[1] == 't' && tok[2] == 't' && tok[3] == 'p' && tok[4] == 's' &&
+            tok[5] == ':') {
             for (int j = 0; j <= k && j < (int)sizeof(url) - 1; j++) {
                 url[j] = tok[j];
             }
+        } else if (k > 7 && tok[0] == 'h' && tok[1] == 't' && tok[2] == 't' && tok[3] == 'p' && tok[4] == ':') {
+            for (int j = 0; j <= k && j < (int)sizeof(url) - 1; j++) {
+                url[j] = tok[j];
+            }
+        } else if (k > 5 && tok[0] == 'f' && tok[1] == 'r' && tok[2] == 'o' && tok[3] == 'm' && tok[4] == '=') {
+            int v = 0;
+            for (int j = 5; tok[j] >= '0' && tok[j] <= '9'; j++) {
+                v = v * 10 + (tok[j] - '0');
+            }
+            g_skip = v;
         } else if (k < 9) {
             for (int j = 0; j <= k; j++) {
                 g_svc[j] = tok[j];
@@ -669,14 +745,9 @@ int main(void) {
     }
     if (!url[0]) {
         /* 没有网址时的默认页：能连上就证明整条链是通的 */
-        const char *d = "https://example.com/";
-        int j = 0;
-        while (d[j] && j < (int)sizeof(url) - 1) {
-            url[j] = d[j];
-            j++;
-        }
-        url[j] = 0;
+        str_copy(url, (int)sizeof(url), "https://example.com/");
     }
+    int is_tls = (url[0] == 'h' && url[1] == 't' && url[2] == 't' && url[3] == 'p' && url[4] == 's');
 
     if (g_svc[0] == 'l' && g_svc[1] == 'o' && g_svc[2] == 'g' && g_svc[3] == 0) {
         T = 1;   /* 无界面自检：直接写串口控制台 */
@@ -688,74 +759,101 @@ int main(void) {
     }
 
     out_str("\n");
-    out_str("  Quiddre Browser   0.1.0   qbrowser.qe\n");
-    out_str("  TLS 1.3 / AES-128-GCM / X25519   证书链由内核验签\n");
+    out_str("  Quiddre Browser   0.2.0   qbrowser.qe\n");
+    if (is_tls) {
+        out_str("  TLS 1.3 / AES-128-GCM / X25519   证书链由内核验签\n");
+    } else {
+        out_str("  明文 HTTP · 这条连接没有加密，也没有证书可验\n");
+    }
     rule('-', COLS, "  ", "");
     out_str("  地址  ");
     out_str(url);
+    if (g_skip > 0) {
+        out_str("    （从第 ");
+        out_num((unsigned)g_skip);
+        out_str(" 行起）");
+    }
     out_str("\n\n");
     flush_line();
-
-    char host[160];
-    {
-        const char *h = url + 8;
-        int k = 0;
-        while (h[k] && h[k] != '/' && k < 159) {
-            host[k] = h[k];
-            k++;
-        }
-        host[k] = 0;
-    }
 
     out_str("  正在取页 ...\n");
     flush_line();
 
-    /* 取一次不够就再取：中间人网关和 slirp 都会偶发半截响应，
-     * 浏览器该自己扛住，别把半页丢给用户看。 */
+    /* 取页 + 跟随跳转。响应只取到一半、或者网关偶发半截，都重试一次再说。 */
+    str_copy(cur, (int)sizeof(cur), url);
     long got = 0;
     int n = 0;
-    for (int attempt = 0; attempt < 3; attempt++) {
-        got = sys_https(url, page, PAGE_MAX);
-        if (got > 0) {
-            n = (int)got;
-            if (split_response(n) == 0 && g_resp.status >= 200 && g_resp.status < 400) {
-                break;
+    int hops = 0;
+    for (;;) {
+        got = 0;
+        n = 0;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            got = sys_https(cur, page, PAGE_MAX);
+            if (got > 0) {
+                n = (int)got;
+                if (split_response(n) == 0) {
+                    break;
+                }
+            }
+            if (attempt < 2) {
+                out_str("  响应不完整（收到 ");
+                out_num((unsigned)n);
+                out_str(" 字节，状态 ");
+                out_num((unsigned)g_resp.status);
+                out_str("），重试 ...\n");
+                flush_line();
+                sys_sleep(400);
             }
         }
-        if (attempt < 2) {
-            out_str("  响应不完整（收到 ");
-            out_num((unsigned)n);
-            out_str(" 字节，状态 ");
-            out_num((unsigned)g_resp.status);
-            out_str("），重试 ...\n");
+        if (got <= 0) {
+            out_str("\n  取页失败（");
+            out_num((unsigned)(-got));
+            out_str("）\n\n");
+            out_str("  可能原因：\n");
+            out_str("    · 这台机器没有网卡，或者链路没起来\n");
+            out_str("    · 目标站点的证书链锚不到内置的 16 张公共根\n");
+            out_str("    · 出口被中间人重签过（云机房常见），签验不过就不放行\n");
+            out_str("\n  https 页面验签不过就不显示 —— 这是 b41 定的规矩。\n");
             flush_line();
-            sys_sleep(400);
+            return 0;
         }
+        if (split_response(n) < 0) {
+            out_str("\n  响应里没有找到头部结束的空行，放弃解析\n");
+            flush_line();
+            return 0;
+        }
+        if (g_resp.status >= 300 && g_resp.status < 400 && hops < 5) {
+            char loc[256];
+            if (hdr_get(page, g_resp.body_off, "location", loc, (int)sizeof(loc)) && loc[0]) {
+                char next[256];
+                if (qb_url_join(cur, loc, next, (int)sizeof(next)) == 0) {
+                    out_str("  跳转 ");
+                    out_num((unsigned)g_resp.status);
+                    out_str(" → ");
+                    out_str(next);
+                    out_str("\n");
+                    flush_line();
+                    str_copy(cur, (int)sizeof(cur), next);
+                    hops++;
+                    continue;
+                }
+            }
+        }
+        break;
     }
-    if (got <= 0) {
-        out_str("\n  取页失败（");
-        out_num((unsigned)(-got));
-        out_str("）\n\n");
-        out_str("  可能原因：\n");
-        out_str("    · 这台机器没有网卡，或者链路没起来\n");
-        out_str("    · 目标站点的证书链锚不到内置的 16 张公共根\n");
-        out_str("    · 出口被中间人重签过（云机房常见），签验不过就不放行\n");
-        out_str("\n  浏览器不会在验签失败时显示页面 —— 这是 b41 定的规矩。\n");
-        flush_line();
-        return 0;
+    if (hops > 0) {
+        is_tls = (cur[0] == 'h' && cur[1] == 't' && cur[2] == 't' && cur[3] == 'p' && cur[4] == 's');
     }
 
-    if (split_response(n) < 0) {
-        out_str("\n  响应里没有找到头部结束的空行，放弃解析\n");
-        flush_line();
-        return 0;
-    }
-
+    /* 正文：解分块 → 解压缩 */
     int bn;
     if (g_resp.chunked) {
         bn = dechunk(page + g_resp.body_off, n - g_resp.body_off);
     } else {
         bn = n - g_resp.body_off;
+        if (bn > PAGE_MAX - 1) {
+            bn = PAGE_MAX - 1;
+        }
         for (int i = 0; i < bn; i++) {
             body[i] = page[g_resp.body_off + i];
         }
@@ -763,7 +861,25 @@ int main(void) {
     if (bn < 0) {
         bn = 0;
     }
-    body[bn < PAGE_MAX ? bn : PAGE_MAX - 1] = 0;
+    body[bn] = 0;
+
+    int enc = 0;
+    if (hdr_tok(page, g_resp.body_off, "content-encoding", "gzip")) {
+        enc = 1;
+    } else if (hdr_tok(page, g_resp.body_off, "content-encoding", "deflate")) {
+        enc = 2;
+    }
+    const char *src = body;
+    int slen = bn;
+    int plain_len = -1;
+    if (enc) {
+        plain_len = qb_gunzip((const unsigned char *)body, bn, (unsigned char *)plain, PAGE_MAX - 1);
+        if (plain_len >= 0) {
+            plain[plain_len] = 0;
+            src = plain;
+            slen = plain_len;
+        }
+    }
 
     /* 状态行 */
     out_str("\n  HTTP ");
@@ -774,10 +890,22 @@ int main(void) {
     out_num((unsigned)bn);
     out_str(" 字节");
     if (g_resp.chunked) {
-        out_str("（分块）");
+        out_str("·分块");
+    }
+    if (enc == 1) {
+        out_str(plain_len >= 0 ? "·gzip 已解开 " : "·gzip 解不开 ");
+        out_num((unsigned)(plain_len >= 0 ? plain_len : 0));
+        out_str(" 字节");
+    } else if (enc == 2) {
+        out_str(plain_len >= 0 ? "·deflate 已解开 " : "·deflate 解不开 ");
+        out_num((unsigned)(plain_len >= 0 ? plain_len : 0));
+        out_str(" 字节");
+    }
+    if (plain_len > 0 && g_inflate_full) {
+        out_str("（页面超过 64 KiB，只装了前面这一段）");
     }
     out_str("\n");
-    grab_title(body, bn);
+    grab_title(src, slen);
     if (g_title[0]) {
         out_str("  标题  ");
         out_str(g_title);
@@ -786,18 +914,40 @@ int main(void) {
     rule('-', COLS, "  ", "");
     out_str("\n");
 
-    g_lines = 0;
     ll = 0;
     lw = 0;
-    html_render(body, bn);
+    html_render(src, slen);
 
     rule('-', COLS, "  ", "");
     out_str("  纯文本渲染 · 标签与脚本已剥离 · 折行 ");
     out_num(COLS);
     out_str(" 列\n");
-    out_str("  ");
-    out_str(host);
-    out_str(" 的证书链已通过验签，页面内容未被篡改\n");
+    if (g_more > 0) {
+        out_str("  共 ");
+        out_num((unsigned)g_seen);
+        out_str(" 行，本页显示第 ");
+        out_num((unsigned)(g_skip + 1));
+        out_str("~");
+        out_num((unsigned)(g_skip + g_show));
+        out_str(" 行；用 from=");
+        out_num((unsigned)(g_skip + g_show));
+        out_str(" 看下一页（还有 ");
+        out_num((unsigned)g_more);
+        out_str(" 行）\n");
+    } else {
+        out_str("  共 ");
+        out_num((unsigned)g_seen);
+        out_str(" 行，一页显示完\n");
+    }
+    if (is_tls) {
+        out_str("  ");
+        out_str(cur);
+        out_str("\n  证书链已通过验签，页面内容未被篡改\n");
+    } else {
+        out_str("  ");
+        out_str(cur);
+        out_str("\n  明文连接：内容在链路上没有任何保护，可能被人改过\n");
+    }
     flush_line();
     return 0;
 }

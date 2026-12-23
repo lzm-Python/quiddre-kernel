@@ -14,6 +14,8 @@
 #include "pinyin.h"
 #include "ci.h"
 
+static void open_edit(const char *nm);
+
 struct screen_info {
     int w, h, pitch_px, off_px, pages;
 };
@@ -452,6 +454,27 @@ static void ime_commit(int idx) {
         if (tlen + n >= 86) break;
         for (int i = 0; i < n; i++) tinput[tlen++] = u[i];
         tinput[tlen] = 0;
+    }
+    plen = 0;
+    pbuf[0] = 0;
+    pcn = 0;
+    ppage = 0;
+}
+
+static void ime_commit_buf(char *dst, int *dl, int max, int idx);
+
+static void ime_commit_buf(char *dst, int *dl, int max, int idx) {
+    char u[4];
+    int cnt = pcdn[idx];
+    for (int g = 0; g < cnt; g++) {
+        unsigned short cp = pcd[idx][g];
+        if (!cp) break;
+        int n = utf8_enc(cp, u);
+        if (*dl + n >= max) break;
+        for (int i = 0; i < n; i++) {
+            dst[(*dl)++] = u[i];
+        }
+        dst[*dl] = 0;
     }
     plen = 0;
     pbuf[0] = 0;
@@ -939,15 +962,20 @@ struct win {
 #define WIN_APP2 3
 #define WIN_FILES 4
 #define WIN_SET 5
-#define NWIN 6
+#define WIN_EDIT 6
+#define WIN_TASK 7
+#define WIN_APPS 8
+#define NWIN 9
 
 static struct win wins[NWIN];
-static int order[NWIN] = { 5, 4, 3, 2, 1, 0 };
+static int order[NWIN] = { 8, 7, 6, 5, 4, 3, 2, 1, 0 };
 static int g_menu;
 static int g_drag;
 static int drag_dx, drag_dy;
-static int g_rsz;                  /* b26：正在拖右下角改大小的窗口 +1 */
+static int g_rsz;                  /* 正在拖边缘改大小的窗口 +1 */
 static int rsz_dx, rsz_dy;
+static int g_rsz_dir;              /* 1 右 2 下 4 左 8 上，可组合 */
+static int rsz_px, rsz_py, rsz_x0, rsz_y0, rsz_w0, rsz_h0;
 static int g_ldt_win = -1;         /* 上一次点标题栏的窗口，双击最大化用 */
 static int g_ldt_x, g_ldt_y;
 static int g_ctx;                  /* 桌面右键菜单 */
@@ -2066,7 +2094,7 @@ static int dock_btn_x(int i) { return dock_x0() + 14 + i * (DOCK_S() + DOCK_GAP(
 static int dock_btn_y(void) { return DOCK_Y(); }
 
 #define DOCK_N 6
-static const char *dock_label[DOCK_N] = { "终端", "文件", "演示", "设置", "应用", "电源" };
+static const char *dock_label[9] = { "终端", "文件", "演示", "设置", "应用", "电源", "任务", "记事本", "应用" };
 
 /* 六个按钮里的图形：都用几何笔画，不依赖图标字体 */
 static void dock_glyph(int i, int cx, int cy, unsigned c) {
@@ -2102,6 +2130,27 @@ static void dock_glyph(int i, int cx, int cy, unsigned c) {
                 fill_rect(cx - 10 + a * 8, cy - 10 + b * 8, 5, 5, c);
             }
         }
+        break;
+    case 6: /* 任务：三条横线 + 圆点 */
+        draw_ring(cx - 6, cy - 6, 2, 1, c, 235);
+        fill_rect(cx - 2, cy - 7, 11, 2, c);
+        draw_ring(cx - 6, cy, 2, 1, c, 235);
+        fill_rect(cx - 2, cy - 1, 11, 2, c);
+        draw_ring(cx - 6, cy + 6, 2, 1, c, 235);
+        fill_rect(cx - 2, cy + 5, 11, 2, c);
+        break;
+    case 7: /* 记事本：纸 + 三道线 */
+        fill_rect(cx - 8, cy - 11, 16, 22, c);
+        fill_rect(cx - 6, cy - 9, 12, 18, 0x0F1B2Eu);
+        fill_rect(cx - 4, cy - 6, 8, 1, c);
+        fill_rect(cx - 4, cy - 2, 8, 1, c);
+        fill_rect(cx - 4, cy + 2, 6, 1, c);
+        break;
+    case 8: /* 应用商店：四块拼起来的方块 */
+        fill_rect(cx - 10, cy - 10, 8, 8, c);
+        fill_rect(cx + 2, cy - 10, 8, 8, c);
+        fill_rect(cx - 10, cy + 2, 8, 8, c);
+        fill_rect(cx + 2, cy + 2, 8, 8, c);
         break;
     default: /* 电源 */
         draw_ring(cx, cy + 1, 9, 2, c, 235);
@@ -2157,10 +2206,10 @@ static void draw_core(void) {
     }
 }
 
-/* 环上 5 个节点：72 度一格，左上起顺时针 */
-static const int ORB_COS[5] = { 0, 951, 588, -588, -951 };
-static const int ORB_SIN[5] = { -1000, -309, 809, 809, -309 };
-static const int ORB_APP[5] = { 0, 1, 2, 3, 5 };
+/* 环上 8 个节点：45 度一格，正上起顺时针 */
+static const int ORB_COS[8] = { 0, 707, 1000, 707, 0, -707, -1000, -707 };
+static const int ORB_SIN[8] = { -1000, -707, 0, 707, 1000, 707, 0, -707 };
+static const int ORB_APP[8] = { 0, 1, 2, 3, 5, 6, 7, 8 };
 
 static void orbit_pos(int i, int *px, int *py) {
     int R = 148;
@@ -2172,7 +2221,7 @@ static void draw_orbit(void) {
     if (!g_core_open) {
         return;
     }
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 8; i++) {
         int px, py;
         orbit_pos(i, &px, &py);
         /* 从核心引一条淡线过来 */
@@ -2580,6 +2629,7 @@ static void draw_files(struct win *w) {
         int cw2 = text_width(fnam);
         fill_rect(x0 + 18 + cw2 + 1, top + 7, 1, 15, 0x7FE3FFu);
         draw_text(x0 + 392, top + 7, "回车确认  Esc 取消", 0x7E93ACu);
+        draw_ime(x0 + 10, top + 30, x0 + 382, inner - 30);
     } else {
         draw_text(x0 + 12, top + 7, "QFS 根目录", 0xB8C6DAu);
         {
@@ -2971,6 +3021,10 @@ static void files_click(struct win *w, int x, int y) {
         while (nm[l]) l++;
         if (l > 3 && nm[l - 3] == '.' && nm[l - 2] == 'q' && nm[l - 1] == 'e') {
             files_run(idx);
+        } else if (l > 3 && nm[l - 3] == 't' && nm[l - 2] == 'x' && nm[l - 1] == 't') {
+            open_edit(nm);
+        } else if (l > 3 && nm[l - 3] == 'm' && nm[l - 2] == 'd' && nm[l - 1] == '.') {
+            open_edit(nm);
         } else {
             files_preview(idx);
         }
@@ -3200,6 +3254,562 @@ static int set_card_w(int inner) {
 static int set_row_y(struct win *w, int i) {
     int chh = 74;
     return w->y + 52 + 24 + (i / SET_COLS) * (chh + 36);
+}
+
+
+/* ================= 记事本 ================= */
+
+#define ED_MAXLINES 260
+static char ed_name[40];
+static char ed_buf[4096];
+static int ed_len, ed_cur, ed_dirty;
+static char ed_msg[48];
+static int ed_ls[ED_MAXLINES], ed_le[ED_MAXLINES], ed_ln;
+
+static void ed_msg_set(const char *t) {
+    int k = 0;
+    while (t[k] && k < 47) {
+        ed_msg[k] = t[k];
+        k++;
+    }
+    ed_msg[k] = 0;
+}
+
+static void ed_wrap(int maxw) {
+    ed_ln = 0;
+    int i = 0, ls = 0, px = 0;
+    while (ed_ln < ED_MAXLINES) {
+        if (i >= ed_len) {
+            ed_ls[ed_ln] = ls;
+            ed_le[ed_ln] = ed_len;
+            ed_ln++;
+            break;
+        }
+        unsigned cp = 0;
+        int n = utf8_next(ed_buf + i, &cp);
+        if (cp == '\n') {
+            ed_ls[ed_ln] = ls;
+            ed_le[ed_ln] = i;
+            ed_ln++;
+            i++;
+            ls = i;
+            px = 0;
+            continue;
+        }
+        int cw = (cp < 0x80) ? FONT_W : CJK_W;
+        if (px + cw > maxw && i > ls) {
+            ed_ls[ed_ln] = ls;
+            ed_le[ed_ln] = i;
+            ed_ln++;
+            ls = i;
+            px = 0;
+            continue;
+        }
+        px += cw;
+        i += n;
+    }
+}
+
+static void draw_span(int x, int y, int ls, int le, unsigned fg) {
+    int i = ls;
+    while (i < le) {
+        unsigned cp = 0;
+        int n = utf8_next(ed_buf + i, &cp);
+        if (cp == '\t') {
+            x += FONT_W * 4;
+            i += n;
+            continue;
+        }
+        if (cp < 0x80) {
+            if (cp != ' ' && cp >= FONT_FIRST && cp < FONT_LAST) {
+                glyph_ascii(x, y, cp, fg);
+            }
+            x += FONT_W;
+        } else {
+            const unsigned char *g = cjk_find(cp);
+            if (g) {
+                glyph_cjk(x, y, g, fg);
+            } else {
+                round_stroke(x + 2, y + 2, 12, 12, 2, fg, 1);
+            }
+            x += CJK_W;
+        }
+        i += n;
+    }
+}
+
+static void set_title(struct win *w, const char *p1, const char *p2) {
+    int k = 0;
+    for (int i = 0; p1 && p1[i] && k < 46; i++) w->title[k++] = p1[i];
+    for (int i = 0; p2 && p2[i] && k < 46; i++) w->title[k++] = p2[i];
+    w->title[k] = 0;
+}
+
+static void open_edit(const char *nm) {
+    struct win *w = &wins[WIN_EDIT];
+    int k = 0;
+    while (nm && nm[k] && k < 39) {
+        ed_name[k] = nm[k];
+        k++;
+    }
+    ed_name[k] = 0;
+    ed_len = 0;
+    ed_cur = 0;
+    ed_dirty = 0;
+    ed_msg_set("");
+    if (ed_name[0]) {
+        int n = fs_call(FS_OP_READ, ed_name, 0, 4000, ed_buf, 4000);
+        if (n > 0) {
+            ed_len = n;
+            ed_cur = n;
+        }
+    }
+    if (ed_len >= 4000) {
+        ed_len = 3999;
+        ed_msg_set("文件太大，只载入前 4000 字节");
+    }
+    if (!ed_name[0]) {
+        const char *d = "note.txt";
+        for (k = 0; d[k]; k++) ed_name[k] = d[k];
+        ed_name[k] = 0;
+    }
+    set_title(w, "记事本 · ", ed_name);
+    w->shown = 1;
+    w->min = 0;
+    w->maxed = 0;
+    w->kind = 5;
+    w->accent = 0xC08A3Eu;
+    w->buf = 0;
+    w->tid = -1;
+    w->tty = -1;
+    if (w->w < 300) {
+        w->x = W / 2 - 330;
+        w->y = TB + 40;
+        w->w = 660;
+        w->h = 470;
+    }
+    raise_win(WIN_EDIT);
+}
+
+static void ed_save(void) {
+    if (!ed_name[0]) {
+        ed_msg_set("先给文件起个名字");
+        return;
+    }
+    int rc = fs_call2(FS_OP_WRITE, ed_name, 0, (unsigned)ed_len, (unsigned int)g_admin, ed_buf, 0, 0);
+    if (rc == 0) {
+        ed_dirty = 0;
+        ed_msg_set("已保存");
+        floaded = 0;
+    } else if (rc == -30) {
+        ed_msg_set("这张盘是只读的，存不了");
+    } else if (rc == -4) {
+        ed_msg_set("盘上没有空间了");
+    } else {
+        char b[32];
+        int j = 0;
+        const char *t = "保存失败 ";
+        while (*t) b[j++] = *t++;
+        char num[8];
+        int m = 0, v = -rc;
+        if (v == 0) num[m++] = '0';
+        while (v > 0 && m < 6) {
+            num[m++] = (char)('0' + v % 10);
+            v /= 10;
+        }
+        while (m > 0) b[j++] = num[--m];
+        b[j] = 0;
+        ed_msg_set(b);
+    }
+}
+
+static void draw_editor(struct win *w) {
+    int pad = 16;
+    int x0 = w->x + pad;
+    int y0 = w->y + 46;
+    int lh = FONT_H + 4;
+    int maxw = w->w - 2 * pad;
+    int bot = w->y + w->h - 46;
+    int rows = (bot - y0) / lh;
+    if (rows < 1) {
+        rows = 1;
+    }
+    blend_round(w->x + 1, w->y + 39, w->w - 2, w->h - 40, 12, 0x070C15u, 214);
+    blend_rect(w->x + 16, w->y + 39, w->w - 32, 1, 0x78AAFFu, 40);
+
+    ed_wrap(maxw);
+    int start = ed_ln > rows ? ed_ln - rows : 0;
+    unsigned fg = C_TEXT;
+    for (int i = 0; i < rows && start + i < ed_ln; i++) {
+        int yy = y0 + i * lh;
+        draw_span(x0, yy, ed_ls[start + i], ed_le[start + i], fg);
+    }
+
+    /* 光标：算在最后一行末尾（编辑只从尾部追加，行号跟着走） */
+    if (focused_win() == WIN_EDIT && ed_ln > 0) {
+        int li = ed_ln - 1;
+        int disp = li - start;
+        if (disp >= 0 && disp < rows) {
+            int px = 0;
+            int i = ed_ls[li];
+            while (i < ed_cur) {
+                unsigned cp = 0;
+                int n = utf8_next(ed_buf + i, &cp);
+                if (cp == '\t') px += FONT_W * 4;
+                else px += (cp < 0x80) ? FONT_W : CJK_W;
+                i += n;
+            }
+            if (px > maxw) px = maxw;
+            fill_rect(x0 + px, y0 + disp * lh, 1, FONT_H, 0x2E7BD6u);
+        }
+    }
+
+    /* 底部：状态 + 保存按钮 */
+    int sy = bot + 6;
+    fill_rect(w->x + 1, sy - 8, w->w - 2, 1, C_LINE);
+    char b[48];
+    int k = 0;
+    const char *st = ed_dirty ? "未保存 · " : "已保存 · ";
+    while (*st && k < 20) b[k++] = *st++;
+    char num[12];
+    int m = 0, v = ed_len;
+    if (v == 0) num[m++] = '0';
+    while (v > 0 && m < 10) {
+        num[m++] = (char)('0' + v % 10);
+        v /= 10;
+    }
+    while (m > 0) b[k++] = num[--m];
+    const char *u = " 字节";
+    while (*u && k < 40) b[k++] = *u++;
+    b[k] = 0;
+    draw_text(x0, sy, b, C_TEXT_DIM);
+    if (ed_msg[0]) {
+        draw_text(x0 + 150, sy, ed_msg, 0x7FA8C8u);
+    }
+    {
+        int bx2 = w->x + w->w - 104;
+        round_fill(bx2, sy - 5, 88, 24, 7, 0x2F8F6Du);
+        draw_text(bx2 + 26, sy, "保存", 0xF2F8FFu);
+    }
+}
+
+/* ================= 任务管理器 ================= */
+
+static char tk_buf[2048];
+static int tk_n;
+
+static void tk_load(void) {
+    int n = (int)sys_tasks(tk_buf, (int)sizeof(tk_buf));
+    tk_n = n > 0 ? n : 0;
+}
+
+static void open_tasks(void) {
+    struct win *w = &wins[WIN_TASK];
+    w->shown = 1;
+    w->min = 0;
+    w->maxed = 0;
+    w->kind = 6;
+    w->accent = 0x2E7BD6u;
+    w->tid = -1;
+    w->tty = -1;
+    set_title(w, "任务管理器", "");
+    if (w->w < 300) {
+        w->x = W / 2 - 250;
+        w->y = TB + 60;
+        w->w = 520;
+        w->h = 400;
+    }
+    raise_win(WIN_TASK);
+}
+
+static void draw_tasks(struct win *w) {
+    int x0 = w->x + 18;
+    int y0 = w->y + 48;
+    int lh = 26;
+    blend_round(w->x + 1, w->y + 39, w->w - 2, w->h - 40, 12, 0x070C15u, 214);
+    draw_text(x0, y0 - 16, "任务", C_TEXT_DIM);
+    draw_text(x0 + 150, y0 - 16, "状态", C_TEXT_DIM);
+    draw_text(w->x + w->w - 90, y0 - 16, "操作", C_TEXT_DIM);
+    tk_load();
+    int rows = (w->y + w->h - 16 - y0) / lh;
+    if (rows < 1) rows = 1;
+    int i = 0, r = 0;
+    char line[96];
+    while (i < tk_n && r < rows) {
+        int j = 0;
+        while (i < tk_n && tk_buf[i] != '\n' && j < 90) line[j++] = tk_buf[i++];
+        if (i < tk_n) i++;
+        line[j] = 0;
+        if (!line[0]) continue;
+        int tid = line[0] - '0';
+        char nm[32];
+        int k = 0, p = 2;
+        while (line[p] && line[p] != ' ' && k < 24) nm[k++] = line[p++];
+        nm[k] = 0;
+        while (line[p] == ' ') p++;
+        char stt[24];
+        k = 0;
+        while (line[p] && line[p] != ' ' && k < 20) stt[k++] = line[p++];
+        stt[k] = 0;
+        int yy = y0 + r * lh;
+        if (r % 2 == 0) {
+            blend_rect(w->x + 10, yy - 4, w->w - 20, lh - 2, 0x0C1626u, 150);
+        }
+        char b[40];
+        int q = 0;
+        b[q++] = (char)('0' + tid % 10);
+        b[q++] = ' ';
+        for (int t = 0; nm[t] && q < 30; t++) {
+            if ((unsigned char)nm[t] < 0x80) b[q++] = nm[t];
+        }
+        b[q] = 0;
+        draw_text(x0, yy, b, C_TEXT);
+        draw_text(x0 + 150, yy, stt, C_TEXT_DIM);
+        round_fill(w->x + w->w - 92, yy - 3, 62, 20, 6, 0x8E3B39u);
+        draw_text(w->x + w->w - 76, yy, "结束", 0xFFE7E4u);
+        r++;
+    }
+}
+
+static void tasks_click(struct win *w, int x, int y) {
+    int x0 = w->x + 18;
+    int y0 = w->y + 48;
+    int lh = 26;
+    if (y < y0 - 6) return;
+    int r = (y - y0) / lh;
+    if (x < w->x + w->w - 96 || x > w->x + w->w - 24) return;
+    (void)x0;
+    tk_load();
+    int i = 0, n = 0;
+    while (i < tk_n) {
+        if (tk_buf[i] == '0' || (tk_buf[i] >= '1' && tk_buf[i] <= '9')) {
+            if (n == r) {
+                int tid = tk_buf[i] - '0';
+                if (tid > 0) {
+                    sys_kill(tid, 9);
+                }
+                return;
+            }
+            n++;
+        }
+        while (i < tk_n && tk_buf[i] != '\n') i++;
+        if (i < tk_n) i++;
+    }
+}
+
+/* ================= 应用（从盘装、从盘跑） ================= */
+
+#define AP_MAX 40
+static char ap_nm[AP_MAX][40];
+static unsigned ap_sz[AP_MAX];
+static int ap_cnt, ap_sel;
+static char ap_msg[48];
+static char ap_buf[8192];
+
+static int is_qe(const char *nm) {
+    int l = 0;
+    while (nm[l]) l++;
+    return (l > 3 && nm[l - 3] == '.' && nm[l - 2] == 'q' && nm[l - 1] == 'e');
+}
+
+static void ap_load(void) {
+    ap_cnt = 0;
+    ap_sel = -1;
+    int n = (int)sys_readdir(ap_buf, (int)sizeof(ap_buf));
+    if (n <= 0) return;
+    int i = 0;
+    while (i < n && ap_cnt < AP_MAX) {
+        char nm[40];
+        int k = 0;
+        while (i < n && ap_buf[i] != ' ' && ap_buf[i] != '\n' && k < 39) nm[k++] = ap_buf[i++];
+        nm[k] = 0;
+        unsigned sz = 0;
+        if (i < n && ap_buf[i] == ' ') {
+            i++;
+            while (i < n && ap_buf[i] >= '0' && ap_buf[i] <= '9') {
+                sz = sz * 10u + (unsigned)(ap_buf[i] - '0');
+                i++;
+            }
+        }
+        while (i < n && ap_buf[i] != '\n') i++;
+        if (i < n) i++;
+        if (!nm[0] || !is_qe(nm)) continue;
+        int q = 0;
+        while (nm[q] && q < 39) {
+            ap_nm[ap_cnt][q] = nm[q];
+            q++;
+        }
+        ap_nm[ap_cnt][q] = 0;
+        ap_sz[ap_cnt] = sz;
+        ap_cnt++;
+    }
+}
+
+static int ap_on_disk(const char *nm) {
+    char rb[2048];
+    int n = fs_call(FS_OP_LIST, 0, 0, 0, rb, (int)sizeof(rb));
+    if (n <= 0) return 0;
+    int i = 0;
+    while (i < n) {
+        char one[40];
+        int k = 0;
+        while (i < n && rb[i] != ' ' && rb[i] != '\n' && k < 39) one[k++] = rb[i++];
+        one[k] = 0;
+        while (i < n && rb[i] != '\n') i++;
+        if (i < n) i++;
+        int j = 0;
+        while (one[j] && nm[j] && one[j] == nm[j]) j++;
+        if (one[j] == 0 && nm[j] == 0) return 1;
+    }
+    return 0;
+}
+
+static int ap_launch(const char *nm) {
+    int total = 0;
+    for (int off = 0; off + 2000 <= (int)sizeof(g_img); off += 2000) {
+        int n = fs_call(FS_OP_READ, nm, (unsigned)off, 2000, g_img + off, 2000);
+        if (n <= 0) break;
+        total += n;
+        if (n < 2000) break;
+    }
+    if (total <= 0) {
+        long n = sys_blob(nm, g_img, (unsigned)sizeof(g_img));
+        if (n > 0) total = (int)n;
+    }
+    if (total <= 0) return -1;
+    return (int)sys_spawn_image(g_img, (unsigned)total, "");
+}
+
+static void ap_install(int idx) {
+    if (idx < 0 || idx >= ap_cnt) return;
+    long n = sys_blob(ap_nm[idx], g_img, (unsigned)sizeof(g_img));
+    if (n <= 0) {
+        ed_msg_set("");
+        const char *t = "内核里没有这个程序";
+        int q = 0;
+        while (t[q] && q < 47) {
+            ap_msg[q] = t[q];
+            q++;
+        }
+        ap_msg[q] = 0;
+        return;
+    }
+    int rc = fs_call2(FS_OP_WRITE, ap_nm[idx], 0, (unsigned)n, (unsigned int)g_admin, g_img, 0, 0);
+    if (rc == 0) {
+        const char *t = "已装进盘里，以后从盘启动";
+        int q = 0;
+        while (t[q] && q < 47) {
+            ap_msg[q] = t[q];
+            q++;
+        }
+        ap_msg[q] = 0;
+    } else if (rc == -30) {
+        const char *t = "这张盘写不进去";
+        int q = 0;
+        while (t[q] && q < 47) {
+            ap_msg[q] = t[q];
+            q++;
+        }
+        ap_msg[q] = 0;
+    } else {
+        const char *t = "安装失败";
+        int q = 0;
+        while (t[q] && q < 47) {
+            ap_msg[q] = t[q];
+            q++;
+        }
+        ap_msg[q] = 0;
+    }
+}
+
+static void open_apps(void) {
+    struct win *w = &wins[WIN_APPS];
+    w->shown = 1;
+    w->min = 0;
+    w->maxed = 0;
+    w->kind = 7;
+    w->accent = 0x8A6AD6u;
+    w->tid = -1;
+    w->tty = -1;
+    set_title(w, "应用", "");
+    if (w->w < 300) {
+        w->x = W / 2 - 300;
+        w->y = TB + 30;
+        w->w = 600;
+        w->h = 500;
+    }
+    raise_win(WIN_APPS);
+}
+
+static void draw_apps(struct win *w) {
+    int x0 = w->x + 18;
+    int y0 = w->y + 50;
+    int lh = 36;
+    blend_round(w->x + 1, w->y + 39, w->w - 2, w->h - 40, 12, 0x070C15u, 214);
+    draw_text(x0, y0 - 18, "厂里自带的程序：装进数据盘，就能从盘上启动", C_TEXT_DIM);
+    ap_load();
+    int rows = (w->y + w->h - 44 - y0) / lh;
+    if (rows < 1) rows = 1;
+    for (int i = 0; i < ap_cnt && i < rows; i++) {
+        int yy = y0 + i * lh;
+        if (i == ap_sel) {
+            blend_round(w->x + 10, yy - 5, w->w - 20, lh - 4, 8, 0x142138u, 220);
+        }
+        fill_rect(x0, yy, 18, 18, ap_on_disk(ap_nm[i]) ? 0x2F8F6Du : 0x4E7FA8u);
+        draw_text(x0 + 2, yy + 1, ap_on_disk(ap_nm[i]) ? "Q" : "o", 0xF2F8FFu);
+        draw_text(x0 + 28, yy + 1, ap_nm[i], C_TEXT);
+        char sz[16];
+        int k = 0;
+        unsigned v = ap_sz[i] / 1024u;
+        char num[8];
+        int m = 0;
+        if (v == 0) num[m++] = '0';
+        while (v > 0 && m < 7) {
+            num[m++] = (char)('0' + v % 10u);
+            v /= 10u;
+        }
+        while (m > 0) sz[k++] = num[--m];
+        sz[k++] = 'K';
+        sz[k] = 0;
+        draw_text(w->x + w->w - 250, yy + 1, sz, C_TEXT_DIM);
+        int on = ap_on_disk(ap_nm[i]);
+        round_fill(w->x + w->w - 200, yy - 2, 84, 24, 7, on ? 0x2F8F6Du : 0x4E7FA8u);
+        draw_text(w->x + w->w - 182, yy + 1, on ? "运行" : "安装", 0xF2F8FFu);
+        if (!on) {
+            round_fill(w->x + w->w - 110, yy - 2, 84, 24, 7, 0x8A6AD6u);
+            draw_text(w->x + w->w - 90, yy + 1, "直接跑", 0xF2F8FFu);
+        }
+    }
+    if (ap_cnt == 0) {
+        draw_text(x0, y0, "内核里没有可装的程序", C_TEXT_DIM);
+    }
+    if (ap_msg[0]) {
+        draw_text(x0, w->y + w->h - 30, ap_msg, 0x7FA8C8u);
+    }
+}
+
+static void apps_click(struct win *w, int x, int y) {
+    int x0 = w->x + 18;
+    int y0 = w->y + 50;
+    int lh = 36;
+    if (y < y0 - 6) return;
+    int r = (y - y0) / lh;
+    ap_load();
+    if (r < 0 || r >= ap_cnt) return;
+    ap_sel = r;
+    if (x >= w->x + w->w - 98 && x <= w->x + w->w - 18) {
+        ap_launch(ap_nm[r]);
+        return;
+    }
+    if (x >= w->x + w->w - 200 && x <= w->x + w->w - 110) {
+        if (ap_on_disk(ap_nm[r])) {
+            ap_launch(ap_nm[r]);
+        } else {
+            ap_install(r);
+        }
+        return;
+    }
+    (void)x0;
 }
 
 static void draw_setting(struct win *w) {
@@ -4141,6 +4751,12 @@ static void render(void) {
             draw_files(&wins[i]);
         } else if (wins[i].kind == 4) {
             draw_setting(&wins[i]);
+        } else if (wins[i].kind == 5) {
+            draw_editor(&wins[i]);
+        } else if (wins[i].kind == 6) {
+            draw_tasks(&wins[i]);
+        } else if (wins[i].kind == 7) {
+            draw_apps(&wins[i]);
         } else {
             draw_syswin(&wins[i]);
         }
@@ -4317,7 +4933,7 @@ static void handle_click(int x, int y) {
 
     /* 3. 环状启动器 */
     if (g_core_open) {
-        for (int i = 0; i < 5; i++) {
+        for (int i = 0; i < 8; i++) {
             int px, py;
             orbit_pos(i, &px, &py);
             int dx = x - px, dy = y - py;
@@ -4332,8 +4948,14 @@ static void handle_click(int x, int y) {
                     app_launch(WIN_APP1, "qbrowser.qe", "Quiddre 浏览器");
                 } else if (app == 3) {
                     open_set();
-                } else {
+                } else if (app == 5) {
                     sys_power(0);
+                } else if (app == 6) {
+                    open_tasks();
+                } else if (app == 7) {
+                    open_edit("");
+                } else {
+                    open_apps();
                 }
                 return;
             }
@@ -4450,18 +5072,43 @@ static void handle_click(int x, int y) {
             return;
         }
         if (hit_body(w, x, y)) {
-            if (x >= w->x + w->w - 18 && y >= w->y + w->h - 18) {
-                raise_win(i);
-                g_rsz = i + 1;
-                rsz_dx = w->w - (x - w->x);
-                rsz_dy = w->h - (y - w->y);
-                return;
+            {
+                int e = 7;
+                int bits = 0;
+                if (x >= w->x + w->w - e) bits |= 1;
+                if (x <= w->x + e) bits |= 4;
+                if (y >= w->y + w->h - e) bits |= 2;
+                if (y <= w->y + 38 + e && y >= w->y + 38) bits |= 8;
+                if (bits && !w->maxed) {
+                    raise_win(i);
+                    g_rsz = i + 1;
+                    g_rsz_dir = bits;
+                    rsz_px = x;
+                    rsz_py = y;
+                    rsz_x0 = w->x;
+                    rsz_y0 = w->y;
+                    rsz_w0 = w->w;
+                    rsz_h0 = w->h;
+                    rsz_dx = w->w - (x - w->x);
+                    rsz_dy = w->h - (y - w->y);
+                    return;
+                }
             }
             raise_win(i);
             if (w->kind == 3) {
                 files_click(w, x, y);
             } else if (w->kind == 4) {
                 set_click(w, x, y);
+            } else if (w->kind == 5) {
+                int sy = w->y + w->h - 46 + 6;
+                if (x >= w->x + w->w - 104 && x <= w->x + w->w - 16 &&
+                    y >= sy - 8 && y <= sy + 22) {
+                    ed_save();
+                }
+            } else if (w->kind == 6) {
+                tasks_click(w, x, y);
+            } else if (w->kind == 7) {
+                apps_click(w, x, y);
             }
             return;
         }
@@ -4530,7 +5177,7 @@ static void update_hover(void) {
     }
 
     if (g_core_open) {
-        for (int i = 0; i < 5; i++) {
+        for (int i = 0; i < 8; i++) {
             int px, py;
             orbit_pos(i, &px, &py);
             int dx = cx - px, dy = cy - py;
@@ -4754,17 +5401,59 @@ int main(void) {
                     break;
                 }
                 if (fedit && focused_win() == WIN_FILES) {
-                    if (ch == '\n' || ch == '\r') {
-                        files_rename_commit();
+                    if (ch == 0x18) {
+                        cycle_win();
+                    } else if (ch == '\n' || ch == '\r') {
+                        if (g_ime && plen > 0 && pcn > 0) {
+                            ime_commit_buf(fnam, &fcur, 36, ppage * 9 < pcn ? ppage * 9 : 0);
+                        } else {
+                            files_rename_commit();
+                        }
                     } else if (ch == 27) {
                         fedit = 0;
                         fnew = 0;
+                        plen = 0;
+                        pcn = 0;
+                        pbuf[0] = 0;
                         ftip_set("已取消");
                     } else if (ch == 8 || ch == 127) {
-                        if (fcur > 0) {
+                        if (plen > 0) {
+                            plen--;
+                            pbuf[plen] = 0;
+                            ppage = 0;
+                            py_lookup();
+                        } else if (fcur > 0) {
                             fcur--;
+                            while (fcur > 0 && ((unsigned char)fnam[fcur] & 0xC0) == 0x80) fcur--;
                             fnam[fcur] = 0;
                         }
+                    } else if (g_ime && ch >= 'a' && ch <= 'z' && plen < 20) {
+                        pbuf[plen++] = ch;
+                        pbuf[plen] = 0;
+                        ppage = 0;
+                        py_lookup();
+                    } else if (g_ime && ch == ' ') {
+                        if (plen > 0 && pcn > 0) {
+                            if (fnew) { fcur = 0; fnam[0] = 0; fnew = 0; }
+                            ime_commit_buf(fnam, &fcur, 36, ppage * 9 < pcn ? ppage * 9 : 0);
+                        } else if (plen > 0) {
+                            for (int i = 0; i < plen && fcur < 36; i++) fnam[fcur++] = pbuf[i];
+                            fnam[fcur] = 0;
+                            plen = 0;
+                            pbuf[0] = 0;
+                        } else if (fcur < 36) {
+                            fnam[fcur++] = ' ';
+                            fnam[fcur] = 0;
+                        }
+                    } else if (g_ime && ch >= '1' && ch <= '9' && pcn > 0) {
+                        int k = ppage * 9 + (ch - '1');
+                        if (k < pcn) {
+                            if (fnew) { fcur = 0; fnam[0] = 0; fnew = 0; }
+                            ime_commit_buf(fnam, &fcur, 36, k);
+                        }
+                    } else if (g_ime && (ch == 0x11 || ch == 0x12) && pcn > 0) {
+                        int pages = (pcn + 8) / 9;
+                        if (pages > 1) ppage = (ppage + (ch == 0x11 ? 1 : pages - 1)) % pages;
                     } else if (ch >= 32 && ch < 127 && fcur < 36) {
                         if (fnew) {
                             fcur = 0;
@@ -4773,6 +5462,80 @@ int main(void) {
                         }
                         fnam[fcur++] = ch;
                         fnam[fcur] = 0;
+                    }
+                    continue;
+                }
+                if (focused_win() == WIN_EDIT) {
+                    if (ch == 0x18) {
+                        cycle_win();
+                    } else if (ch == 27) {
+                        plen = 0;
+                        pcn = 0;
+                        pbuf[0] = 0;
+                        wins[WIN_EDIT].shown = 0;
+                    } else if (ch == '\n' || ch == '\r') {
+                        if (g_ime && plen > 0 && pcn > 0) {
+                            ime_commit_buf(ed_buf, &ed_len, 4000, ppage * 9 < pcn ? ppage * 9 : 0);
+                            ed_dirty = 1;
+                        } else if (plen > 0) {
+                            for (int i = 0; i < plen && ed_len < 3999; i++) ed_buf[ed_len++] = pbuf[i];
+                            ed_buf[ed_len] = 0;
+                            plen = 0;
+                            pbuf[0] = 0;
+                            ed_dirty = 1;
+                        } else if (ed_len < 3999) {
+                            ed_buf[ed_len++] = '\n';
+                            ed_buf[ed_len] = 0;
+                            ed_cur = ed_len;
+                            ed_dirty = 1;
+                        }
+                    } else if (ch == 8 || ch == 127) {
+                        if (plen > 0) {
+                            plen--;
+                            pbuf[plen] = 0;
+                            ppage = 0;
+                            py_lookup();
+                        } else if (ed_len > 0) {
+                            ed_len--;
+                            while (ed_len > 0 && ((unsigned char)ed_buf[ed_len] & 0xC0) == 0x80) ed_len--;
+                            ed_buf[ed_len] = 0;
+                            ed_cur = ed_len;
+                            ed_dirty = 1;
+                        }
+                    } else if (g_ime && ch >= 'a' && ch <= 'z' && plen < 20) {
+                        pbuf[plen++] = ch;
+                        pbuf[plen] = 0;
+                        ppage = 0;
+                        py_lookup();
+                    } else if (g_ime && ch == ' ') {
+                        if (plen > 0 && pcn > 0) {
+                            ime_commit_buf(ed_buf, &ed_len, 4000, ppage * 9 < pcn ? ppage * 9 : 0);
+                            ed_dirty = 1;
+                        } else if (plen > 0) {
+                            for (int i = 0; i < plen && ed_len < 3999; i++) ed_buf[ed_len++] = pbuf[i];
+                            ed_buf[ed_len] = 0;
+                            plen = 0;
+                            pbuf[0] = 0;
+                            ed_dirty = 1;
+                        } else if (ed_len < 3999) {
+                            ed_buf[ed_len++] = ' ';
+                            ed_buf[ed_len] = 0;
+                            ed_dirty = 1;
+                        }
+                    } else if (g_ime && ch >= '1' && ch <= '9' && pcn > 0) {
+                        int k = ppage * 9 + (ch - '1');
+                        if (k < pcn) {
+                            ime_commit_buf(ed_buf, &ed_len, 4000, k);
+                            ed_dirty = 1;
+                        }
+                    } else if (g_ime && (ch == 0x11 || ch == 0x12) && pcn > 0) {
+                        int pages = (pcn + 8) / 9;
+                        if (pages > 1) ppage = (ppage + (ch == 0x11 ? 1 : pages - 1)) % pages;
+                    } else if (ch >= 32 && ch < 127 && ed_len < 3999) {
+                        ed_buf[ed_len++] = ch;
+                        ed_buf[ed_len] = 0;
+                        ed_cur = ed_len;
+                        ed_dirty = 1;
                     }
                     continue;
                 }
@@ -4905,20 +5668,27 @@ int main(void) {
         }
         if (g_rsz && (cbtn & 1)) {
             struct win *w = &wins[g_rsz - 1];
-            int nw = (cx - w->x) + rsz_dx;
-            int nh = (cy - w->y) + rsz_dy;
+            int dx = cx - rsz_px;
+            int dy = cy - rsz_py;
+            int nx = rsz_x0, ny = rsz_y0, nw = rsz_w0, nh = rsz_h0;
+            if (g_rsz_dir & 1) nw = rsz_w0 + dx;
+            if (g_rsz_dir & 4) { nw = rsz_w0 - dx; nx = rsz_x0 + dx; }
+            if (g_rsz_dir & 2) nh = rsz_h0 + dy;
+            if (g_rsz_dir & 8) { nh = rsz_h0 - dy; ny = rsz_y0 + dy; }
             if (nw < 260) {
+                if (g_rsz_dir & 4) nx = rsz_x0 + rsz_w0 - 260;
                 nw = 260;
             }
-            if (nh < 160) {
-                nh = 160;
+            if (nh < 170) {
+                if (g_rsz_dir & 8) ny = rsz_y0 + rsz_h0 - 170;
+                nh = 170;
             }
-            if (w->x + nw > W - 4) {
-                nw = W - 4 - w->x;
-            }
-            if (w->y + nh > H - TASKBAR - 4) {
-                nh = H - TASKBAR - 4 - w->y;
-            }
+            if (nx + nw > W - 4) nw = W - 4 - nx;
+            if (ny + nh > H - TASKBAR - 4) nh = H - TASKBAR - 4 - ny;
+            if (nx < 4) { nw += nx - 4; nx = 4; if (nw < 260) nw = 260; }
+            if (ny < TB + 4) { nh += ny - (TB + 4); ny = TB + 4; if (nh < 170) nh = 170; }
+            w->x = nx;
+            w->y = ny;
             w->w = nw;
             w->h = nh;
             w->maxed = 0;

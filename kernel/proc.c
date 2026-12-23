@@ -937,7 +937,7 @@ void syscall_dispatch(struct regs *r) {
             return;
         }
         int cap = (int)r->rdx;
-        if (cap <= 0 || cap > 32768) {
+        if (cap <= 0 || cap > 65536) {
             r->rax = (uint64_t)-22;
             return;
         }
@@ -977,11 +977,17 @@ void syscall_dispatch(struct regs *r) {
             urllen += chunk;
         }
         url[urllen] = 0;
-        /* 只接 https://，http:// 留给下一批（明文没必要在浏览器里假装安全） */
+        /* b43：https:// 与 http:// 都接。差别只在传输层，页面处理都在浏览器那边；
+         * 明文那一支会在浏览器界面上明确标出"未加密"。 */
         const char *h = url;
+        int is_tls = 0;
         if (h[0] == 'h' && h[1] == 't' && h[2] == 't' && h[3] == 'p' && h[4] == 's' && h[5] == ':' &&
             h[6] == '/' && h[7] == '/') {
             h += 8;
+            is_tls = 1;
+        } else if (h[0] == 'h' && h[1] == 't' && h[2] == 't' && h[3] == 'p' && h[4] == ':' &&
+                   h[5] == '/' && h[6] == '/') {
+            h += 7;
         } else {
             r->rax = (uint64_t)-1;
             return;
@@ -1013,11 +1019,11 @@ void syscall_dispatch(struct regs *r) {
             return;
         }
         /* 网卡刚上线的头几百毫秒偶发丢包，重试一次比让用户看到"取页失败"体面 */
-        int got = tls_https_get(host, path, tmp, cap);
+        int got = is_tls ? tls_https_get(host, path, tmp, cap) : http_get(host, path, tmp, cap);
         for (int attempt = 0; got <= 0 && attempt < 1; attempt++) {
-            kprintf("[https] retry %s%s\n", host, path);
+            kprintf("[fetch] retry %s://%s%s\n", is_tls ? "https" : "http", host, path);
             sched_sleep(600);
-            got = tls_https_get(host, path, tmp, cap);
+            got = is_tls ? tls_https_get(host, path, tmp, cap) : http_get(host, path, tmp, cap);
         }
         if (got <= 0) {
             kfree(tmp);

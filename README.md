@@ -351,6 +351,20 @@ APIC/IOAPIC 接管中断（8259 退回备用）、内核堆自旋锁、dmesg 环
 - `tools/test_qbrowser.c`：主机端解析层单测，喂真实响应文件，不用跑 QEMU。
 详见 `docs/QK-0.2-第二十五批.md`。
 
+## 第二十六批：明文、跳转、解压、翻页
+
+- `boot/usr/c/qinflat.c`：自己写的 RFC 1951 inflate（stored/fixed/dynamic 三种块），
+  gzip 头解析 + CRC32/ISIZE 校验 + zlib 头识别；缓冲写满按"截断但可用"处理，不整页丢弃。
+  同一文件里带 `qb_url_join()`（绝对 / 站内绝对 / 协议相对 / 相对 四种 Location）。
+- `boot/usr/c/qbrowser.c`：页面缓冲 16 KiB → 64 KiB；`hdr_get()` 取头字段值；`main()`
+  支持 `http://` 与 `https://`、最多 5 跳重定向、gzip/deflate 解压、`from=N` 分页
+  （一页 150 行）；页脚按 scheme 写明"证书链已通过验签"或"明文连接，链路上没有保护"。
+- `kernel/proc.c`：46 号系统调用接受两种 scheme，cap 上限 32768 → 65536，按 scheme
+  分流 `tls_https_get()` / `http_get()`。
+- `kernel/tcp.c` / `kernel/tls.c`：请求头加 `Accept-Encoding: gzip`；`http_get()` 对外可见。
+- `tools/test_qbrowser.c`：加 URL 拼接 6 例与解压 4 例（含截断用例）。
+详见 `docs/QK-0.2-第二十六批.md`。
+
 ## 版权
 
 © 2026 Quiddre (LZM). All Rights Reserved. 30 年不闭源。

@@ -378,7 +378,8 @@ int tcp_peer_closed(int idx) {
 }
 
 /* ---------- HTTP 自检：证明这条路真的能取回网页 ---------- */
-static int http_get(const char *host, const char *path, char *out, int cap) {
+/* b43：明文取页也交给 ring3 用，不再只给自检 */
+int http_get(const char *host, const char *path, char *out, int cap) {
     uint8_t ip[4];
     if (!net_resolve(host, ip, 3000)) {
         kprintf("[http] dns failed for %s\n", host);
@@ -393,7 +394,7 @@ static int http_get(const char *host, const char *path, char *out, int cap) {
     int n = 0;
     const char *a = "GET ";
     const char *b = " HTTP/1.0\r\nHost: ";
-    const char *d = "\r\nUser-Agent: qk/0.2\r\nConnection: close\r\n\r\n";
+    const char *d = "\r\nUser-Agent: qk/0.2\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n";
     for (int i = 0; a[i] && n < 250; i++) {
         req[n++] = a[i];
     }
