@@ -941,13 +941,42 @@ void syscall_dispatch(struct regs *r) {
             r->rax = (uint64_t)-22;
             return;
         }
-        char url[512];
-        int err = vmm_copy_from_user(pml4, url, r->rdi, sizeof(url) - 1);
-        if (err < 0) {
-            r->rax = (uint64_t)-14;
+        /* 网卡刚起来、DHCP 还没到手时先等一会儿，别让用户看到"域名不存在" */
+        if (net_wait_ready(4000) < 0) {
+            r->rax = (uint64_t)-11;
             return;
         }
-        url[sizeof(url) - 1] = 0;
+        /* 用户那串 URL 通常躺在栈顶附近，一口气抄 512 字节会越过栈顶撞守卫页，
+         * 所以分段抄、抄到 0 就收手。 */
+        char url[512];
+        int urllen = 0;
+        int err = 0;
+        while (urllen < (int)sizeof(url) - 1) {
+            int chunk = 32;
+            if (urllen + chunk > (int)sizeof(url) - 1) {
+                chunk = (int)sizeof(url) - 1 - urllen;
+            }
+            if (vmm_copy_from_user(pml4, url + urllen, r->rdi + (uint64_t)urllen, (uint32_t)chunk) < 0) {
+                if (urllen == 0) {
+                    r->rax = (uint64_t)-14;
+                    return;
+                }
+                break;
+            }
+            int end = -1;
+            for (int i = 0; i < chunk; i++) {
+                if (url[urllen + i] == 0) {
+                    end = i;
+                    break;
+                }
+            }
+            if (end >= 0) {
+                urllen += end;
+                break;
+            }
+            urllen += chunk;
+        }
+        url[urllen] = 0;
         /* 只接 https://，http:// 留给下一批（明文没必要在浏览器里假装安全） */
         const char *h = url;
         if (h[0] == 'h' && h[1] == 't' && h[2] == 't' && h[3] == 'p' && h[4] == 's' && h[5] == ':' &&

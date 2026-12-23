@@ -343,6 +343,7 @@ int pci_find_nic(struct pci_dev *out);
 enum { NET_IF_DOWN = 0, NET_IF_UP = 1 };
 int net_init(void);                       /* 找卡、复位、建环；返回 1 = 就绪 */
 int net_ready(void);
+int net_wait_ready(int ms);
 int net_link_up(void);
 void net_get_mac(uint8_t mac[6]);
 void net_get_ip(uint8_t ip[4]);

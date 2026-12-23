@@ -968,6 +968,19 @@ int net_init(void) {
 }
 
 int net_ready(void) { return g_state == 1; }
+
+/* b42：给 ring3 用的等待——DHCP 还没拿到租约时别急着解析域名，
+ * 否则 net_resolve 会因为 g_state != 1 直接返回 0，看起来像"域名不存在"。 */
+int net_wait_ready(int ms) {
+    uint64_t t0 = timer_ticks();
+    while (!net_ready()) {
+        if ((int)(timer_ticks() - t0) >= ms) {
+            return -1;
+        }
+        sched_sleep(10);
+    }
+    return 0;
+}
 int net_link_up(void) { return g_link; }
 void net_get_mac(uint8_t mac[6]) { mc(mac, g_mac, 6); }
 void net_get_ip(uint8_t ip[4]) { mc(ip, g_ip, 4); }

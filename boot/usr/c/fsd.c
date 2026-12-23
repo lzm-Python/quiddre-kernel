@@ -252,7 +252,10 @@ static void ahci_w(unsigned int off, unsigned int v) {
 }
 
 /* 发一条 ATA 命令：nsec 扇区，write 0/1，数据在 0x7102000 起的 16 KiB 里 */
-static int ahci_issue(unsigned int lba, unsigned int nsec, int write, int is_identify) {
+/* mode: 0 = 读写（write 决定方向）, 1 = IDENTIFY, 2 = FLUSH CACHE EXT */
+static int ahci_issue(unsigned int lba, unsigned int nsec, int write, int mode) {
+    int is_identify = (mode == 1);
+    int is_flush = (mode == 2);
     if (g_ahci_port < 0) {
         return -1;
     }
@@ -288,6 +291,12 @@ static int ahci_issue(unsigned int lba, unsigned int nsec, int write, int is_ide
         cf[2] = 0xEC;
         cf[12] = 0;
         cf[13] = 0;
+    } else if (is_flush) {
+        /* 别拿 WRITE DMA EXT 凑数：扇区数写 0 等于让盘写 64K 个扇区，
+           VMware 直接 ABRT。要刷盘就发 FLUSH CACHE EXT。 */
+        cf[2] = 0xEA;
+        cf[12] = 0;
+        cf[13] = 0;
     } else {
         cf[2] = write ? 0x35 : 0x25; /* WRITE/READ DMA EXT */
         cf[4] = (unsigned char)(lba & 0xFF);
@@ -302,7 +311,7 @@ static int ahci_issue(unsigned int lba, unsigned int nsec, int write, int is_ide
     cf[7] = 0xE0; /* FLUSH 用 0xE0 唯一成功，统一之 */
 
     /* 命令表布局：CFIS 在 0x00，ACMD 在 0x40，PRDT 在 0x80。cf 即 FIS 区本身，无需复制 */
-    unsigned int bytes = is_identify ? 512u : nsec * 512u;
+    unsigned int bytes = is_identify ? 512u : (is_flush ? 0u : nsec * 512u);
     unsigned int off = 0;
     int idx = 0;
     while (off < bytes && idx < 4) {
@@ -358,7 +367,7 @@ static int ahci_issue(unsigned int lba, unsigned int nsec, int write, int is_ide
     if (ahci_r(base + 0x20) & 0x01u) {
         return -5; /* ERR */
     }
-    if (AHCI_VA_CLB[1] < bytes) {
+    if (bytes && AHCI_VA_CLB[1] < bytes) {
         printf("[fsd] short transfer prdbc=%x want=%x\n", AHCI_VA_CLB[1], bytes);
         return -7;
     }
@@ -572,7 +581,7 @@ static int ata_write(unsigned int lba, unsigned int count, const void *src) {
 
 static int ata_flush(void) {
     if (g_ahci_port >= 0) {
-        return ahci_issue(0, 0, 1, 0) == 0 ? 0 : -3;
+        return ahci_issue(0, 0, 0, 2) == 0 ? 0 : -3;
     }
     if (!g_present) {
         return -1;
