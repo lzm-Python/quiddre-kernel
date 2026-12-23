@@ -257,8 +257,15 @@ static int ahci_issue(unsigned int lba, unsigned int nsec, int write, int is_ide
         return -1;
     }
     unsigned int base = AHCI_P * (unsigned int)(g_ahci_port + 1);
-    if (ahci_r(base + 0x38) & 1u) {
-        return -2; /* 上一单还没落地 */
+    /* 上一单还没落地时先等它落地：VMware 有时 CI 清得比 STATUS 慢，
+       一上来就判死会让后面每一单都失败。 */
+    for (int i = 0; i < 500000; i++) {
+        if ((ahci_r(base + 0x38) & 1u) == 0) {
+            break;
+        }
+        if (i > 499000) {
+            return -2;
+        }
     }
     {
         unsigned int tfd = ahci_r(base + 0x20);
@@ -326,12 +333,15 @@ static int ahci_issue(unsigned int lba, unsigned int nsec, int write, int is_ide
     }
     ahci_w(base + 0x38, 1u); /* CI slot 0 */
 
+    /* 完成条件必须是 CI 清空「而且」BSY 落下。只看 CI 会在 VMware 上
+       提前放行：那时命令还没真正写下去，PRDBC 是 0，表根本没落盘。 */
     for (int i = 0; i < 3000000; i++) {
-        if ((ahci_r(base + 0x38) & 1u) == 0) {
-            break;
-        }
-        if (ahci_r(base + 0x20) & 0x01u) {
+        unsigned int tfd = ahci_r(base + 0x20);
+        if (tfd & 0x01u) {
             return -3;
+        }
+        if ((ahci_r(base + 0x38) & 1u) == 0 && (tfd & 0x80u) == 0) {
+            break;
         }
         if (i > 2990000) {
             return -4;
@@ -347,6 +357,10 @@ static int ahci_issue(unsigned int lba, unsigned int nsec, int write, int is_ide
     }
     if (ahci_r(base + 0x20) & 0x01u) {
         return -5; /* ERR */
+    }
+    if (AHCI_VA_CLB[1] < bytes) {
+        printf("[fsd] short transfer prdbc=%x want=%x\n", AHCI_VA_CLB[1], bytes);
+        return -7;
     }
     return 0;
 }

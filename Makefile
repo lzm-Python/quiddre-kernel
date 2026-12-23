@@ -30,7 +30,7 @@ UCFLAGS := --target=x86_64-elf -std=gnu11 -ffreestanding \
            -Wall -Wextra -O2 -nostdlib -Iboot/usr/c
 UCDIR    := build/uc
 UC_OBJS  := $(UCDIR)/crt0.o $(UCDIR)/libc.o
-UC_PROGS := fsw ipc ipc-child kbtest block kbdsvc kbcli moused mousecli fsd paint hi wm fut thr kshell dsk demo
+UC_PROGS := fsw ipc ipc-child kbtest block kbdsvc kbcli moused mousecli fsd paint hi wm fut thr kshell dsk demo qbrowser
 UC_QES   := $(patsubst %,$(UCDIR)/%.qe,$(UC_PROGS))
 
 # 第十七批：所有程序都内嵌进内核，sys_spawn 只按名字查内存表，不再碰盘
@@ -96,7 +96,12 @@ $(patsubst %,$(UCDIR)/%.qe,$(ASM_QES)): $(UCDIR)/%.qe: $(USRDIR)/%.qe
 $(UCDIR)/%.blob.o: $(UCDIR)/%.qe
 	cd $(UCDIR) && objcopy -I binary -O elf64-x86-64 -B i386:x86-64 $*.qe $*.blob.o
 
-$(UCDIR)/blobtab.c: tools/genblobtab.py
+# 程序名单变了就得重生成符号表：只盯 genblobtab.py 会漏掉新增的程序
+$(UCDIR)/.proglist: Makefile
+	@mkdir -p $(UCDIR)
+	@echo "$(UC_PROGS)" > $@
+
+$(UCDIR)/blobtab.c: tools/genblobtab.py $(UCDIR)/.proglist
 	@mkdir -p $(UCDIR)
 	python3 tools/genblobtab.py $(UC_PROGS) hello spin fault > $@
 

@@ -122,6 +122,16 @@ void init_task(void) {
         kprintf("[init] no interface, kernel keeps running headless\n");
     }
 
+    /* ---- 临时自检（本次验证后删除）---- */
+    uint64_t qlen = 0;
+    if (kblob_find("qbrowser.qe", &qlen)) {
+        int bt = blob_task("qbrowser.qe", 0, -1);
+        if (bt >= 0) {
+            sched_set_args(bt, "log https://example.com/");
+        }
+        kprintf("[init] qbrowser smoke -> task %d\n", bt);
+    }
+
     for (;;) {
         if (dead(g_wm_tid)) {
             if (g_wm_runs) {
