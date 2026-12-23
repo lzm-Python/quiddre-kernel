@@ -3357,6 +3357,15 @@ static void open_edit(const char *nm) {
     ed_cur = 0;
     ed_dirty = 0;
     ed_msg_set("");
+    if (!ed_name[0]) {
+        const char *d = "note.txt";
+        k = 0;
+        while (d[k] && k < 39) {
+            ed_name[k] = d[k];
+            k++;
+        }
+        ed_name[k] = 0;
+    }
     if (ed_name[0]) {
         int n = fs_call(FS_OP_READ, ed_name, 0, 4000, ed_buf, 4000);
         if (n > 0) {
@@ -3367,11 +3376,6 @@ static void open_edit(const char *nm) {
     if (ed_len >= 4000) {
         ed_len = 3999;
         ed_msg_set("文件太大，只载入前 4000 字节");
-    }
-    if (!ed_name[0]) {
-        const char *d = "note.txt";
-        for (k = 0; d[k]; k++) ed_name[k] = d[k];
-        ed_name[k] = 0;
     }
     set_title(w, "记事本 · ", ed_name);
     w->shown = 1;

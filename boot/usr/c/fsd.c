@@ -653,7 +653,11 @@ static int tbl_write(void) {
         }
     }
     {
-        int r2 = ata_write(0, 1, &g_sb);
+        static unsigned char sbuf[512] __attribute__((aligned(16)));
+        for (int k = 0; k < 512; k++) sbuf[k] = 0;
+        const unsigned char *sp = (const unsigned char *)&g_sb;
+        for (int k = 0; k < (int)sizeof(g_sb); k++) sbuf[k] = sp[k];
+        int r2 = ata_write(0, 1, sbuf);
         if (r2 != 0) {
             printf("[fsd] sb write rc=%d\n", r2);
             return -2;
