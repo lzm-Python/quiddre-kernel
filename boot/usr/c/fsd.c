@@ -768,6 +768,20 @@ static int mount_ata(void) {
     if (ata_read(QFS_TABLE_SEC, QFS_TABLE_LEN, g_table) != 0) {
         return -4;
     }
+    int nz = 0;
+    for (int i = 0; i < QFS_MAX_FILES; i++) {
+        if (g_table[i].name[0]) {
+            nz++;
+        }
+    }
+    if (nz == 0) {
+        /* 超块在但表全空，多半是旧版写坏的盘：当空盘重来，别让桌面永远空着 */
+        printf("[fsd] empty table: super ok but no entries (total=%d), rebuild\n",
+               (int)g_sb.total_sectors);
+        g_mount_bad = 1;
+        return -7;
+    }
+    g_sb.file_count = nz;
     g_backend = 1;
     printf("[fsd] ata mounted: %d files, total=%d data=%d\n",
            (int)g_sb.file_count, (int)g_sb.total_sectors, (int)g_sb.data_sector);
