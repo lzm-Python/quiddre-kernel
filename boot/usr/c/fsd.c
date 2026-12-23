@@ -608,11 +608,19 @@ static int tbl_write(void) {
             buf[i * 64 + k] = src[k];
         }
     }
-    if (ata_write(QFS_TABLE_SEC, QFS_TABLE_LEN, buf) != 0) {
-        return -1;
+    {
+        int r1 = ata_write(QFS_TABLE_SEC, QFS_TABLE_LEN, buf);
+        if (r1 != 0) {
+            printf("[fsd] tbl sec write rc=%d\n", r1);
+            return -1;
+        }
     }
-    if (ata_write(0, 1, &g_sb) != 0) {
-        return -2;
+    {
+        int r2 = ata_write(0, 1, &g_sb);
+        if (r2 != 0) {
+            printf("[fsd] sb write rc=%d\n", r2);
+            return -2;
+        }
     }
     ata_flush();
     return 0;
@@ -676,10 +684,15 @@ static int find_free_run(unsigned int need, struct qfs_entry *skip, unsigned int
 }
 
 static int super_ok(const struct qfs_super *s) {
+    /* total_sectors 也必须像个话：旧版本踩内存那个 bug 写出来的超块
+       magic 全对、total 却是 0，挂上去以后任何写都报"没空间"。 */
     return s->magic == QFS_MAGIC && s->version == 1 && s->block_size == 512 &&
            s->table_sector == QFS_TABLE_SEC && s->data_sector == QFS_DATA_SEC &&
-           s->file_count <= QFS_MAX_FILES;
+           s->file_count <= QFS_MAX_FILES &&
+           s->total_sectors > s->data_sector + 8;
 }
+
+static int g_mount_bad; /* 1 = 盘上有 QFS 痕迹但超块不能用，需要重建 */
 
 static int mount_ata(void) {
     if (!g_present) {
@@ -697,7 +710,19 @@ static int mount_ata(void) {
         }
     }
     if (!super_ok(&g_sb)) {
-        return -3;
+        g_mount_bad = (g_sb.magic == QFS_MAGIC);
+        if (!g_mount_bad) {
+            return -3;
+        }
+        printf("[fsd] broken super: magic ok, total=%d count=%d\n",
+               (int)g_sb.total_sectors, (int)g_sb.file_count);
+        return -6;
+    }
+    if (g_sb.total_sectors > g_ata_sec && g_ata_sec) {
+        printf("[fsd] super total %d > disk %d\n",
+               (int)g_sb.total_sectors, (int)g_ata_sec);
+        g_mount_bad = 1;
+        return -6;
     }
     if (ata_read(QFS_TABLE_SEC, QFS_TABLE_LEN, g_table) != 0) {
         return -4;
@@ -1358,8 +1383,9 @@ int main(void) {
         }
         if (g_fmt == 2) {
             g_fmt = 0;
-            printf("[fsd] fmt check blank=%d\n", disk_is_blank());
-            if (disk_is_blank()) {
+            printf("[fsd] fmt check blank=%d bad=%d\n", disk_is_blank(), g_mount_bad);
+            if (disk_is_blank() || g_mount_bad) {
+                g_mount_bad = 0;
                 printf("[fsd] blank disk, formatting in background\n");
                 seed_begin();
             }

@@ -2374,6 +2374,8 @@ static int floaded;
 static unsigned long long fclick_ns;
 static int fclick_idx = -1;
 
+static int g_fs_rc; /* 最近一次文件操作的结果，失败提示就靠它分辨原因 */
+
 static void files_load(void) {
     fn = 0;
     fsel = -1;
@@ -2381,6 +2383,7 @@ static void files_load(void) {
     fprevn = 0;
     floaded = 1;
     int n = fs_call(FS_OP_LIST, 0, 0, 0, lbuf, (int)sizeof(lbuf));
+    g_fs_rc = n;
     if (n <= 0) {
         return;
     }
@@ -2810,7 +2813,15 @@ static void files_new(void) {
                 ftip[q] = 0;
             }
         } else if (rc == -30) {
-            const char *t = "这张盘是只读的，写不进去";
+            const char *t = "盘还没格式化好，再等几秒点一次";
+            int q = 0;
+            while (t[q] && q < 63) {
+                ftip[q] = t[q];
+                q++;
+            }
+            ftip[q] = 0;
+        } else if (rc == -4) {
+            const char *t = "盘上没有空间了";
             int q = 0;
             while (t[q] && q < 63) {
                 ftip[q] = t[q];
