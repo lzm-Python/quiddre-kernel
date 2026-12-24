@@ -44,8 +44,10 @@ struct screen_info {
 static int W, H, PT, OF;   /* W/H = 逻辑尺寸：整块桌面都按它排 */
 static int PW, PH;         /* 物理屏尺寸：只给 blit 最后那一次放大用 */
 static int PSC = 100;      /* 界面缩放百分比：100 / 125 / 150 */
+static int g_cfg_ok;       /* 配置读到了没有：盘探测慢，没读到就在主循环里补读 */
 
 static void apply_scale(void);
+static void layout_term(void);
 static void set_scale(int s);
 static unsigned *base;
 static unsigned *cv;
@@ -2173,17 +2175,15 @@ static int cfg_num(const char **pp) {
     return v;
 }
 
-static void cfg_load(void) {
+static int cfg_load(void) {
     char b[40];
     for (int i = 0; i < 40; i++) b[i] = 0;
     int n = fs_call2(QK_FS_CFG, 0, 0, 0, 0, 0, b, 32);
     if (n < 6) {
-        printf("[dsk] cfg none (%d)\n", n);
-        return;
+        return 0;   /* 盘还没就绪，或者本来就没配置 */
     }
     if (!(b[0] == 'C' && b[1] == 'F' && b[2] == 'G' && b[3] == '1')) {
-        printf("[dsk] cfg blank\n");
-        return;
+        return 2;   /* 盘能读，只是从来没存过配置 */
     }
     const char *p = b + 5;
     int t = cfg_num(&p);
@@ -2205,10 +2205,36 @@ static void cfg_load(void) {
     }
     g_grid_on = gd ? 1 : 0;
     printf("[dsk] cfg loaded theme=%d grid=%d light=%d scale=%d\n", g_theme, g_grid_on, g_light, PSC);
+    return 1;
 }
 
 /* b116：改缩放 = 重算逻辑尺寸 + 窗口按比例搬，不做重新布局。
    物理屏不变，只是桌面可用的逻辑空间变小，元素相对就变大了。 */
+/* 终端窗口是"贴着右上角"的，尺寸跟着屏幕算，切档后必须重排，否则直接出屏 */
+static void layout_term(void) {
+    struct win *t = &wins[WIN_TERM];
+    int ww = 620;
+    if (ww > W / 2) {
+        ww = W / 2;
+    }
+    t->w = ww;
+    t->h = H - TASKBAR - TB - 52;
+    if (t->h < 200) {
+        t->h = 200;
+    }
+    t->x = W - ww - 44;
+    if (t->x < 8) {
+        t->x = 8;
+    }
+    t->y = TB + 34;
+    if (t->y + t->h > H - TASKBAR - 8) {
+        t->y = H - TASKBAR - 8 - t->h;
+    }
+    if (t->y < TB + 6) {
+        t->y = TB + 6;
+    }
+}
+
 static void apply_scale(void) {
     int ow = W, oh = H;
     W = (PW * 100) / PSC;
@@ -2259,6 +2285,7 @@ static void apply_scale(void) {
             w->y = TB + 4;
         }
     }
+    layout_term();
     cx = cx * W / ow;
     cy = cy * H / oh;
 }
@@ -5716,7 +5743,7 @@ int main(void) {
         }
     }
     g_admin = (unsigned long)sys_fs_key();
-    cfg_load();
+    g_cfg_ok = cfg_load();
     if (PSC != 100 && PSC != 125 && PSC != 150) {
         PSC = 100;
     }
@@ -5742,10 +5769,7 @@ int main(void) {
     wins[WIN_APP1].kind = 2;
     wins[WIN_APP2].kind = 2;
 
-    wins[WIN_TERM].x = W - 660;
-    wins[WIN_TERM].y = TB + 34;
-    wins[WIN_TERM].w = 620;
-    wins[WIN_TERM].h = H - TASKBAR - TB - 46;
+    layout_term();
     {
         const char *t = "终端 - 用户空间";
         int i = 0;
@@ -6285,6 +6309,24 @@ int main(void) {
             last_clock = now;
             g_clock = (unsigned)now;
             changed = 1; /* 时钟走一格就得重画，不然顶栏时间停在开机那一刻 */
+        }
+
+        /* 盘探测比桌面启动慢的时候，配置会在开机后几百毫秒才读得到。
+           这里补读一次，读到了就立刻换档、整屏重排。 */
+        if (!g_cfg_ok) {
+            static int retry;
+            if (++retry >= 8) {
+                retry = 0;
+                int rr = cfg_load();
+                if (rr > 0) {
+                    g_cfg_ok = 1;
+                    if (PSC != 100) {
+                        apply_scale();
+                        layout_term();
+                    }
+                    changed = 1;
+                }
+            }
         }
 
         if (changed || dirty) {
