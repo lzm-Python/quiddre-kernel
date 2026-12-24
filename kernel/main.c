@@ -97,18 +97,15 @@ void kmain_main(void) {
     int usb_devs = usb_hid_init();
     (void)usb_devs;
 
-    kprintf("[boot] network\n");
-    net_init();
-
+    /* b51：网络初始化挪到调度器起来之后——netd.qe 是个 ring3 进程，
+     * 调度器还没跑的时候把它拉起来，它连第一行日志都发不出去。 */
     kprintf("[boot] interrupts on\n");
     cpu_sti();
 
     kprintf("[boot] scheduler online\n");
     sched_boot();
 
-    if (net_ready()) {
-        sched_spawn("netd", net_task);
-    }
+    sched_spawn("netd", net_task);
     if (usb_devs > 0) {
         sched_spawn("usbh", usb_task);
     }

@@ -383,7 +383,12 @@ const uint8_t *rtl8139_mac(void);
  * 只有链路层到 UDP 这一截：e1000、ARP、IPv4/ICMP、UDP、DHCP、DNS。
  * TCP 不在这里，等这块实机跑通再往上垒。 */
 enum { NET_IF_DOWN = 0, NET_IF_UP = 1 };
-int net_init(void);                       /* 找卡、复位、建环；返回 1 = 就绪 */
+int net_init(void);
+int net_service_start(void);
+int net_service_info(unsigned char mac[6], int *link);
+int net_service_send(const uint8_t *frame, int len);
+int net_service_recv(uint8_t *out, int max);
+int net_service_ready(void);                       /* 找卡、复位、建环；返回 1 = 就绪 */
 int net_ready(void);
 int net_wait_ready(int ms);
 int net_link_up(void);

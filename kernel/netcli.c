@@ -1,0 +1,195 @@
+/* QK 0.2 第三十四批：网络服务的核内侧客户端
+ *
+ * 网卡搬去 netd.qe 之后，内核只剩协议层（ARP/UDP/DHCP/DNS/TCP/TLS）。
+ * 它们需要"发一帧、取一帧"两个原语，这一份就是那两个原语的服务端对接。
+ *
+ * 管道交付方式照 fsd 的老规矩来：内核建两条管道、把 fd 3（读请求）与 fd 4
+ * （写答复）塞给 netd 任务。不走名字服务，是因为内核上下文里没有"连接"这一步，
+ * 直接握着 pipe 指针最省事。
+ */
+
+#include "k.h"
+#include "io.h"
+#include "../include/qknet.h"
+
+extern char _binary_netd_qe_start[];
+extern char _binary_netd_qe_end[];
+
+static struct pipe *g_req;
+static struct pipe *g_rep;
+static int g_ready;
+static uint8_t g_rx[4096];
+static uint32_t g_rx_len;
+
+static void rx_reset(void) { g_rx_len = 0; }
+
+/* 头和体可能被一次 pipe_read 一起吞进 g_rx，取体时必须先把 g_rx 剩下的吐出来 */
+static int rx_pull(uint8_t *out, uint32_t want) {
+    uint32_t got = 0;
+    while (got < want && got < g_rx_len) {
+        out[got] = g_rx[got];
+        got++;
+    }
+    if (got) {
+        for (uint32_t i = got; i < g_rx_len; i++) {
+            g_rx[i - got] = g_rx[i];
+        }
+        g_rx_len -= got;
+    }
+    return (int)got;
+}
+
+static int rx_take(struct qk_netrep *out) {
+    if (g_rx_len < sizeof(struct qk_netrep)) {
+        return 0;
+    }
+    for (unsigned i = 0; i < sizeof(struct qk_netrep); i++) {
+        ((uint8_t *)out)[i] = g_rx[i];
+    }
+    for (uint32_t i = sizeof(struct qk_netrep); i < g_rx_len; i++) {
+        g_rx[i - sizeof(struct qk_netrep)] = g_rx[i];
+    }
+    g_rx_len -= sizeof(struct qk_netrep);
+    return 1;
+}
+
+/* 内核上下文里的等待：开中断 hlt，让 netd 与定时器都能跑 */
+static int net_wait(struct qk_netrep *rep) {
+    uint64_t start = timer_ticks();
+    for (;;) {
+        if (rx_take(rep)) {
+            return 0;
+        }
+        int n = pipe_read(g_rep, g_rx + g_rx_len, sizeof(g_rx) - g_rx_len);
+        if (n > 0) {
+            g_rx_len += (uint32_t)n;
+            continue;
+        }
+        if (timer_ticks() - start > 4000) {
+            kprintf("[netc] netd timeout\n");
+            return -1;
+        }
+        __asm__ volatile("sti; hlt" : : : "memory");
+    }
+}
+
+static int net_call(unsigned op, const uint8_t *in, unsigned len, uint8_t *out, int omax) {
+    if (!g_ready) {
+        return -1;
+    }
+    struct qk_netreq q;
+    q.op = op;
+    q.len = len;
+    rx_reset();
+    int wrote = 0;
+    const uint8_t *qbytes = (const uint8_t *)&q;
+    uint64_t start = timer_ticks();
+    while (wrote < (int)sizeof(q)) {
+        int n = pipe_write(g_req, qbytes + wrote, sizeof(q) - wrote);
+        if (n > 0) {
+            wrote += n;
+            continue;
+        }
+        if (timer_ticks() - start > 4000) {
+            return -2;
+        }
+        __asm__ volatile("sti; hlt" : : : "memory");
+    }
+    if (in && len) {
+        unsigned done = 0;
+        while (done < len) {
+            int n = pipe_write(g_req, in + done, len - done);
+            if (n > 0) {
+                done += (unsigned)n;
+                continue;
+            }
+            if (timer_ticks() - start > 4000) {
+                return -2;
+            }
+            __asm__ volatile("sti; hlt" : : : "memory");
+        }
+    }
+    struct qk_netrep rep;
+    if (net_wait(&rep) != 0) {
+        return -3;
+    }
+    if (rep.status < 0) {
+        return rep.status;
+    }
+    if (out && rep.len && omax > 0) {
+        int want = (int)rep.len < omax ? (int)rep.len : omax;
+        int got = rx_pull(out, (uint32_t)want);
+        while (got < want) {
+            int n = pipe_read(g_rep, out + got, (uint32_t)(want - got));
+            if (n > 0) {
+                got += n;
+                continue;
+            }
+            if (timer_ticks() - start > 4000) {
+                return -3;
+            }
+            __asm__ volatile("sti; hlt" : : : "memory");
+        }
+    }
+    return (int)rep.len;
+}
+
+int net_service_start(void) {
+    uint64_t blob_len = (uint64_t)(_binary_netd_qe_end - _binary_netd_qe_start);
+    if (blob_len < 64) {
+        kprintf("[netc] no embedded netd.qe\n");
+        return -1;
+    }
+    g_req = pipe_create();
+    pipe_add_writer(g_req);
+    pipe_add_reader(g_req);
+    g_rep = pipe_create();
+    pipe_add_writer(g_rep);
+    pipe_add_reader(g_rep);
+
+    uint64_t pml4 = 0;
+    int t = elf_load_blob("netd", (const uint8_t *)_binary_netd_qe_start, blob_len, &pml4);
+    if (t < 0) {
+        kprintf("[netc] cannot load netd.qe\n");
+        return -1;
+    }
+    kfile_give_pipe_at(g_req, 0, t, 3);   /* fd 3 读请求 */
+    kfile_give_pipe_at(g_rep, 1, t, 4);   /* fd 4 写答复 */
+    kprintf("[netc] netd.qe running as task %d\n", t);
+
+    g_ready = 1;
+    return 0;
+}
+
+/* 问一次 MAC 与链路。netd 会用 rep.len = sizeof(qk_netinfo) 回一段身份。 */
+int net_service_info(unsigned char mac[6], int *link) {
+    struct qk_netinfo info;
+    int rc = net_call(QK_NET_INFO, 0, 0, (uint8_t *)&info, (int)sizeof(info));
+    if (rc <= 0) {
+        kprintf("[netc] netd did not answer info (rc %d)\n", rc);
+        return -1;
+    }
+    if (mac) {
+        for (int i = 0; i < 6; i++) {
+            mac[i] = info.mac[i];
+        }
+    }
+    if (link) {
+        *link = info.link ? 1 : 0;
+    }
+    return 0;
+}
+
+int net_service_send(const uint8_t *frame, int len) {
+    if (len <= 0 || len > QK_NET_MAX) {
+        return -2;
+    }
+    return net_call(QK_NET_SEND, frame, (unsigned)len, 0, 0);
+}
+
+/* 返回帧长；0 = 这一轮没帧；负数 = 出错 */
+int net_service_recv(uint8_t *out, int max) {
+    return net_call(QK_NET_RECV, 0, 0, out, max);
+}
+
+int net_service_ready(void) { return g_ready; }

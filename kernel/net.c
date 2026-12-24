@@ -187,6 +187,13 @@ static uint8_t *alloc_page(uint64_t *phys_out) {
 
 /* ---------- 收发 ---------- */
 static int net_send_frame(const void *data, int len) {
+    if (g_nic == 3) {
+        int rc = net_service_send((const uint8_t *)data, len);
+        if (rc == 0) {
+            g_tx_frames++;
+        }
+        return rc;
+    }
     if (g_nic == 2) {
         return rtl8139_send_frame(data, len);
     }
@@ -216,6 +223,13 @@ static int net_send_frame(const void *data, int len) {
 }
 
 static int net_recv_frame(uint8_t *out, int max) {
+    if (g_nic == 3) {
+        int n = net_service_recv(out, max);
+        if (n > 0) {
+            g_rx_frames++;
+        }
+        return n;
+    }
     if (g_nic == 2) {
         return rtl8139_recv_frame(out, max);
     }
@@ -873,6 +887,27 @@ int net_init(void) {
         return g_state == 1;
     }
     g_state = 2;
+
+    /* b51 起网卡归 netd.qe。这里先把它拉起来，问一次 MAC 与链路；
+     * 拿到就算"网络层就绪"，e1000 的寄存器一个都不碰。
+     * 起不来（没内嵌镜像 / 没有网卡）才退回自己驱动那条老路。 */
+    if (net_service_start() == 0) {
+        unsigned char mac[6];
+        int link = 0;
+        if (net_service_info(mac, &link) == 0) {
+            for (int i = 0; i < 6; i++) {
+                g_mac[i] = mac[i];
+            }
+            g_link = link;
+            g_nic = 3;          /* 3 = 网卡在 netd 那边 */
+            g_state = 1;
+            kprintf("[net] up (netd): mac %02x:%02x:%02x:%02x:%02x:%02x link=%d\n",
+                    g_mac[0], g_mac[1], g_mac[2], g_mac[3], g_mac[4], g_mac[5], g_link);
+            return 1;
+        }
+        kprintf("[netc] netd 起来了但没答身份，退回内核自己的驱动\n");
+    }
+
     if (!pci_find_nic(&g_pci)) {
         /* 不是 Intel 家族，试 8139；这条路径不进 e1000 的寄存器代码 */
         if (rtl8139_probe(&g_pci)) {

@@ -454,6 +454,16 @@ APIC/IOAPIC 接管中断（8259 退回备用）、内核堆自旋锁、dmesg 环
   读写自检 ok，且同盘内核取页照常（只读探测没打扰内核）。
 详见 `docs/QK-0.2-第三十三批.md`。
 
+## 第三十四批：网卡真正搬进 netd.qe
+
+- 驱动整段搬进 `boot/usr/c/netd.c`：复位、MAC、MTA、RCTL/TCTL、16+16 描述符环、收发。
+- 内核只剩 `kernel/netcli.c` 的两个原语，`g_nic == 3` 表示"网卡在 netd 那边"。
+- 新增 `include/qknet.h`（`qk_netreq/qk_netrep/qk_netinfo`，`QK_NET_SEND/RECV/INFO`）。
+- 三个坑：调度器没起来就拉 ring3 进程（netd 落 task 0 永不调度）；报文体读漏
+  `g_rx` 残留；PCI 总线主控没开（DMA 读不到缓冲，TDH 却照常前进）。
+- 验证：DHCP/ping/DNS/HTTP 714 字节/TLS 1301 全套通过，`rx=70 tx=36`，无超时。
+详见 `docs/QK-0.2-第三十四批.md`。
+
 ## 版权
 
 © 2026 Quiddre (LZM). All Rights Reserved. 30 年不闭源。

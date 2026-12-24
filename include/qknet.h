@@ -1,0 +1,42 @@
+/* QK 网络服务协议（公共头）
+ *
+ * 网卡从 ring0 搬到 ring3 之后，内核不再摸 e1000 的寄存器。内核的 ARP/UDP/TCP
+ * 这些协议层还在原地，它们需要"发一帧、取一帧"两个原语——这两个原语现在是
+ * 向 netd.qe 发的请求。
+ *
+ * 一份结构，内核侧客户端（kernel/netcli.c）与 netd.qe 共用，
+ * 形状照 include/qkfs.h 那套来：定长头 + 变长体，布局编译期卡死。
+ */
+#ifndef QK_QKNET_H
+#define QK_QKNET_H
+
+struct qk_netreq {
+    unsigned int op;
+    unsigned int len;     /* SEND 时是帧长；RECV 时填 0 */
+};
+
+struct qk_netrep {
+    int status;           /* 0 成功；-3 没链路；-4 没有帧（RECV 空转） */
+    unsigned int len;     /* 实际帧长 */
+};
+
+/* netd 启动完成后主动告诉内核自己的身份，挂在服务名前缀 "netd.info" 上，
+ * 内核连上去读一次就拿到 MAC 与链路状态。 */
+struct qk_netinfo {
+    unsigned char mac[6];
+    unsigned char link;
+    unsigned char pad[1];
+};
+
+#define QK_NET_MAX 1514
+#define QK_NET_SVC_REQ "netd.req"
+#define QK_NET_SVC_REP "netd.rp"
+#define QK_NET_SVC_INFO "netd.info"
+
+enum { QK_NET_SEND = 1, QK_NET_RECV = 2, QK_NET_INFO = 3 };
+
+_Static_assert(sizeof(struct qk_netreq) == 8, "qk_netreq 必须是 8 字节");
+_Static_assert(sizeof(struct qk_netrep) == 8, "qk_netrep 必须是 8 字节");
+_Static_assert(sizeof(struct qk_netinfo) == 8, "qk_netinfo 必须是 8 字节");
+
+#endif /* QK_QKNET_H */

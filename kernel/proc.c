@@ -1057,6 +1057,12 @@ void syscall_dispatch(struct regs *r) {
             r->rax = (uint64_t)-1;
             return;
         }
+        /* 总线主控必须开：b51 第一次接管时忘了这一步，网卡能读到描述符头
+         * （TDH 会前进），但 DMA 读不到缓冲、也写不回状态位，帧根本发不出去。 */
+        {
+            uint32_t cmd = pci_cfg_read(d.bus, d.slot, d.func, 0x04);
+            pci_cfg_write(d.bus, d.slot, d.func, 0x04, cmd | 0x6u);
+        }
         if (user_mem_out(r->rdi, &d, (uint32_t)sizeof(d)) != 0) {
             r->rax = (uint64_t)-1;
             return;
