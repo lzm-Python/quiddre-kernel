@@ -247,9 +247,26 @@ int disp_init(void) {
             g_hw = 1;
             kprintf("[disp] SVGA II takeover %dx%d bpl=%d fb=%p\n", (int)w, (int)h, (int)bpl,
                     (void *)fbstart);
-            disp_fill(0, 0, (int)w, (int)h, 0x000A101E);
+            disp_fill(0, 0, (int)w, (int)h, 0xF3F5F9);
             disp_flush(0, 0, (int)w, (int)h);
             fifo_sync();
+            /* 自检：左上角 120x120 用 CPU 直写红色，右侧 120x120 用硬件画绿色。
+               两条路哪条通，截屏上一眼就能分清。 */
+            {
+                uint32_t *tp = 0;
+                uint64_t tw = 0, th = 0, tpp = 0;
+                fb_get_screen(&tp, &tw, &th, &tpp);
+                for (int j = 0; j < 120 && j < (int)th; j++) {
+                    uint32_t *row = tp + (uint64_t)j * tpp;
+                    for (int i = 0; i < 120 && i < (int)tw; i++) {
+                        row[i] = 0x00FF0000u;
+                    }
+                }
+                disp_fill(200, 0, 120, 120, 0x0000FF00u);
+                disp_flush(0, 0, 120, 200);
+                fifo_sync();
+                kprintf("[disp] selftest: cpu-red@0,0 hw-green@200,0\n");
+            }
             return 1;
         }
         kprintf("[disp] fb_override failed, reverting to VBE\n");
@@ -280,12 +297,13 @@ void disp_fill(int x, int y, int w, int h, uint32_t color) {
         return;
     }
     if (g_hw && g_fifo && fifo_room(6)) {
+        /* 规范顺序：color 在最前，然后 x,y,w,h —— 顺序错了会填到屏幕外 */
         fifo_put(SVGA_CMD_RECT_FILL);
+        fifo_put(color);
         fifo_put((uint32_t)x);
         fifo_put((uint32_t)y);
         fifo_put((uint32_t)w);
         fifo_put((uint32_t)h);
-        fifo_put(color);
         fifo_commit();
         return;
     }

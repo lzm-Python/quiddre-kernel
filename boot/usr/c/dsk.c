@@ -4793,10 +4793,24 @@ static void draw_cursor(void) {
 /* ---------------- 整屏 ---------------- */
 
 static void blit(void) {
+    static int once;
+    if (!once) {
+        once = 1;
+        printf("[dsk] blit base=%p pt=%d hw=%d\n", (void *)base, PT, g_hw);
+    }
     for (int y = 0; y < H; y++) {
         unsigned char *d = (unsigned char *)base + (unsigned long)y * PT * 4;
         unsigned char *s = (unsigned char *)(cv + (unsigned long)y * W);
         memcpy(d, s, (size_t)W * 4);
+    }
+    /* 自检：写完从显存读回来，跟画布首像素比，看这段映射到底通没通 */
+    {
+        static int once2;
+        if (!once2) {
+            once2 = 1;
+            printf("[dsk] blit check cv0=%x base0=%x mid=%x\n",
+                   (unsigned)cv[0], (unsigned)base[0], (unsigned)base[(H / 2) * PT]);
+        }
     }
     /* 显存归显卡管的时候，写完得让宿主把这块刷上新 */
     if (g_hw) {
@@ -5291,6 +5305,7 @@ int main(void) {
     PT = si.pitch_px;
     OF = si.off_px;
     base = (unsigned *)(SCR_VA + (unsigned long)OF * 4);
+    printf("[dsk] scr %dx%d pt=%d of=%d\n", W, H, PT, OF);
     cv = (unsigned *)sys_mmap((unsigned long)(W * H * 4 + 4096), 3);
     if (!cv) {
         puts("[dsk] no canvas\n");
@@ -5299,9 +5314,10 @@ int main(void) {
 
     {
         /* 问内核：显存是不是已经被显卡驱动接手了 */
-        long di[6];
+        int di[6];   /* 内核写的是 int[6]，用 long 读会整段错位 */
         if (sys_disp_info(di) == 0) {
-            g_hw = (int)di[3];
+            g_hw = di[3];
+            printf("[dsk] disp_info hw=%d %dx%d\n", di[3], di[0], di[1]);
         }
     }
     g_admin = (unsigned long)sys_fs_key();

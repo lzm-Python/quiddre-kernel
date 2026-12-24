@@ -57,20 +57,22 @@ long sys_display(void *info) { return sc6(21, (long)info, 0, 0); }
 long sys_disp_info(void *info) { return sc6(53, (long)info, 0, 0); }
 long sys_mouse_info(void) { return sc6(58, 0, 0, 0); }
 
+/* 内核这几个口子读的是 int 数组（4/4/6 个 int），这里必须用 int 打包。
+   早先写成 long 数组，内核按 int 解出来 w 变 y、h 变 0，刷新区域直接是空的。 */
 long sys_disp_fill(int x, int y, int w, int h, unsigned color) {
-    long q[5];
-    q[0] = x; q[1] = y; q[2] = w; q[3] = h; q[4] = (long)color;
+    int q[5];
+    q[0] = x; q[1] = y; q[2] = w; q[3] = h; q[4] = (int)color;
     return sc6(54, (long)q, 0, 0);
 }
 
 long sys_disp_copy(int sx, int sy, int dx, int dy, int w, int h) {
-    long q[6];
+    int q[6];
     q[0] = sx; q[1] = sy; q[2] = dx; q[3] = dy; q[4] = w; q[5] = h;
     return sc6(55, (long)q, 0, 0);
 }
 
 long sys_disp_flush(int x, int y, int w, int h) {
-    long q[4];
+    int q[4];
     q[0] = x; q[1] = y; q[2] = w; q[3] = h;
     return sc6(56, (long)q, 0, 0);
 }
