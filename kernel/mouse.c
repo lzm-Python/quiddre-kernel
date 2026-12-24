@@ -8,6 +8,7 @@
 
 static struct pipe *g_pipe;
 static int g_raw;
+static int g_wheel; /* 1 = IntelliMouse 四字节包，滚轮可用 */
 
 static void mouse_wait_write(void) {
     for (int i = 0; i < 100000; i++) {
@@ -71,6 +72,30 @@ void mouse_init(void) {
 
     mouse_write(0xF6);
     (void)mouse_read();
+
+    /* 试着把鼠标叫成 IntelliMouse：200/100/80 三档采样率 + 读 id，id=3 说明
+       它肯发四字节包，第三个字节的低四位就是滚轮。叫不动就退回三字节。 */
+    mouse_write(0xF3);
+    (void)mouse_read();
+    mouse_write(0xC8);
+    (void)mouse_read();
+    mouse_write(0xF3);
+    (void)mouse_read();
+    mouse_write(0x64);
+    (void)mouse_read();
+    mouse_write(0xF3);
+    (void)mouse_read();
+    mouse_write(0x50);
+    (void)mouse_read();
+    mouse_write(0xF2);
+    uint8_t id = mouse_read();
+    g_wheel = (id == 0x03);
+    if (g_wheel) {
+        mouse_write(0xF3);
+        (void)mouse_read();
+        mouse_write(0x64); /* 回到 100 档 */
+        (void)mouse_read();
+    }
     mouse_write(0xF4);
     (void)mouse_read();
 
@@ -83,7 +108,9 @@ void mouse_init(void) {
     g_pipe = pipe_create();
     pipe_add_writer(g_pipe);
     kprintf("[ms] aux bytes go to a ring3 driver, the kernel does not build packets\n");
+    kprintf("[ms] mouse id 0x%x, wheel %s\n", (unsigned)id, g_wheel ? "on" : "off");
 }
 
 struct pipe *mouse_pipe(void) { return g_pipe; }
 int mouse_raw_bytes(void) { return g_raw; }
+int mouse_wheel(void) { return g_wheel; }

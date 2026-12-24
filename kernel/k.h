@@ -24,11 +24,23 @@ void fb_clear(void);
 int fb_ready(void);
 int fb_phys_range(uint64_t *start, uint64_t *len);
 void fb_get_screen(uint32_t **px, uint64_t *w, uint64_t *h, uint64_t *pitch_px);
+int fb_is_ext(void);
+int fb_override(uint64_t phys, uint32_t w, uint32_t h, uint32_t pitch_bytes);
+
+/* disp.c：SVGA II 的 2D 部分（没有硬件时退化成内存拷贝） */
+int disp_init(void);
+int disp_hw(void);
+void disp_fill(int x, int y, int w, int h, uint32_t color);
+void disp_copy(int sx, int sy, int dx, int dy, int w, int h);
+void disp_flush(int x, int y, int w, int h);
+uint32_t disp_reg(uint32_t reg);
+void disp_diag(char *buf, int max);
 
 /* mouse.c：AUX 原始字节 -> ring3 驱动 */
 void mouse_init(void);
 struct pipe *mouse_pipe(void);
 int mouse_raw_bytes(void);
+int mouse_wheel(void);
 
 /* sched.c */
 int sched_on(void);

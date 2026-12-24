@@ -41,7 +41,8 @@ def main():
     ap.add_argument("--dclick", default="")   # "x,y"：移动过去双击两下
     ap.add_argument("--seq", default="")      # 动作序列，见下
     ap.add_argument("--diskimg", default="")   # 用现成的盘，别拿 build/qfs.img 覆盖
-    ap.add_argument("--ahci", action="store_true")  # q35 + AHCI 硬盘，验证真盘驱动
+    ap.add_argument("--ahci", action="store_true")
+    ap.add_argument("--vga", default="std")  # q35 + AHCI 硬盘，验证真盘驱动
     a = ap.parse_args()
 
     for p in (MON, a.log):

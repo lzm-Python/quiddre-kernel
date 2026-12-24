@@ -15,6 +15,7 @@
 #include "ci.h"
 
 static void open_edit(const char *nm);
+static void term_clear(void);
 
 struct screen_info {
     int w, h, pitch_px, off_px, pages;
@@ -89,6 +90,8 @@ static unsigned lc(unsigned c) {
     return ((unsigned)nl << 16) | ((unsigned)nl << 8) | (unsigned)bb;
 }
 
+static int g_hw;   /* 内核那边 SVGA 接手了显存吗 */
+
 static void fill_rect(int x, int y, int w, int h, unsigned c) {
     if (x < 0) { w += x; x = 0; }
     if (y < 0) { h += y; y = 0; }
@@ -98,6 +101,13 @@ static void fill_rect(int x, int y, int w, int h, unsigned c) {
         return;
     }
     unsigned cc = lc(c);
+    /* 大块交给显卡填（长方形填充是 SVGA 的原生命令），小块自己写更快——
+     * 一个 syscall 来回上微秒，几百个小圆角就吃光了 */
+    if (g_hw && (long)w * h >= 4096) {
+        if (sys_disp_fill(x, y, w, h, cc) == 0) {
+            return;
+        }
+    }
     for (int j = 0; j < h; j++) {
         unsigned *row = cv + (unsigned long)(y + j) * W;
         for (int i = 0; i < w; i++) {
@@ -917,6 +927,12 @@ static void term_feed(const char *b, int n) {
         char c = b[i];
         if (c == '\n') {
             term_feed_commit();
+        } else if (c == 0x0C) {
+            /* b44：0x0C 当"清这一屏"用。浏览器要重画整帧（地址栏 + 正文 + 页脚），
+               没有这个字符就只能一路往下滚。 */
+            tfeedn = 0;
+            tfeed_mark = -1;
+            term_clear();
         } else if (c == '\r') {
             /* 忽略 */
         } else if (c == '\t') {
@@ -953,6 +969,7 @@ struct win {
     int buf;   /* 用哪块行缓冲 */
     int tid;   /* 绑定进程，-1 表示没有 */
     int tty;   /* 这个窗口的管道读端，-1 表示没有 */
+    int in;    /* 往这个应用窗口里送键盘/鼠标的写端，-1 表示没有 */
     int kind;  /* 0 终端 1 系统信息 2 应用 */
 };
 
@@ -1069,6 +1086,30 @@ static void cycle_win(void) {
             return;
         }
     }
+}
+
+/* b44：焦点窗口如果是活着的应用窗口，返回它的输入写端；否则 -1。 */
+static int app_focus(void) {
+    int f = focused_win();
+    if (f >= WIN_APP1 && f <= WIN_APP2 && wins[f].kind == 2 && wins[f].tid >= 0) {
+        return f;
+    }
+    return -1;
+}
+
+static int app_focus_in(void) {
+    int f = app_focus();
+    return f < 0 ? -1 : wins[f].in;
+}
+
+/* 点击点是否落在那个窗口的客户区里 */
+static int app_hit(int wi, int px, int py) {
+    if (wi < 0) {
+        return 0;
+    }
+    struct win *w = &wins[wi];
+    int top = w->y + 39; /* 标题栏 38px + 一条线 */
+    return px >= w->x && px < w->x + w->w && py >= top && py < w->y + w->h;
 }
 
 static int focused_win(void) {
@@ -1489,6 +1530,10 @@ static long app_launch(int slot, const char *imgname, const char *title) {
         sys_close(w->tty);
         w->tty = -1;
     }
+    if (w->in >= 0) {
+        sys_close(w->in);
+        w->in = -1;
+    }
     b_count[w->buf] = 0;
 
     char svc[8];
@@ -1555,6 +1600,27 @@ static long app_launch(int slot, const char *imgname, const char *title) {
     }
     long t = sys_spawn_image(g_img, (unsigned)total, svc);
     w->tid = (int)t;
+
+    /* b44：应用起来之后会把自己的输入管道注册成 "<svc>.in"，这边连上去拿写端。
+       程序注册得比 spawn 返回晚几毫秒，所以给点时间重试。 */
+    if (t >= 0) {
+        char inn[24];
+        int q = 0;
+        for (; svc[q]; q++) inn[q] = svc[q];
+        inn[q++] = '.';
+        inn[q++] = 'i';
+        inn[q++] = 'n';
+        inn[q] = 0;
+        for (int i = 0; i < 120 && w->in < 0; i++) {
+            int fd = (int)sys_connect(inn);
+            if (fd >= 0) {
+                w->in = fd;
+                sys_set_nonblock(w->in, 1);
+                break;
+            }
+            sys_sleep(10);
+        }
+    }
     int i = 0;
     for (; title[i] && i < 46; i++) {
         w->title[i] = title[i];
@@ -4732,6 +4798,10 @@ static void blit(void) {
         unsigned char *s = (unsigned char *)(cv + (unsigned long)y * W);
         memcpy(d, s, (size_t)W * 4);
     }
+    /* 显存归显卡管的时候，写完得让宿主把这块刷上新 */
+    if (g_hw) {
+        sys_disp_flush(0, 0, W, H);
+    }
 }
 
 static void render(void) {
@@ -5227,6 +5297,13 @@ int main(void) {
         return 1;
     }
 
+    {
+        /* 问内核：显存是不是已经被显卡驱动接手了 */
+        long di[6];
+        if (sys_disp_info(di) == 0) {
+            g_hw = (int)di[3];
+        }
+    }
     g_admin = (unsigned long)sys_fs_key();
     cfg_load();
 
@@ -5234,6 +5311,7 @@ int main(void) {
         wins[i].shown = 0;
         wins[i].tid = -1;
         wins[i].tty = -1;
+        wins[i].in = -1;
         wins[i].kind = 0;
         wins[i].buf = i;
     }
@@ -5323,6 +5401,11 @@ int main(void) {
 
     render();
     int dirty = 1;
+    /* TEMP-B44 自检：起一个浏览器窗口，验证键盘能不能进去（验完删） */
+    {
+        long t = app_launch(WIN_APP2, "qbrowser.qe", "Quiddre 浏览器");
+        (void)t;
+    }
     int rec[4];
     unsigned long last_clock = 0;
 
@@ -5403,6 +5486,16 @@ int main(void) {
                 int n = (int)sys_read(kfd, &ch, 1);
                 if (n < 1) {
                     break;
+                }
+                /* b44：焦点落在应用窗口上，键就归它。Alt+Tab 留给桌面自己。 */
+                if (ch != 0x18) {
+                    int afd = app_focus_in();
+                    if (afd >= 0) {
+                        if (sys_write(afd, &ch, 1) == 1) {
+                            changed = 1;
+                        }
+                        continue;
+                    }
                 }
                 if (fedit && focused_win() == WIN_FILES) {
                     if (ch == 0x18) {
@@ -5624,6 +5717,22 @@ int main(void) {
                 if (n < 16) {
                     break;
                 }
+                if (rec[0] == 3) {
+                    /* 滚轮：给应用发一个四字节小包 */
+                    int afd = app_focus_in();
+                    if (afd >= 0 &&
+                        app_hit(app_focus(), rec[2], rec[3])) {
+                        char wb[4];
+                        wb[0] = 0x03;
+                        wb[1] = (char)(rec[1] & 0xFF);
+                        wb[2] = (char)(rec[1] >> 8);
+                        wb[3] = 0;
+                        if (sys_write(afd, wb, 4) == 4) {
+                            changed = 1;
+                        }
+                    }
+                    continue;
+                }
                 if (rec[0] == 2) {
                     int nb = rec[3] & 7;
                     if ((nb & 1) && !(cbtn & 1)) {
@@ -5645,12 +5754,43 @@ int main(void) {
         }
 
         if (press_edge) {
-            handle_click(epx, epy);
-            changed = 1;
+            int afd = app_focus_in();
+            int aw = app_focus();
+            if (afd >= 0 && app_hit(aw, epx, epy)) {
+                /* 点在应用窗口里：这一次按下归应用，桌面不当成点图标/点按钮 */
+                char mb[6];
+                mb[0] = 0x02;
+                mb[1] = (char)(epx & 0xFF);
+                mb[2] = (char)(epx >> 8);
+                mb[3] = (char)(epy & 0xFF);
+                mb[4] = (char)(epy >> 8);
+                mb[5] = 1;
+                if (sys_write(afd, mb, 6) == 6) {
+                    changed = 1;
+                }
+            } else {
+                handle_click(epx, epy);
+                changed = 1;
+            }
         }
         if (right_edge) {
-            handle_right(epx, epy);
-            changed = 1;
+            int afd = app_focus_in();
+            int aw = app_focus();
+            if (afd >= 0 && app_hit(aw, epx, epy)) {
+                char mb[6];
+                mb[0] = 0x02;
+                mb[1] = (char)(epx & 0xFF);
+                mb[2] = (char)(epx >> 8);
+                mb[3] = (char)(epy & 0xFF);
+                mb[4] = (char)(epy >> 8);
+                mb[5] = 2;
+                if (sys_write(afd, mb, 6) == 6) {
+                    changed = 1;
+                }
+            } else {
+                handle_right(epx, epy);
+                changed = 1;
+            }
         }
         if (g_drag && (cbtn & 1)) {
             struct win *w = &wins[g_drag - 1];

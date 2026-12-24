@@ -85,6 +85,11 @@ void kmain_main(void) {
     kprintf("[boot] crypto\n");
     crypto_selftest();
 
+    /* b59：先把显卡拿下来。SVGA II 能接手就把画布换到 VRAM，
+     * 接不了（QEMU 标准 VGA / 真机独显）就继续用开机那块帧缓冲。 */
+    kprintf("[boot] display\n");
+    disp_init();
+
     kprintf("[boot] network\n");
     net_init();
 

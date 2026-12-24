@@ -53,6 +53,27 @@ long sys_surface(int w, int h) { return sc6(15, w, h, 0); }
 long sys_screen_map(void *info) { return sc6(16, (long)info, 0, 0); }
 long sys_screen_release(void) { return sc6(17, 0, 0, 0); }
 long sys_display(void *info) { return sc6(21, (long)info, 0, 0); }
+
+long sys_disp_info(void *info) { return sc6(53, (long)info, 0, 0); }
+long sys_mouse_info(void) { return sc6(58, 0, 0, 0); }
+
+long sys_disp_fill(int x, int y, int w, int h, unsigned color) {
+    long q[5];
+    q[0] = x; q[1] = y; q[2] = w; q[3] = h; q[4] = (long)color;
+    return sc6(54, (long)q, 0, 0);
+}
+
+long sys_disp_copy(int sx, int sy, int dx, int dy, int w, int h) {
+    long q[6];
+    q[0] = sx; q[1] = sy; q[2] = dx; q[3] = dy; q[4] = w; q[5] = h;
+    return sc6(55, (long)q, 0, 0);
+}
+
+long sys_disp_flush(int x, int y, int w, int h) {
+    long q[4];
+    q[0] = x; q[1] = y; q[2] = w; q[3] = h;
+    return sc6(56, (long)q, 0, 0);
+}
 long sys_tasks(char *buf, int max) { return sc6(22, (long)buf, max, 0); }
 long sys_readdir(char *buf, int max) { return sc6(43, (long)buf, (long)max, 0); }
 long sys_spawn_image(const void *img, unsigned len, const char *args) { return sc6(23, (long)img, len, (long)args); }

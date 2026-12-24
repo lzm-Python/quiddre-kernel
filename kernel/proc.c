@@ -1035,6 +1035,10 @@ void syscall_dispatch(struct regs *r) {
         r->rax = err < 0 ? (uint64_t)-14 : (uint64_t)got;
         return;
     }
+    case 58: { /* mouse_info()：bit0 = 滚轮可用（IntelliMouse 四字节包） */
+        r->rax = (uint64_t)(mouse_wheel() ? 1 : 0);
+        return;
+    }
     case 45: { /* ahci(buf)：把 AHCI 窗口与 DMA 物理地址交给 ring3 文件服务 */
         uint64_t pml4 = sched_cr3(sched_current());
         if (!pml4) {
@@ -1044,6 +1048,75 @@ void syscall_dispatch(struct regs *r) {
         const struct ahci_share *a = fs_ahci_share();
         int err = vmm_copy_to_user(pml4, r->rdi, a, (uint32_t)sizeof(*a));
         r->rax = err < 0 ? (uint64_t)-14 : (uint64_t)sizeof(*a);
+        return;
+    }
+    case 53: { /* disp_info(uva)：屏幕尺寸 / 是否硬件加速 / 显存大小 */
+        uint64_t pml4 = sched_cr3(sched_current());
+        struct { int w, h, pitch_px, hw, vram_mb, ext; } di;
+        uint32_t *px = 0;
+        uint64_t w = 0, h = 0, pitch = 0;
+        fb_get_screen(&px, &w, &h, &pitch);
+        di.w = (int)w;
+        di.h = (int)h;
+        di.pitch_px = (int)pitch;
+        di.hw = disp_hw();
+        di.vram_mb = (int)(disp_reg(15) / (1024 * 1024));
+        di.ext = fb_is_ext();
+        int err = vmm_copy_to_user(pml4, r->rdi, &di, (uint32_t)sizeof(di));
+        r->rax = err < 0 ? (uint64_t)-14 : 0;
+        return;
+    }
+    case 54: { /* disp_fill(uva)：硬件矩形填充 */
+        uint64_t pml4 = sched_cr3(sched_current());
+        struct { int x, y, w, h; uint32_t color; } q;
+        if (vmm_copy_from_user(pml4, &q, r->rdi, (uint32_t)sizeof(q)) < 0) {
+            r->rax = (uint64_t)-14;
+            return;
+        }
+        disp_fill(q.x, q.y, q.w, q.h, q.color);
+        r->rax = 0;
+        return;
+    }
+    case 55: { /* disp_copy(uva)：硬件矩形拷贝 */
+        uint64_t pml4 = sched_cr3(sched_current());
+        struct { int sx, sy, dx, dy, w, h; } q;
+        if (vmm_copy_from_user(pml4, &q, r->rdi, (uint32_t)sizeof(q)) < 0) {
+            r->rax = (uint64_t)-14;
+            return;
+        }
+        disp_copy(q.sx, q.sy, q.dx, q.dy, q.w, q.h);
+        r->rax = 0;
+        return;
+    }
+    case 56: { /* disp_flush(uva)：让宿主把这块区域刷上新 */
+        uint64_t pml4 = sched_cr3(sched_current());
+        struct { int x, y, w, h; } q;
+        if (vmm_copy_from_user(pml4, &q, r->rdi, (uint32_t)sizeof(q)) < 0) {
+            r->rax = (uint64_t)-14;
+            return;
+        }
+        disp_flush(q.x, q.y, q.w, q.h);
+        r->rax = 0;
+        return;
+    }
+    case 57: { /* mmio_map(phys,len)：把设备寄存器窗映射进调用者地址空间 */
+        uint64_t pml4 = sched_cr3(sched_current());
+        uint64_t phys = r->rdi;
+        uint64_t len = r->rsi;
+        if (!pml4 || len == 0 || len > 0x40000) {
+            r->rax = (uint64_t)-1;
+            return;
+        }
+        static int slot;
+        uint64_t base = 0x20000000ull + (uint64_t)slot * 0x200000ull;
+        slot = (slot + 1) % 32;
+        uint64_t start = phys & ~0xFFFull;
+        int pages = (int)((phys - start + len + 4095) / 4096);
+        for (int i = 0; i < pages; i++) {
+            vmm_map_user_flags(pml4, base + (uint64_t)i * 4096, start + (uint64_t)i * 4096,
+                               VMM_UP_RW | VMM_UP_NX | VMM_UP_PCD);
+        }
+        r->rax = base + (phys - start);
         return;
     }
     case 33: { /* brk(addr)：堆顶，按需分页，返回可用上限 */

@@ -50,8 +50,10 @@ int main(void) {
     }
 
     int x = d.w / 2, y = d.h / 2, btn = 0;
+    int wheel = (int)(sys_mouse_info() & 1);
+    printf("[msd] wheel %s\n", wheel ? "on (4-byte packets)" : "off");
     sys_set_nonblock(3, 1);
-    unsigned char pkt[3];
+    unsigned char pkt[4];
     int cycle = 0;
     int ev[4];
     ev[0] = 2;
@@ -71,10 +73,24 @@ int main(void) {
             continue;
         }
         pkt[cycle++] = b;
-        if (cycle < 3) {
+        int want = wheel ? 4 : 3;
+        if (cycle < want) {
             continue;
         }
         cycle = 0;
+        if (wheel) {
+            /* 第四个字节：低四位是滚轮的有符号增量，bit4/5 是四五键，bit6/7 必须是 0 */
+            int z = pkt[3] & 0x0F;
+            if (z & 0x08) z -= 16;
+            if (z) {
+                int we[4];
+                we[0] = 3;      /* type 3 = 滚轮 */
+                we[1] = -z;     /* 向后滚(负 z) = 向下 */
+                we[2] = x;
+                we[3] = y;
+                sys_write(p[1], we, sizeof(we));
+            }
+        }
         int dx = dx_of(pkt[0], pkt[1]);
         int dy = dy_of(pkt[0], pkt[2]);
         btn = pkt[0] & 0x07;

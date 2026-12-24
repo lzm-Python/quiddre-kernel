@@ -54,6 +54,8 @@ int main(void) {
             case 0x47: k = 0x15; break;  /* Home */
             case 0x4F: k = 0x16; break;  /* End */
             case 0x53: k = 0x17; break;  /* Delete */
+            case 0x49: k = 0x19; break;  /* PgUp */
+            case 0x51: k = 0x1A; break;  /* PgDn */
             default:   break;
             }
             if (sc & 0x80) continue;
