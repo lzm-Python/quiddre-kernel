@@ -59,6 +59,12 @@ int main(void) {
             default:   break;
             }
             if (sc & 0x80) continue;
+            /* b46：Alt+← / Alt+→ 单独编码，给浏览器后退/前进用 */
+            if (alt && sc == 0x4B) {
+                k = 0x1C;
+            } else if (alt && sc == 0x4D) {
+                k = 0x1D;
+            }
             if (k) sys_write(p[1], &k, 1);
             continue;
         }
@@ -73,8 +79,24 @@ int main(void) {
         if (sc & 0x80) {
             continue;
         }
+        /* b46：功能键。F3 切标签、F5 刷新 */
+        if (sc >= 0x3B && sc <= 0x44) {
+            if (sc == 0x3D) {
+                char k = 0x07;
+                sys_write(p[1], &k, 1);
+            } else if (sc == 0x3F) {
+                char k = 0x1E;
+                sys_write(p[1], &k, 1);
+            }
+            continue;
+        }
         char c = map[sc];
         if (!c) {
+            continue;
+        }
+        if (alt && (c == 't' || c == 'w')) {
+            char k = (c == 't') ? 0x0B : 0x0F;
+            sys_write(p[1], &k, 1);
             continue;
         }
         if (ctrl) {

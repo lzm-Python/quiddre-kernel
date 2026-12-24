@@ -79,6 +79,7 @@ static struct pci_dev g_pci;
 static uint8_t g_mac[6];
 static uint8_t g_ip[4], g_mask[4], g_gw[4], g_dns[4];
 static int g_state; /* 0 没试过 / 1 就绪 / 2 试过没成 */
+static int g_nic;   /* 1 = e1000，2 = rtl8139，0 = 还没认出来 */
 static int g_link;
 static struct rx_desc *g_rxd;
 static struct tx_desc *g_txd;
@@ -186,6 +187,9 @@ static uint8_t *alloc_page(uint64_t *phys_out) {
 
 /* ---------- 收发 ---------- */
 static int net_send_frame(const void *data, int len) {
+    if (g_nic == 2) {
+        return rtl8139_send_frame(data, len);
+    }
     if (!g_mmio || len <= 0 || len > 1514) {
         return -1;
     }
@@ -212,6 +216,9 @@ static int net_send_frame(const void *data, int len) {
 }
 
 static int net_recv_frame(uint8_t *out, int max) {
+    if (g_nic == 2) {
+        return rtl8139_recv_frame(out, max);
+    }
     if (!g_mmio) {
         return 0;
     }
@@ -867,9 +874,23 @@ int net_init(void) {
     }
     g_state = 2;
     if (!pci_find_nic(&g_pci)) {
+        /* 不是 Intel 家族，试 8139；这条路径不进 e1000 的寄存器代码 */
+        if (rtl8139_probe(&g_pci)) {
+            const uint8_t *m = rtl8139_mac();
+            for (int i = 0; i < 6; i++) {
+                g_mac[i] = m[i];
+            }
+            g_nic = 2;
+            g_link = 1;
+            g_state = 1;
+            kprintf("[net] up (rtl8139): mac %02x:%02x:%02x:%02x:%02x:%02x\n",
+                    g_mac[0], g_mac[1], g_mac[2], g_mac[3], g_mac[4], g_mac[5]);
+            return 1;
+        }
         kprintf("[net] no ethernet controller on pci\n");
         return 0;
     }
+    g_nic = 1;
     uint32_t bar0 = g_pci.bar[0];
     if (bar0 & 1u) {
         kprintf("[net] BAR0 is IO space, driver only speaks MMIO\n");

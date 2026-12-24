@@ -42,7 +42,8 @@ def main():
     ap.add_argument("--seq", default="")      # 动作序列，见下
     ap.add_argument("--diskimg", default="")   # 用现成的盘，别拿 build/qfs.img 覆盖
     ap.add_argument("--ahci", action="store_true")
-    ap.add_argument("--dev", action="append", default=[])  # 追加 -device，可重复
+    ap.add_argument("--dev", action="append", default=[])
+    ap.add_argument("--nic", default="none")  # 追加 -device，可重复
     ap.add_argument("--vga", default="std")  # q35 + AHCI 硬盘，验证真盘驱动
     a = ap.parse_args()
 
@@ -66,7 +67,7 @@ def main():
         qargs = ["-M", "pc", "-cdrom", a.iso,
                  "-drive", "file=%s,format=raw,if=ide,index=0,file.locking=off" % disk]
     p = subprocess.Popen(
-        ["qemu-system-x86_64", "-L", "/home/user/local/root/usr/share/qemu", "-nic", "none"] + qargs + ["-cpu", a.cpu, "-m", "256M",
+        ["qemu-system-x86_64", "-L", "/home/user/local/root/usr/share/qemu", "-nic", a.nic] + qargs + ["-cpu", a.cpu, "-m", "256M",
          "-serial", "file:%s" % a.log, "-display", "none",
          "-monitor", "unix:%s,server,nowait" % MON, "-no-reboot"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)

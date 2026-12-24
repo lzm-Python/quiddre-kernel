@@ -117,6 +117,7 @@ extern void dfault_trip(uint64_t bad_rsp) __attribute__((noreturn));
 /* pmm.c */
 void pmm_init(void);
 uint64_t pmm_alloc_page(void);
+uint64_t pmm_alloc_contig(uint64_t n);
 void pmm_free_page(uint64_t phys);
 uint64_t pmm_free_pages(void);
 uint64_t pmm_total_pages(void);
@@ -353,6 +354,12 @@ void usb_task(void);
 int devs_count(void);
 void pci_cfg_write(uint8_t bus, uint8_t slot, uint8_t func, uint8_t off, uint32_t v);
 int pci_find_nic(struct pci_dev *out);
+int pci_find_rtl(struct pci_dev *out);
+int rtl8139_probe(struct pci_dev *d);
+int rtl8139_init(struct pci_dev *d);
+int rtl8139_send_frame(const void *data, int len);
+int rtl8139_recv_frame(uint8_t *out, int max);
+const uint8_t *rtl8139_mac(void);
 
 /* ---------- 第二十一批：网络栈第一段（net.c） ----------
  * 只有链路层到 UDP 这一截：e1000、ARP、IPv4/ICMP、UDP、DHCP、DNS。

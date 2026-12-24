@@ -390,6 +390,15 @@ APIC/IOAPIC 接管中断（8259 退回备用）、内核堆自旋锁、dmesg 环
 - 行尾格式标记与空格在 `flush_line()` 里剪掉，空锚点不留垃圾行。
 详见 `docs/QK-0.2-第二十八批.md`。
 
+## 第二十九批：浏览会话（后退前进、刷新、标签页）
+
+- `boot/usr/c/kbdsvc.c`：Alt+←/→ 发 `0x1C/0x1D`、F5 发 `0x1E`、F3 发 `0x07`、
+  Alt+T 发 `0x0B`、Alt+W 发 `0x0F`；功能键与 Alt 组合不再混进字符流。
+- `boot/usr/c/qbrowser.c`：历史栈 `g_hist[32]`（后退过再导航砍掉前向分支、栈满前移）；
+  标签页 `g_tab[4]`（只存地址，切回重取页，新标签是空白页）；
+  `open_page()` 统一取页/排版/记账；页脚显示「标签 n/N · 历史 i/n」与快捷键行。
+详见 `docs/QK-0.2-第二十九批.md`。
+
 ## 版权
 
 © 2026 Quiddre (LZM). All Rights Reserved. 30 年不闭源。

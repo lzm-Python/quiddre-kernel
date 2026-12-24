@@ -5473,7 +5473,6 @@ int main(void) {
     int dirty = 1;
     int rec[4];
     unsigned long last_clock = 0;
-
     while (!g_quit) {
         int changed = 0;
         /* 子进程收尸 */

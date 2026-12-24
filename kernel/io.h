@@ -21,6 +21,12 @@ static inline uint32_t inl(uint16_t port) {
     return r;
 }
 
+static inline uint16_t inw(uint16_t port) {
+    uint16_t r;
+    __asm__ volatile("inw %1, %0" : "=a"(r) : "Nd"(port));
+    return r;
+}
+
 static inline uint8_t inb(uint16_t port) {
     uint8_t r;
     __asm__ volatile("inb %1, %0" : "=a"(r) : "Nd"(port));

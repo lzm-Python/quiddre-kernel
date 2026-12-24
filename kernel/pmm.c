@@ -126,6 +126,32 @@ void pmm_free_page(uint64_t phys) {
     }
 }
 
+/* 连续 n 页：网卡的接收环必须是一段连续物理内存，单页分配凑不出来 */
+uint64_t pmm_alloc_contig(uint64_t n) {
+    if (n == 0 || n > g_pages_total) {
+        return 0;
+    }
+    uint64_t run = 0, start = 0;
+    for (uint64_t i = 0; i < g_pages_total; i++) {
+        if (!bit_test(i)) {
+            if (run == 0) {
+                start = i;
+            }
+            run++;
+            if (run == n) {
+                for (uint64_t k = 0; k < n; k++) {
+                    bit_set(start + k);
+                    g_pages_used++;
+                }
+                return start * PAGE_SIZE;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    return 0;
+}
+
 uint64_t pmm_free_pages(void) {
     return g_pages_total - g_pages_used;
 }

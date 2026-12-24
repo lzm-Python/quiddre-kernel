@@ -192,3 +192,35 @@ int pci_find_nic(struct pci_dev *out) {
     }
     return 0;
 }
+
+/* Realtek 8139：老机器、QEMU 默认网卡。8139B/C/D 共用一个 device id，
+ * 这里只按 0x8139 认，别的 810x 家族寄存器不一样，不硬套。 */
+int pci_find_rtl(struct pci_dev *out) {
+    for (int bus = 0; bus < 8; bus++) {
+        for (int slot = 0; slot < 32; slot++) {
+            for (int func = 0; func < 8; func++) {
+                uint32_t v = cfg_read((uint8_t)bus, (uint8_t)slot, (uint8_t)func, 0);
+                if ((v & 0xFFFF) == 0xFFFF) {
+                    if (func == 0) {
+                        break;
+                    }
+                    continue;
+                }
+                if ((v & 0xFFFF) != 0x10EC || ((v >> 16) & 0xFFFF) != 0x8139) {
+                    continue;
+                }
+                out->bus = (uint8_t)bus;
+                out->slot = (uint8_t)slot;
+                out->func = (uint8_t)func;
+                out->vendor = (uint16_t)(v & 0xFFFF);
+                out->device = (uint16_t)((v >> 16) & 0xFFFF);
+                for (int i = 0; i < 6; i++) {
+                    out->bar[i] = cfg_read((uint8_t)bus, (uint8_t)slot, (uint8_t)func,
+                                           (uint8_t)(0x10 + i * 4));
+                }
+                return 1;
+            }
+        }
+    }
+    return 0;
+}

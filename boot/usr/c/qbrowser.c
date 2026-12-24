@@ -1246,6 +1246,15 @@ static int g_fresh = 1; /* 地址栏里是"当前页"而不是"刚敲的字"：�
 static int g_inter;
 static int g_input = -1;
 
+#define HIST_MAX 32
+#define TAB_MAX 4
+static char g_hist[HIST_MAX][256];
+static int g_hlen;
+static int g_hpos = -1;
+static char g_tab[TAB_MAX][256];
+static int g_tabn = 1;
+static int g_act;
+
 static void addr_set(const char *u) {
     g_addrlen = 0;
     while (u[g_addrlen] && g_addrlen < 150) {
@@ -1314,12 +1323,75 @@ static void draw(int from, const char *note) {
             }
             out_str("   回车即打开");
         }
+        out_str("\n  标签 ");
+        out_num((unsigned)(g_act + 1));
+        out_str("/");
+        out_num((unsigned)g_tabn);
+        out_str("   历史 ");
+        out_num((unsigned)(g_hpos + 1));
+        out_str("/");
+        out_num((unsigned)g_hlen);
         out_str("\n  PgUp/PgDn 翻页 · 方向键滚动 · 打字改地址 · 回车打开 · Esc 清空\n");
+        out_str("  Alt+←/→ 后退前进 · F5 刷新 · Alt+T 新标签 · F3 切标签 · Alt+W 关标签\n");
     } else {
         out_str("  共 ");
         out_num((unsigned)total);
         out_str(" 行\n");
     }
+}
+
+/* b46：浏览会话。历史栈用来后退/前进，标签只存地址（切回来重取页，
+ * 不缓存每页的 frame —— 一页 64 KiB，四个标签就是 256 KiB，不划算） */
+
+static void hist_push(const char *u) {
+    if (g_hpos + 1 < g_hlen) {
+        g_hlen = g_hpos + 1;   /* 后退过再导航，前面的分支砍掉 */
+    }
+    if (g_hlen == HIST_MAX) {
+        for (int i = 1; i < HIST_MAX; i++) {
+            str_copy(g_hist[i - 1], (int)sizeof(g_hist[0]), g_hist[i]);
+        }
+        g_hlen--;
+        if (g_hpos > 0) {
+            g_hpos--;
+        }
+    }
+    str_copy(g_hist[g_hlen], (int)sizeof(g_hist[0]), u);
+    g_hlen++;
+    g_hpos = g_hlen - 1;
+}
+
+/* 取页 + 排版 + 重画，一处收口 */
+static int open_page(const char *u, int *from, char *note, int push) {
+    int rc = fetch_page(u);
+    if (rc < 0) {
+        str_copy(note, 48, "取页失败，地址改一改");
+        draw(*from, note);
+        return rc;
+    }
+    g_fresh = 1;
+    addr_set(g_cur);
+    build_frame(0);
+    *from = 0;
+    if (push) {
+        hist_push(g_cur);
+    }
+    draw(0, 0);
+    return 0;
+}
+
+/* 空白标签页：没有页面，只有地址栏 */
+static void blank_page(int *from, const char *hint) {
+    g_seen = 0;
+    g_flen = 0;
+    g_frame[0] = 0;
+    g_ln = 0;
+    g_sel = -1;
+    str_copy(g_cur, (int)sizeof(g_cur), "");
+    addr_set("");
+    g_fresh = 0;
+    *from = 0;
+    draw(0, hint);
 }
 
 static void note_fetch_error(int rc) {
@@ -1346,6 +1418,8 @@ static int run_interactive(const char *start) {
     } else {
         build_frame(0);
         draw(0, 0);
+        hist_push(g_cur);
+        str_copy(g_tab[0], (int)sizeof(g_tab[0]), g_cur);
     }
 
     char in[64];
@@ -1382,18 +1456,8 @@ static int run_interactive(const char *start) {
                     if (g_sel < 0) {
                         g_sel = 0;
                     }
-                    str_copy(u, (int)sizeof(u), g_lhref[g_sel]);
-                    addr_set(u);
-                    int rc3 = fetch_page(u);
-                    if (rc3 < 0) {
-                        str_copy(note, (int)sizeof(note), "链接打不开，换个地址");
-                        draw(from, note);
-                    } else {
-                        g_fresh = 1;
-                        build_frame(0);
-                        from = 0;
-                        draw(0, 0);
-                    }
+                    open_page(g_lhref[g_sel], &from, note, 1);
+                    str_copy(g_tab[g_act], (int)sizeof(g_tab[0]), g_cur);
                     continue;
                 }
                 addr_set(g_addr);
@@ -1415,16 +1479,8 @@ static int run_interactive(const char *start) {
                     v[q] = 0;
                     str_copy(u, (int)sizeof(u), v);
                 }
-                int rc2 = fetch_page(u);
-                if (rc2 < 0) {
-                    str_copy(note, (int)sizeof(note), "取页失败，地址改一改");
-                    draw(from, note);
-                } else {
-                    g_fresh = 1;
-                    build_frame(0);
-                    from = 0;
-                    draw(0, 0);
-                }
+                open_page(u, &from, note, 1);
+                str_copy(g_tab[g_act], (int)sizeof(g_tab[0]), g_cur);
                 continue;
             }
             if (c == 0x08 || c == 0x7F) {
@@ -1443,6 +1499,93 @@ static int run_interactive(const char *start) {
                 g_addrlen = 0;
                 g_addr[0] = 0;
                 draw(from, 0);
+                continue;
+            }
+            if (c == 0x1C) { /* Alt+← 后退 */
+                if (g_hpos > 0) {
+                    int t = g_hpos - 1;
+                    int rc4 = fetch_page(g_hist[t]);
+                    if (rc4 >= 0) {
+                        g_hpos = t;
+                        g_fresh = 1;
+                        addr_set(g_cur);
+                        build_frame(0);
+                        from = 0;
+                        draw(0, 0);
+                    } else {
+                        str_copy(note, (int)sizeof(note), "后退取页失败");
+                        draw(from, note);
+                    }
+                }
+                continue;
+            }
+            if (c == 0x1D) { /* Alt+→ 前进 */
+                if (g_hpos + 1 < g_hlen) {
+                    int t = g_hpos + 1;
+                    int rc4 = fetch_page(g_hist[t]);
+                    if (rc4 >= 0) {
+                        g_hpos = t;
+                        g_fresh = 1;
+                        addr_set(g_cur);
+                        build_frame(0);
+                        from = 0;
+                        draw(0, 0);
+                    } else {
+                        str_copy(note, (int)sizeof(note), "前进取页失败");
+                        draw(from, note);
+                    }
+                }
+                continue;
+            }
+            if (c == 0x1E) { /* F5 刷新：重取当前页，不进历史 */
+                if (g_cur[0]) {
+                    open_page(g_cur, &from, note, 0);
+                }
+                continue;
+            }
+            if (c == 0x07) { /* F3 切下一个标签 */
+                if (g_tabn > 1) {
+                    str_copy(g_tab[g_act], (int)sizeof(g_tab[0]), g_cur);
+                    g_act = (g_act + 1) % g_tabn;
+                    if (g_tab[g_act][0]) {
+                        open_page(g_tab[g_act], &from, note, 0);
+                    } else {
+                        blank_page(&from, "新标签：输入地址后回车");
+                    }
+                }
+                continue;
+            }
+            if (c == 0x0B) { /* Alt+T 开新标签 */
+                if (g_tabn < TAB_MAX) {
+                    str_copy(g_tab[g_act], (int)sizeof(g_tab[0]), g_cur);
+                    g_act = g_tabn;
+                    g_tabn++;
+                    g_tab[g_act][0] = 0;
+                    blank_page(&from, "新标签：输入地址后回车");
+                } else {
+                    str_copy(note, (int)sizeof(note), "标签开满了（最多 4 个）");
+                    draw(from, note);
+                }
+                continue;
+            }
+            if (c == 0x0F) { /* Alt+W 关掉当前标签 */
+                if (g_tabn > 1) {
+                    for (int t = g_act; t + 1 < g_tabn; t++) {
+                        str_copy(g_tab[t], (int)sizeof(g_tab[0]), g_tab[t + 1]);
+                    }
+                    g_tabn--;
+                    if (g_act >= g_tabn) {
+                        g_act = g_tabn - 1;
+                    }
+                    if (g_tab[g_act][0]) {
+                        open_page(g_tab[g_act], &from, note, 0);
+                    } else {
+                        blank_page(&from, "新标签：输入地址后回车");
+                    }
+                } else {
+                    str_copy(note, (int)sizeof(note), "最后一个标签不能关");
+                    draw(from, note);
+                }
                 continue;
             }
             if (c == 0x09) { /* Tab：在链接之间跳 */
