@@ -895,11 +895,14 @@ static void prox_init(void) {
     if (sys_register("dsk.rq", a[1]) != 0) {
         return;
     }
-    if (sys_register("dsk.rp", b[1]) != 0) {
+    /* 管道两端的读写方向是固定的：名字挂出去的那端，连过来的客户端拿到的
+       是同一种端点。所以 b 对里要把「读端」挂成 dsk.rp 留给客户端读答复，
+       外壳自己留写端往答复管道里写。挂反了客户端读不到任何字节（got=0）。 */
+    if (sys_register("dsk.rp", b[0]) != 0) {
         return;
     }
     g_pqr = a[0];
-    g_pqw = b[0];
+    g_pqw = b[1];
     sys_set_nonblock(g_pqr, 1);
 }
 
@@ -928,15 +931,12 @@ static void prox_reply(int status, const char *data, unsigned len) {
 }
 
 static void prox_do(void) {
-    printf("[dsk] prox op=%u len=%u name=%s\n", g_pq.op, g_pq.len, g_pq.name);
     if (g_pq.op == 2) {   /* 写 */
         int rc = fs_call2(FS_OP_WRITE, g_pq.name, 0, g_pq.len, (unsigned int)g_admin,
                           g_pqbuf, 0, 0);
-        printf("[dsk] prox write rc=%d\n", rc);
         prox_reply(rc, 0, 0);
     } else if (g_pq.op == 1) {  /* 读 */
         int rc = fs_call(FS_OP_READ, g_pq.name, 0, PROX_MAX - 1, g_pqbuf, PROX_MAX - 1);
-        printf("[dsk] prox read rc=%d\n", rc);
         if (rc > 0) {
             prox_reply(0, g_pqbuf, (unsigned)rc);
         } else {
@@ -5633,35 +5633,9 @@ int main(void) {
     int rec[4];
     unsigned long last_clock = 0;
     prox_init();
-    /* TEMP-B47 自检：起浏览器（验完删） */
-    app_launch(WIN_APP2, "qbrowser.qe", "Quiddre 浏览器");
     while (!g_quit) {
         int changed = 0;
         prox_poll();
-        /* TEMP-B47：按步数灌键（验完删） */
-        {
-            static int step, sent;
-            static const char *script = "example.org";
-            int keyev[4] = {0x0A, 0x10, 0x0E, 0x1E};
-            step++;
-            int fd = wins[WIN_APP2].in;
-            if (step % 500 == 0) printf("[dsk] tmp in=%d shown=%d tty=%d\n", fd, wins[WIN_APP2].shown, wins[WIN_APP2].tty);
-            if (fd >= 0 && step % 120 == 0) {
-                char c = 0;
-                int len = 11;
-                if (sent < len) {
-                    c = script[sent];
-                } else if (sent - len < 4) {
-                    c = (char)keyev[sent - len];
-                }
-                if (c) {
-                    sys_write(fd, &c, 1);
-                    printf("[dsk] ev %d -> 0x%x\n", sent, (unsigned)(unsigned char)c);
-                    sent++;
-                }
-            }
-        }
-
         /* 子进程收尸 */
         for (int r = 0; r < 4; r++) {
             int ec = 0;
@@ -5698,12 +5672,6 @@ int main(void) {
         }
 
         /* 应用窗口的输出 */
-        {
-            static int ticks;
-            if (++ticks % 200 == 0) {
-                printf("[dsk] tick %d el?\n", ticks);
-            }
-        }
         for (int wi = WIN_APP1; wi <= WIN_APP2; wi++) {
             if (!wins[wi].shown || wins[wi].tty < 0) {
                 continue;
@@ -5719,7 +5687,6 @@ int main(void) {
                 term_feed(ab, n);
                 CB = save;
                 changed = 1;
-                printf("[dsk] app%d <- %d bytes\n", wi, n);
             }
         }
 

@@ -399,6 +399,23 @@ APIC/IOAPIC 接管中断（8259 退回备用）、内核堆自旋锁、dmesg 环
   `open_page()` 统一取页/排版/记账；页脚显示「标签 n/N · 历史 i/n」与快捷键行。
 详见 `docs/QK-0.2-第二十九批.md`。
 
+## 第三十批：浏览历史与书签落盘（外壳当文件代理）
+
+- `kernel/file.c`：名字服务槽位 `SVC_SLOTS` 8 → 24。8 个已经被 fs 与各窗口占满，
+  浏览器注册输入通道 `app3.in` 会静默拿 -2（窗口照画、键盘全哑）。
+- `boot/usr/c/dsk.c`：新增文件代理段——`dsk.rq` / `dsk.rp` 一对管道，
+  请求 `{op,len,name[40]}` + 变长体，答复 `{status,len}` + 数据；
+  op 1 读、op 2 写，写用外壳自己的 `g_admin` 键。
+  注意管道方向：客户端拿到的端点不翻面，所以 `dsk.rp` 必须挂**读端**，外壳留写端。
+- `boot/usr/c/qbrowser.c`：`px_call` 客户端 + `px_call_wait`（开机头几秒 fsd 还在
+  内存盘上，`-30`/`-4` 按 80 ms × 30 次重试等真盘就位）；`hist_save/hist_load`
+  走 `browser.hist`（每行一个地址），`bmk_save/bmk_load` 走 `browser.bmk`（`地址\t标题`）。
+  `Alt+B` 存当前页、`Alt+L` 开书签列表页 `about:bookmarks`（直接拼 frame，条目进链接表）。
+- `boot/usr/c/kbdsvc.c`：Alt 组合扩到 t/w/b/l。
+- 验证：额外挂一块 QFS 盘（`-drive file=qfs.img,if=ide`）连续启动两次，
+  第二遍 `hist_load n=41` 读回第一遍写的两条历史，`bmk_frame n=1` 读回书签。
+详见 `docs/QK-0.2-第三十批.md`。
+
 ## 版权
 
 © 2026 Quiddre (LZM). All Rights Reserved. 30 年不闭源。

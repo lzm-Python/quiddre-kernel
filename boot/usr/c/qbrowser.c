@@ -1088,6 +1088,28 @@ struct pxrep {
 
 static int g_rq = -1, g_rp = -1;
 
+/* 开机时 fsd 先把 ISO 里的内存盘挂上、过几秒才切到真正的硬盘。这段时间
+ * 读写一律是 -30（EROFS）；文件在内存盘里没有时是 -4（ENOENT）。
+ * 落盘/读盘都套一层重试，等块设备就位；-4 只在前几次重试，避免真没有文件
+ * 的时候白等。 */
+#define PX_TRIES 30
+static int px_call(unsigned op, const char *name, const char *data, unsigned len,
+                   char *out, int omax);
+static int px_call_wait(unsigned op, const char *name, const char *data, unsigned len,
+                        char *out, int omax) {
+    for (int i = 0; i < PX_TRIES; i++) {
+        int rc = px_call(op, name, data, len, out, omax);
+        if (rc >= 0) {
+            return rc;
+        }
+        if (rc != -30 && rc != -4) {
+            return rc;   /* 真的是别的问题，别等了 */
+        }
+        sys_sleep(80);
+    }
+    return -30;
+}
+
 static int px_open(void) {
     if (g_rq >= 0) {
         return 0;
@@ -1146,13 +1168,6 @@ static int px_call(unsigned op, const char *name, const char *data, unsigned len
             sys_sleep(3);
         }
     }
-    { const char *m="[web] px got="; int k=0; while(m[k])k++; sys_write(1,m,(size_t)k);
-      char d[12]; int dn=0, v=got<0?-got:got; if(v==0)d[dn++]='0'; while(v>0){d[dn++]=(char)('0'+v%10);v/=10;}
-      for(int q=dn-1;q>=0;q--) sys_write(1,&d[q],1);
-      const char *m2=" st="; k=0; while(m2[k])k++; sys_write(1,m2,(size_t)k);
-      v=r.status; int neg=0; if(v<0){neg=1;v=-v;} dn=0; if(v==0)d[dn++]='0'; while(v>0){d[dn++]=(char)('0'+v%10);v/=10;}
-      if(neg) sys_write(1,"-",1);
-      for(int q=dn-1;q>=0;q--) sys_write(1,&d[q],1); sys_write(1,"\n",1); }
     if (got != (int)sizeof(r) || r.status != 0) {
         return (got == (int)sizeof(r)) ? r.status : -7;
     }
@@ -1188,13 +1203,7 @@ static void hist_save(void) {
         }
         b[n++] = '\n';
     }
-    { const char *m = "[web] hist_save n="; int k=0; while (m[k]) k++; sys_write(1, m, (size_t)k);
-      char d[8]; int dn=0, v=n; if (v==0) d[dn++]='0'; while (v>0){ d[dn++]=(char)('0'+v%10); v/=10; }
-      for (int q=dn-1;q>=0;q--) sys_write(1,&d[q],1); sys_write(1,"\n",1); }
-    int rc = px_call(2, "browser.hist", b, (unsigned)n, 0, 0);
-    { const char *m = "[web] hist_rc="; int k=0; while (m[k]) k++; sys_write(1, m, (size_t)k);
-      char d[8]; int dn=0, v=rc<0?-rc:rc; if (v==0) d[dn++]='0'; while (v>0){ d[dn++]=(char)('0'+v%10); v/=10; }
-      for (int q=dn-1;q>=0;q--) sys_write(1,&d[q],1); sys_write(1,"\n",1); }
+    int rc = px_call_wait(2, "browser.hist", b, (unsigned)n, 0, 0);
     if (rc < 0) {
         const char *m = "[web] 历史没存上（";
         int k = 0;
@@ -1214,7 +1223,7 @@ static void hist_save(void) {
 
 static void hist_load(void) {
     char b[8192];
-    int n = px_call(1, "browser.hist", 0, 0, b, (int)sizeof(b) - 1);
+    int n = px_call_wait(1, "browser.hist", 0, 0, b, (int)sizeof(b) - 1);
     if (n <= 0) {
         return;
     }
@@ -1251,12 +1260,12 @@ static void bmk_save(void) {
         }
         b[n++] = '\n';
     }
-    px_call(2, "browser.bmk", b, (unsigned)n, 0, 0);
+    px_call_wait(2, "browser.bmk", b, (unsigned)n, 0, 0);
 }
 
 static void bmk_load(void) {
     char b[4096];
-    int n = px_call(1, "browser.bmk", 0, 0, b, (int)sizeof(b) - 1);
+    int n = px_call_wait(1, "browser.bmk", 0, 0, b, (int)sizeof(b) - 1);
     if (n <= 0) {
         return;
     }
@@ -1477,6 +1486,7 @@ static int build_frame(int page_lines) {
     return g_flen;
 }
 
+/* b47：书签列表。不走 HTML，直接把条目铺成 frame，顺手登记成可跳转链接 */
 /* b47：书签列表。不走 HTML，直接把条目铺成 frame，顺手登记成可跳转链接 */
 static void build_bmk_frame(void) {
     g_capture = 1;
