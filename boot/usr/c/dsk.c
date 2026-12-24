@@ -8,6 +8,7 @@
  *   - 文本：UTF-8 解码，中文按双列宽走
  *   - 视觉：竖向渐变背景、圆角窗口、投影、渐变标题栏、圆形按钮、圆角图标卡
  */
+#include "qkfs.h"
 #include "libc.h"
 #include "font8x16.h"
 #include "cjk16.h"
@@ -689,19 +690,8 @@ static int draw_rich(int x, int y, int maxw, const char *s, unsigned fg, int lin
 
 /* ---------------- fs 服务客户端 ---------------- */
 
-struct fsreq {
-    unsigned int op, off, len, flags;
-    char name[40];
-    unsigned int pad;
-};
-struct fsrep {
-    int status;
-    unsigned int len, files, total, used;
-    char model[41];
-    unsigned char pad[3];
-};
-enum { FS_OP_INFO = 1, FS_OP_LIST = 2, FS_OP_READ = 3, FS_OP_WRITE = 4, FS_OP_DEL = 5,
-       FS_OP_CFG = 7, FS_OP_RENAME = 8 };
+/* fsreq/fsrep 的定义在 include/qkfs.h 里，四处共用一份 */
+
 
 /* b31：拼音候选栏。悬在输入行下面，不抢终端的正文位置。 */
 static void draw_ime(int x, int y, int rx, int maxw) {
@@ -767,7 +757,7 @@ static void draw_ime(int x, int y, int rx, int maxw) {
 }
 
 static int g_frq = -1, g_frp = -1;
-static struct fsrep g_last;
+static struct qk_fsrep g_last;
 static char lbuf[2048];
 static char fbuf[4096];
 static char g_img[65536];
@@ -776,8 +766,8 @@ static int fs_svc(void) {
     if (g_frq >= 0) {
         return 0;
     }
-    int a = (int)sys_connect("fs.req");
-    int b = (int)sys_connect("fs.rep");
+    int a = (int)sys_connect(QK_FS_SVC_REQ);
+    int b = (int)sys_connect(QK_FS_SVC_REP);
     if (a < 0 || b < 0) {
         return -1;
     }
@@ -807,7 +797,7 @@ static int fs_call2(int op, const char *name, unsigned int off, unsigned int len
     if (fs_svc() != 0) {
         return -9;
     }
-    struct fsreq q;
+    struct qk_fsreq q;
     unsigned char *qp = (unsigned char *)&q;
     for (unsigned i = 0; i < sizeof(q); i++) {
         qp[i] = 0;
@@ -841,7 +831,7 @@ static int fs_call2(int op, const char *name, unsigned int off, unsigned int len
             sys_sleep(1);
         }
     }
-    struct fsrep r;
+    struct qk_fsrep r;
     if (fs_wait(&r, sizeof(r)) != 0) {
         return -7;
     }
@@ -881,11 +871,10 @@ struct proxrep {
     unsigned int len;
 };
 
-#define PROX_MAX 16384
 static int g_pqr = -1, g_pqw = -1;
 static struct proxreq g_pq;
 static int g_pqn, g_pq_ok;
-static char g_pqbuf[PROX_MAX];
+static char g_pqbuf[QK_PROX_MAX];
 
 static void prox_init(void) {
     int a[2], b[2];
@@ -931,12 +920,12 @@ static void prox_reply(int status, const char *data, unsigned len) {
 }
 
 static void prox_do(void) {
-    if (g_pq.op == 2) {   /* 写 */
-        int rc = fs_call2(FS_OP_WRITE, g_pq.name, 0, g_pq.len, (unsigned int)g_admin,
+    if (g_pq.op == QK_PROX_WRITE) {
+        int rc = fs_call2(QK_FS_WRITE, g_pq.name, 0, g_pq.len, (unsigned int)g_admin,
                           g_pqbuf, 0, 0);
         prox_reply(rc, 0, 0);
-    } else if (g_pq.op == 1) {  /* 读 */
-        int rc = fs_call(FS_OP_READ, g_pq.name, 0, PROX_MAX - 1, g_pqbuf, PROX_MAX - 1);
+    } else if (g_pq.op == QK_PROX_READ) {
+        int rc = fs_call(QK_FS_READ, g_pq.name, 0, QK_PROX_MAX - 1, g_pqbuf, QK_PROX_MAX - 1);
         if (rc > 0) {
             prox_reply(0, g_pqbuf, (unsigned)rc);
         } else {
@@ -964,13 +953,13 @@ static void prox_poll(void) {
                 if (g_pqn == (int)sizeof(g_pq)) {
                     g_pq_ok = 1;
                     g_pqn = 0;
-                    if (g_pq.len == 0 || g_pq.len > PROX_MAX) {
+                    if (g_pq.len == 0 || g_pq.len > QK_PROX_MAX) {
                         prox_do();
                         g_pq_ok = 0;
                     }
                 }
             } else {
-                if (g_pqn < PROX_MAX) {
+                if (g_pqn < QK_PROX_MAX) {
                     g_pqbuf[g_pqn++] = c;
                 }
                 if ((unsigned)g_pqn >= g_pq.len) {
@@ -1390,7 +1379,7 @@ static int term_cols(void) {
 }
 
 static void cmd_ls(void) {
-    int n = fs_call(FS_OP_LIST, 0, 0, 0, lbuf, (int)sizeof(lbuf));
+    int n = fs_call(QK_FS_LIST, 0, 0, 0, lbuf, (int)sizeof(lbuf));
     if (n <= 0) {
         term_out(n == -4 || n == -9 ? "文件服务未就绪" : "没有文件系统", term_cols() * FONT_W);
         return;
@@ -1412,7 +1401,7 @@ static void cmd_ls(void) {
         one[j] = 0;
         term_push(one);
     }
-    if (fs_call(FS_OP_INFO, 0, 0, 0, 0, 0) >= 0) {
+    if (fs_call(QK_FS_INFO, 0, 0, 0, 0, 0) >= 0) {
         char b[64];
         int k = 0;
         const char *p = "共 ";
@@ -1436,7 +1425,7 @@ static void cmd_cat(const char *nm) {
     char one[TERM_LINE_BYTES];
     int px = 0, maxw = term_cols() * FONT_W;
     for (unsigned int off = 0; off < 65536; off += 1000) {
-        int n = fs_call(FS_OP_READ, nm, off, 1000, fbuf, (int)sizeof(fbuf));
+        int n = fs_call(QK_FS_READ, nm, off, 1000, fbuf, (int)sizeof(fbuf));
         if (n == -4) {
             term_out("没有这个文件", maxw);
             return;
@@ -1501,7 +1490,7 @@ static void cmd_write(const char *rest) {
         return;
     }
     unsigned int len = (unsigned int)strlen(txt);
-    int rc = fs_call2(FS_OP_WRITE, nm, 0, len, (unsigned int)g_admin, txt, 0, 0);
+    int rc = fs_call2(QK_FS_WRITE, nm, 0, len, (unsigned int)g_admin, txt, 0, 0);
     if (rc == 0) {
         term_out("已写入", term_cols() * FONT_W);
     } else if (rc == -13) {
@@ -1522,7 +1511,7 @@ static void cmd_rm(const char *nm) {
         term_out("用法：rm 文件名", term_cols() * FONT_W);
         return;
     }
-    int rc = fs_call2(FS_OP_DEL, nm, 0, 0, (unsigned int)g_admin, 0, 0, 0);
+    int rc = fs_call2(QK_FS_DEL, nm, 0, 0, (unsigned int)g_admin, 0, 0, 0);
     term_out(rc == 0 ? "已删除" : (rc == -13 ? "没有删除权限" : "删除失败"), term_cols() * FONT_W);
     if (rc != 0) {
         g_cur_force = CUR_NO;
@@ -1545,7 +1534,7 @@ static void cmd_run(const char *rest) {
     }
     int total = 0;
     for (int off = 0; off + 2000 <= (int)sizeof(g_img); off += 2000) {
-        int n = fs_call(FS_OP_READ, nm, (unsigned int)off, 2000, g_img + off, 2000);
+        int n = fs_call(QK_FS_READ, nm, (unsigned int)off, 2000, g_img + off, 2000);
         if (n <= 0) {
             break;
         }
@@ -1652,7 +1641,7 @@ static void cmd_time(void) {
 }
 
 static void cmd_disk(void) {
-    if (fs_call(FS_OP_INFO, 0, 0, 0, 0, 0) < 0) {
+    if (fs_call(QK_FS_INFO, 0, 0, 0, 0, 0) < 0) {
         term_out("文件服务未就绪", term_cols() * FONT_W);
         return;
     }
@@ -1741,7 +1730,7 @@ static long app_launch(int slot, const char *imgname, const char *title) {
 
     int total = 0;
     for (int off = 0; off + 2000 <= (int)sizeof(g_img); off += 2000) {
-        int n = fs_call(FS_OP_READ, imgname, (unsigned int)off, 2000, g_img + off, 2000);
+        int n = fs_call(QK_FS_READ, imgname, (unsigned int)off, 2000, g_img + off, 2000);
         if (n <= 0) {
             break;
         }
@@ -2167,7 +2156,7 @@ static void cfg_save(void) {
     b[n++] = ' ';
     b[n++] = (char)('0' + (g_light ? 1 : 0));
     b[n] = 0;
-    int rc = fs_call2(FS_OP_CFG, b, 1, 0, (unsigned int)g_admin, 0, 0, 0);
+    int rc = fs_call2(QK_FS_CFG, b, 1, 0, (unsigned int)g_admin, 0, 0, 0);
     printf("[dsk] cfg save '%s' rc=%d\n", b, rc);
 }
 
@@ -2183,7 +2172,7 @@ static int cfg_num(const char **pp) {
 static void cfg_load(void) {
     char b[40];
     for (int i = 0; i < 40; i++) b[i] = 0;
-    int n = fs_call2(FS_OP_CFG, 0, 0, 0, 0, 0, b, 32);
+    int n = fs_call2(QK_FS_CFG, 0, 0, 0, 0, 0, b, 32);
     if (n < 6) {
         printf("[dsk] cfg none (%d)\n", n);
         return;
@@ -2668,7 +2657,7 @@ static void files_load(void) {
     fpage = 0;
     fprevn = 0;
     floaded = 1;
-    int n = fs_call(FS_OP_LIST, 0, 0, 0, lbuf, (int)sizeof(lbuf));
+    int n = fs_call(QK_FS_LIST, 0, 0, 0, lbuf, (int)sizeof(lbuf));
     g_fs_rc = n;
     if (n <= 0) {
         return;
@@ -2704,7 +2693,7 @@ static void files_preview(int idx) {
     if (idx < 0 || idx >= fn) {
         return;
     }
-    int n = fs_call(FS_OP_READ, fents[idx].name, 0, 1400, fprev, (int)sizeof(fprev) - 1);
+    int n = fs_call(QK_FS_READ, fents[idx].name, 0, 1400, fprev, (int)sizeof(fprev) - 1);
     if (n > 0) {
         int bin = 0;
         for (int i = 0; i < n && i < 200; i++) {
@@ -3024,15 +3013,15 @@ static void draw_files(struct win *w) {
 static int fs_rename(const char *oldn, const char *newn) {
     int l = 0;
     while (newn[l] && l < 39) l++;
-    return fs_call2(FS_OP_RENAME, oldn, 0, (unsigned)l, (unsigned int)g_admin, newn, 0, 0);
+    return fs_call2(QK_FS_RENAME, oldn, 0, (unsigned)l, (unsigned int)g_admin, newn, 0, 0);
 }
 
 static int fs_make(const char *nm) {
-    return fs_call2(FS_OP_WRITE, nm, 0, 1, (unsigned int)g_admin, "\n", 0, 0);
+    return fs_call2(QK_FS_WRITE, nm, 0, 1, (unsigned int)g_admin, "\n", 0, 0);
 }
 
 static int fs_erase(const char *nm) {
-    return fs_call2(FS_OP_DEL, nm, 0, 0, (unsigned int)g_admin, 0, 0, 0);
+    return fs_call2(QK_FS_DEL, nm, 0, 0, (unsigned int)g_admin, 0, 0, 0);
 }
 
 static int fnam_eq(const char *a, const char *b) {
@@ -3602,7 +3591,7 @@ static void open_edit(const char *nm) {
         ed_name[k] = 0;
     }
     if (ed_name[0]) {
-        int n = fs_call(FS_OP_READ, ed_name, 0, 4000, ed_buf, 4000);
+        int n = fs_call(QK_FS_READ, ed_name, 0, 4000, ed_buf, 4000);
         if (n > 0) {
             ed_len = n;
             ed_cur = n;
@@ -3635,7 +3624,7 @@ static void ed_save(void) {
         ed_msg_set("先给文件起个名字");
         return;
     }
-    int rc = fs_call2(FS_OP_WRITE, ed_name, 0, (unsigned)ed_len, (unsigned int)g_admin, ed_buf, 0, 0);
+    int rc = fs_call2(QK_FS_WRITE, ed_name, 0, (unsigned)ed_len, (unsigned int)g_admin, ed_buf, 0, 0);
     if (rc == 0) {
         ed_dirty = 0;
         ed_msg_set("已保存");
@@ -3886,7 +3875,7 @@ static void ap_load(void) {
 
 static int ap_on_disk(const char *nm) {
     char rb[2048];
-    int n = fs_call(FS_OP_LIST, 0, 0, 0, rb, (int)sizeof(rb));
+    int n = fs_call(QK_FS_LIST, 0, 0, 0, rb, (int)sizeof(rb));
     if (n <= 0) return 0;
     int i = 0;
     while (i < n) {
@@ -3906,7 +3895,7 @@ static int ap_on_disk(const char *nm) {
 static int ap_launch(const char *nm) {
     int total = 0;
     for (int off = 0; off + 2000 <= (int)sizeof(g_img); off += 2000) {
-        int n = fs_call(FS_OP_READ, nm, (unsigned)off, 2000, g_img + off, 2000);
+        int n = fs_call(QK_FS_READ, nm, (unsigned)off, 2000, g_img + off, 2000);
         if (n <= 0) break;
         total += n;
         if (n < 2000) break;
@@ -3933,7 +3922,7 @@ static void ap_install(int idx) {
         ap_msg[q] = 0;
         return;
     }
-    int rc = fs_call2(FS_OP_WRITE, ap_nm[idx], 0, (unsigned)n, (unsigned int)g_admin, g_img, 0, 0);
+    int rc = fs_call2(QK_FS_WRITE, ap_nm[idx], 0, (unsigned)n, (unsigned int)g_admin, g_img, 0, 0);
     if (rc == 0) {
         const char *t = "已装进盘里，以后从盘启动";
         int q = 0;
@@ -4240,7 +4229,7 @@ static void open_set(void) {
         while (t[i]) { w->title[i] = t[i]; i++; }
         w->title[i] = 0;
     }
-    fs_call(FS_OP_INFO, 0, 0, 0, 0, 0);
+    fs_call(QK_FS_INFO, 0, 0, 0, 0, 0);
     raise_win(WIN_SET);
     g_menu = 0;
 }
@@ -4375,7 +4364,7 @@ static void draw_syswin(struct win *w) {
     /* 分隔 + 磁盘 */
     int dy = y + n * lh + 4;
     fill_rect(w->x + 20, dy, w->w - 40, 1, C_LINE);
-    if (fs_call(FS_OP_INFO, 0, 0, 0, 0, 0) >= 0) {
+    if (fs_call(QK_FS_INFO, 0, 0, 0, 0, 0) >= 0) {
         int j = 0;
         j = sput(b, j, "磁盘 ");
         for (int i = 0; i < 20 && g_last.model[i]; i++) {

@@ -416,6 +416,19 @@ APIC/IOAPIC 接管中断（8259 退回备用）、内核堆自旋锁、dmesg 环
   第二遍 `hist_load n=41` 读回第一遍写的两条历史，`bmk_frame n=1` 读回书签。
 详见 `docs/QK-0.2-第三十批.md`。
 
+## 第三十一批：文件协议收成一份公共头
+
+- `include/qkfs.h`：`qk_fsreq`(60) / `qk_fsrep`(64) / `qk_proxreq`(48) / `qk_proxrep`(8)、
+  操作码 `QK_FS_*`、错误码 `QK_FS_E*`、服务名 `fs.req`/`fs.rep`/`dsk.rq`/`dsk.rp` 的唯一出处；
+  四个 `_Static_assert` 编译期卡住布局。
+- `Makefile`：内核与用户态两套编译参数都加 `-Iinclude`，同一份头两边共用。
+- `kernel/fsrpc.c`、`boot/usr/c/fsd.c`、`dsk.c`、`qbrowser.c`：
+  删掉各自的 `fsreq/fsrep` 与 `pxreq/pxrep` 抄本，改 `#include "qkfs.h"`；
+  `op == 1/2` 换成 `QK_PROX_READ/WRITE`。
+- 字节宽度与枚举数值一个字没动；挂前一批的 QFS 盘跑浏览器，
+  取页正常、`历史没存上` 不再出现，盘上 `browser.hist` / `browser.bmk` 条目仍在。
+详见 `docs/QK-0.2-第三十一批.md`。
+
 ## 版权
 
 © 2026 Quiddre (LZM). All Rights Reserved. 30 年不闭源。

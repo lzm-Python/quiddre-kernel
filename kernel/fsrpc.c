@@ -1,5 +1,6 @@
 #include "k.h"
 #include "io.h"
+#include "../include/qkfs.h"
 
 /*
  * QK 0.2 第十批：文件服务的内核侧客户端
@@ -20,34 +21,8 @@
 #define FS_WIN_BYTES (FS_WIN_PGS * 4096u)
 #define FS_MOD_VA   0x6000000ull       /* ISO 里的 qfs.img 模块，喂给服务当内存盘 */
 
-/* 请求/答复结构必须和 boot/usr/c/fsd.c 里的逐字节一致 */
-struct fsreq {
-    uint32_t op;
-    uint32_t off;
-    uint32_t len;
-    uint32_t flags;
-    char name[40];
-    uint32_t pad;
-};
+/* 请求/答复结构的定义搬到 include/qkfs.h，四处共用一份 */
 
-struct fsrep {
-    int32_t status;
-    uint32_t len;
-    uint32_t files;
-    uint32_t total;
-    uint32_t used;
-    char model[41];
-    uint8_t pad[3];
-};
-
-enum {
-    FS_OP_INFO = 1,
-    FS_OP_LIST = 2,
-    FS_OP_READ = 3,
-    FS_OP_WRITE = 4,
-    FS_OP_DEL = 5,
-    FS_OP_MKFS = 6,
-};
 
 extern char _binary_fsd_qe_start[];
 extern char _binary_fsd_qe_end[];
@@ -94,22 +69,22 @@ static void win_read(uint32_t off, void *dst, uint32_t len) {
 
 static void rx_reset(void) { g_rx_len = 0; }
 
-static int rx_take(struct fsrep *out) {
-    if (g_rx_len < sizeof(struct fsrep)) {
+static int rx_take(struct qk_fsrep *out) {
+    if (g_rx_len < sizeof(struct qk_fsrep)) {
         return 0;
     }
-    for (unsigned i = 0; i < sizeof(struct fsrep); i++) {
+    for (unsigned i = 0; i < sizeof(struct qk_fsrep); i++) {
         ((uint8_t *)out)[i] = g_rx[i];
     }
-    for (uint32_t i = sizeof(struct fsrep); i < g_rx_len; i++) {
-        g_rx[i - sizeof(struct fsrep)] = g_rx[i];
+    for (uint32_t i = sizeof(struct qk_fsrep); i < g_rx_len; i++) {
+        g_rx[i - sizeof(struct qk_fsrep)] = g_rx[i];
     }
-    g_rx_len -= sizeof(struct fsrep);
+    g_rx_len -= sizeof(struct qk_fsrep);
     return 1;
 }
 
 /* 内核上下文里的"等待"：开中断 hlt，让定时器和 fsd 都能跑 */
-static int fs_wait(struct fsrep *rep) {
+static int fs_wait(struct qk_fsrep *rep) {
     uint64_t start = timer_ticks();
     for (;;) {
         if (rx_take(rep)) {
@@ -129,11 +104,11 @@ static int fs_wait(struct fsrep *rep) {
 }
 
 static int fs_call2(uint32_t op, const char *name, uint32_t off, uint32_t len,
-                    const void *in, void *out, struct fsrep *rep_out) {
+                    const void *in, void *out, struct qk_fsrep *rep_out) {
     if (!g_ready) {
         return -1;
     }
-    struct fsreq q;
+    struct qk_fsreq q;
     uint8_t *qp = (uint8_t *)&q;
     for (unsigned i = 0; i < sizeof(q); i++) {
         qp[i] = 0;
@@ -169,7 +144,7 @@ static int fs_call2(uint32_t op, const char *name, uint32_t off, uint32_t len,
         __asm__ volatile("sti; hlt" : : : "memory");
     }
 
-    struct fsrep rep;
+    struct qk_fsrep rep;
     if (fs_wait(&rep) != 0) {
         return -4;
     }
@@ -189,11 +164,11 @@ static int fs_call2(uint32_t op, const char *name, uint32_t off, uint32_t len,
 /* 只有 fs_list 用得到它，别处一律走 fs_call2 */
 static int fs_call(uint32_t op, const char *name, uint32_t off, uint32_t len,
                    const void *in, void *out) {
-    struct fsrep rep;
+    struct qk_fsrep rep;
     return fs_call2(op, name, off, len, in, out, &rep);
 }
 
-static void fs_refresh_info(struct fsrep *rep) {
+static void fs_refresh_info(struct qk_fsrep *rep) {
     g_files = rep->files;
     g_total = rep->total;
     g_used = rep->used;
@@ -203,7 +178,7 @@ static void fs_refresh_info(struct fsrep *rep) {
 }
 
 static int fs_list(void) {
-    int rc = fs_call(FS_OP_LIST, 0, 0, 0, 0, 0);
+    int rc = fs_call(QK_FS_LIST, 0, 0, 0, 0, 0);
     if (rc < 0) {
         return rc;
     }
@@ -318,8 +293,8 @@ int fs_service_start(const void *ramdisk, uint64_t ramdisk_len) {
             t, (unsigned long)(FS_WIN_BYTES / 1024));
 
     g_ready = 1;
-    struct fsrep rep;
-    int rc = fs_call2(FS_OP_INFO, 0, ramdisk_len ? 1u : 0u, (uint32_t)ramdisk_len, 0, 0, &rep);
+    struct qk_fsrep rep;
+    int rc = fs_call2(QK_FS_INFO, 0, ramdisk_len ? 1u : 0u, (uint32_t)ramdisk_len, 0, 0, &rep);
     if (rc < 0) {
         kprintf("[fs] fsd did not answer (rc %d)\n", rc);
         g_ready = 0;

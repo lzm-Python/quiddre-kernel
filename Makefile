@@ -9,7 +9,7 @@ CFLAGS := --target=x86_64-elf -std=gnu11 -ffreestanding \
           -fno-stack-check -fno-ident -fno-asynchronous-unwind-tables -fno-lto -fno-PIC -fno-pie \
           -mno-red-zone -fno-omit-frame-pointer \
           -mcmodel=kernel -mno-sse -mno-sse2 -mno-mmx -mno-80387 -mno-avx \
-          -Wall -Wextra -Wno-unused-parameter -O2 -g -I. -Ikernel -DQK_DESKTOP_FIRST=$(if $(DESKTOP),$(DESKTOP),0)
+          -Wall -Wextra -Wno-unused-parameter -O2 -g -I. -Ikernel -Iinclude -DQK_DESKTOP_FIRST=$(if $(DESKTOP),$(DESKTOP),0)
 
 LDFLAGS := -T linker.ld -nostdlib -static -z max-page-size=0x1000 -m elf_x86_64
 
@@ -27,7 +27,7 @@ QFS       := build/qfs.img
 UCFLAGS := --target=x86_64-elf -std=gnu11 -ffreestanding \
            -fstack-protector-strong -mstack-protector-guard=global -fno-pic \
            -fno-pie -mno-red-zone -mcmodel=small -mno-sse -mno-sse2 -mno-mmx -mno-80387 \
-           -Wall -Wextra -O2 -nostdlib -Iboot/usr/c
+           -Wall -Wextra -O2 -nostdlib -Iboot/usr/c -Iinclude
 UCDIR    := build/uc
 UC_OBJS  := $(UCDIR)/crt0.o $(UCDIR)/libc.o
 UC_PROGS := fsw ipc ipc-child kbtest block kbdsvc kbcli moused mousecli fsd paint hi wm fut thr kshell dsk demo qbrowser

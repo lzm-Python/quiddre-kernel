@@ -7,6 +7,7 @@
  * 这一版只做纯文本：解 HTTP 响应头、剥 HTML 标签、按显示宽度折行，
  * 然后写进外壳给的这个应用窗口。图形排版（CSS 盒模型）留到后面。
  */
+#include "qkfs.h"
 #include "libc.h"
 
 /* b43：解压与 URL 拼接放在 qinflat.c，直接编进同一个编译单元——
@@ -1077,14 +1078,7 @@ const char *qb_body(void) { return body; }
 
 /* ---------------- b47：落盘（走外壳的文件代理） ---------------- */
 
-struct pxreq {
-    unsigned int op, len;
-    char name[40];
-};
-struct pxrep {
-    int status;
-    unsigned int len;
-};
+/* qk_proxreq/qk_proxrep 在 include/qkfs.h 里，和外壳 dsk 共用一份 */
 
 static int g_rq = -1, g_rp = -1;
 
@@ -1114,8 +1108,8 @@ static int px_open(void) {
     if (g_rq >= 0) {
         return 0;
     }
-    int a = (int)sys_connect("dsk.rq");
-    int b = (int)sys_connect("dsk.rp");
+    int a = (int)sys_connect(QK_PROX_SVC_REQ);
+    int b = (int)sys_connect(QK_PROX_SVC_REP);
     if (a < 0 || b < 0) {
         return -1;
     }
@@ -1130,7 +1124,7 @@ static int px_call(unsigned op, const char *name, const char *data, unsigned len
     if (px_open() != 0) {
         return -9;
     }
-    struct pxreq q;
+    struct qk_proxreq q;
     unsigned char *qp = (unsigned char *)&q;
     for (unsigned i = 0; i < sizeof(q); i++) {
         qp[i] = 0;
@@ -1156,7 +1150,7 @@ static int px_call(unsigned op, const char *name, const char *data, unsigned len
         sent += (unsigned)w;
         sys_sleep(1);
     }
-    struct pxrep r;
+    struct qk_proxrep r;
     unsigned char *rp = (unsigned char *)&r;
     int got = 0;
     for (int t = 0; t < 600 && got < (int)sizeof(r); t++) {
@@ -1203,7 +1197,7 @@ static void hist_save(void) {
         }
         b[n++] = '\n';
     }
-    int rc = px_call_wait(2, "browser.hist", b, (unsigned)n, 0, 0);
+    int rc = px_call_wait(QK_PROX_WRITE, "browser.hist", b, (unsigned)n, 0, 0);
     if (rc < 0) {
         const char *m = "[web] 历史没存上（";
         int k = 0;
@@ -1223,7 +1217,7 @@ static void hist_save(void) {
 
 static void hist_load(void) {
     char b[8192];
-    int n = px_call_wait(1, "browser.hist", 0, 0, b, (int)sizeof(b) - 1);
+    int n = px_call_wait(QK_PROX_READ, "browser.hist", 0, 0, b, (int)sizeof(b) - 1);
     if (n <= 0) {
         return;
     }
@@ -1260,12 +1254,12 @@ static void bmk_save(void) {
         }
         b[n++] = '\n';
     }
-    px_call_wait(2, "browser.bmk", b, (unsigned)n, 0, 0);
+    px_call_wait(QK_PROX_WRITE, "browser.bmk", b, (unsigned)n, 0, 0);
 }
 
 static void bmk_load(void) {
     char b[4096];
-    int n = px_call_wait(1, "browser.bmk", 0, 0, b, (int)sizeof(b) - 1);
+    int n = px_call_wait(QK_PROX_READ, "browser.bmk", 0, 0, b, (int)sizeof(b) - 1);
     if (n <= 0) {
         return;
     }

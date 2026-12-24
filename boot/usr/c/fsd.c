@@ -6,6 +6,7 @@
  * 端口能直接 in/out，是因为内核在 TSS 里给 ring3 开了 0x1F0..0x1F7 和
  * 0x3F6..0x3F7 的 IO 位图——这是"驱动搬出去"的物理前提。
  */
+#include "qkfs.h"
 #include "libc.h"
 
 #define ATA_DATA   0x1F0
@@ -35,17 +36,7 @@
 #define MOD_VA ((const unsigned char *)0x6000000)
 
 /* 和 kernel/fsrpc.c 里的结构逐字节一致 */
-struct fsreq {
-    unsigned int op, off, len, flags;
-    char name[40];
-    unsigned int pad;
-};
-struct fsrep {
-    int status;
-    unsigned int len, files, total, used;
-    char model[41];
-    unsigned char pad[3];
-};
+/* fsreq/fsrep 的定义在 include/qkfs.h 里，四处共用一份 */
 struct qfs_entry {
     char name[40];
     unsigned int start, size, flags, reserved[3];
@@ -55,8 +46,7 @@ struct qfs_super {
     unsigned int table_sector, data_sector, total_sectors, reserved[3];
 };
 
-enum { FS_OP_INFO = 1, FS_OP_LIST, FS_OP_READ, FS_OP_WRITE, FS_OP_DEL, FS_OP_MKFS,
-       FS_OP_CFG, FS_OP_RENAME };
+
 
 /* 写权限占位符：等能力位做完之前，只有带这个口令的请求能动盘 */
 /* 第十七批：不再写死口令，开机向内核领一个随机授权字，只有 fsd/wm/init 领得到 */
@@ -965,13 +955,13 @@ static unsigned int used_sectors(void) {
 
 /* ---------------- 请求循环 ---------------- */
 
-static void reply(struct fsrep *r) {
+static void reply(struct qk_fsrep *r) {
     sys_write(4, r, sizeof(*r));
 }
 
 /* ---------- 对 ring3 客户端的服务端 ---------- */
 
-static int g_urep = -1; /* fsd 自己留着的写端，客户端连 "fs.rep" 拿到读端 */
+static int g_urep = -1; /* fsd 自己留着的写端，客户端连 QK_FS_SVC_REP 拿到读端 */
 static int g_req = -1;  /* 客户端请求管道读端，写操作要从这里把正文收下来 */
 
 static int read_exact(int fd, unsigned char *dst, unsigned int len) {
@@ -988,7 +978,7 @@ static int read_exact(int fd, unsigned char *dst, unsigned int len) {
     return got == len ? (int)got : -1;
 }
 
-static void u_send(struct fsrep *r, const unsigned char *payload, unsigned int len) {
+static void u_send(struct qk_fsrep *r, const unsigned char *payload, unsigned int len) {
     if (g_urep < 0) {
         return;
     }
@@ -1025,16 +1015,16 @@ static int append_num(char *b, int n, unsigned int v) {
     return n;
 }
 
-static void serve_user(struct fsreq *q) {
+static void serve_user(struct qk_fsreq *q) {
     static char lb[3200];
-    struct fsrep r;
+    struct qk_fsrep r;
     unsigned char *rp = (unsigned char *)&r;
     for (unsigned i = 0; i < sizeof(r); i++) {
         rp[i] = 0;
     }
     r.status = 0;
 
-    if (q->op == FS_OP_INFO) {
+    if (q->op == QK_FS_INFO) {
         r.files = g_sb.file_count;
         r.total = g_sectors;
         r.used = used_sectors();
@@ -1042,7 +1032,7 @@ static void serve_user(struct fsreq *q) {
             r.model[i] = g_model[i];
         }
         u_send(&r, 0, 0);
-    } else if (q->op == FS_OP_LIST) {
+    } else if (q->op == QK_FS_LIST) {
         int n = 0;
         for (int i = 0; i < QFS_MAX_FILES && n < 3100; i++) {
             if (!g_table[i].name[0]) {
@@ -1065,7 +1055,7 @@ static void serve_user(struct fsreq *q) {
         r.len = (unsigned int)n;
         r.files = g_sb.file_count;
         u_send(&r, (const unsigned char *)lb, (unsigned int)n);
-    } else if (q->op == FS_OP_READ) {
+    } else if (q->op == QK_FS_READ) {
         struct qfs_entry *e = tbl_find(q->name);
         if (!e) {
             r.status = -4;
@@ -1090,7 +1080,7 @@ static void serve_user(struct fsreq *q) {
         r.status = got < 0 ? got : 0;
         r.len = got < 0 ? 0 : (unsigned int)got;
         u_send(&r, (const unsigned char *)WIN_VA, got < 0 ? 0 : (unsigned int)got);
-    } else if (q->op == FS_OP_WRITE) {
+    } else if (q->op == QK_FS_WRITE) {
         if (g_admin == 0 || (q->flags & 0xFFFF) != (g_admin & 0xFFFFu)) {
             r.status = -13; /* EACCES */
             u_send(&r, 0, 0);
@@ -1110,7 +1100,7 @@ static void serve_user(struct fsreq *q) {
         r.status = w;
         r.len = w == 0 ? len : 0;
         u_send(&r, 0, 0);
-    } else if (q->op == FS_OP_DEL) {
+    } else if (q->op == QK_FS_DEL) {
         if (g_admin == 0 || (q->flags & 0xFFFF) != (g_admin & 0xFFFFu)) {
             r.status = -13;
             u_send(&r, 0, 0);
@@ -1118,7 +1108,7 @@ static void serve_user(struct fsreq *q) {
         }
         r.status = qfs_delete(q->name);
         u_send(&r, 0, 0);
-    } else if (q->op == FS_OP_MKFS) {
+    } else if (q->op == QK_FS_MKFS) {
         if (g_admin == 0 || (q->flags & 0xFFFF) != (g_admin & 0xFFFFu)) {
             r.status = -13;
             u_send(&r, 0, 0);
@@ -1126,7 +1116,7 @@ static void serve_user(struct fsreq *q) {
         }
         r.status = qfs_mkfs();
         u_send(&r, 0, 0);
-    } else if (q->op == FS_OP_RENAME) {
+    } else if (q->op == QK_FS_RENAME) {
         /* 只改目录项名字，数据区一个字节都不搬 —— 重命名大文件也安全 */
         if (g_admin == 0 || (q->flags & 0xFFFF) != (g_admin & 0xFFFFu)) {
             r.status = -13;
@@ -1164,7 +1154,7 @@ static void serve_user(struct fsreq *q) {
         entry_set_name(e, lb);
         r.status = qfs_sync();
         u_send(&r, 0, 0);
-    } else if (q->op == FS_OP_CFG) {
+    } else if (q->op == QK_FS_CFG) {
         /* 盘最末尾一个扇区当设置区，和 QFS 不打架，没格式化也能用 */
         /* QFS 数据区上限一律看超级块：ata 与 ramdisk 两条路都会填 g_sb */
         unsigned int lim = g_sb.total_sectors;
@@ -1284,15 +1274,15 @@ static void seed_step(void) {
     g_seed_left = 0;
 }
 
-static void serve_kernel(struct fsreq *q) {
-    struct fsrep r;
+static void serve_kernel(struct qk_fsreq *q) {
+    struct qk_fsrep r;
     unsigned char *rp = (unsigned char *)&r;
     for (unsigned i = 0; i < sizeof(r); i++) {
         rp[i] = 0;
     }
     r.status = 0;
 
-    if (q->op == FS_OP_INFO) {
+    if (q->op == QK_FS_INFO) {
         /* b26 修：内核发 INFO 时根本不填 flags（fs_call2 没这个参数），
            以前靠 q->flags 判断，于是内存盘这条路从来没被走到过——
            QEMU 有 ATA 盘遮着看不出来，VMware 里就变成"文件 0 个"。
@@ -1324,7 +1314,7 @@ static void serve_kernel(struct fsreq *q) {
             r.model[i] = g_model[i];
         }
         reply(&r);
-    } else if (q->op == FS_OP_LIST) {
+    } else if (q->op == QK_FS_LIST) {
         for (int i = 0; i < QFS_MAX_FILES; i++) {
             for (int k = 0; k < 64; k++) {
                 WIN_VA[i * 64 + k] = ((unsigned char *)&g_table[i])[k];
@@ -1333,22 +1323,22 @@ static void serve_kernel(struct fsreq *q) {
         r.len = QFS_MAX_FILES * 64;
         r.files = g_sb.file_count;
         reply(&r);
-    } else if (q->op == FS_OP_READ) {
+    } else if (q->op == QK_FS_READ) {
         struct qfs_entry *e = tbl_find(q->name);
         int got = e ? qfs_read(e, q->off, (unsigned char *)WIN_VA, q->len) : -4;
         r.status = got < 0 ? got : 0;
         r.len = got < 0 ? 0 : (unsigned int)got;
         reply(&r);
-    } else if (q->op == FS_OP_WRITE) {
+    } else if (q->op == QK_FS_WRITE) {
         int w = qfs_write_file(q->name, (const unsigned char *)WIN_VA, q->len);
         printf("[fsd] write '%s' len=%d rc=%d\n", q->name, (int)q->len, w);
         r.status = w;
         r.len = w == 0 ? q->len : 0;
         reply(&r);
-    } else if (q->op == FS_OP_DEL) {
+    } else if (q->op == QK_FS_DEL) {
         r.status = qfs_delete(q->name);
         reply(&r);
-    } else if (q->op == FS_OP_MKFS) {
+    } else if (q->op == QK_FS_MKFS) {
         r.status = qfs_mkfs();
         reply(&r);
     } else {
@@ -1411,8 +1401,8 @@ int main(void) {
     int rq[2];
     int rp[2];
     if (sys_pipe(rq) == 0 && sys_pipe(rp) == 0) {
-        long a = sys_register("fs.req", rq[1]); /* 客户端连这个写请求 */
-        long b = sys_register("fs.rep", rp[0]); /* 客户端连这个读答复 */
+        long a = sys_register(QK_FS_SVC_REQ, rq[1]); /* 客户端连这个写请求 */
+        long b = sys_register(QK_FS_SVC_REP, rp[0]); /* 客户端连这个读答复 */
         g_urep = rp[1];
         g_req = rq[0];
         printf("[fsd] ring3 fs service: fs.req=%d fs.rep=%d self=%d\n", (int)a, (int)b, rp[1]);
@@ -1424,7 +1414,7 @@ int main(void) {
         sys_set_nonblock(rq[0], 1);
     }
 
-    struct fsreq q;
+    struct qk_fsreq q;
     for (;;) {
         long n = sys_read(rq[0], &q, sizeof(q));
         if (n == (long)sizeof(q)) {
