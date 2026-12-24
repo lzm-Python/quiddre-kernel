@@ -26,6 +26,22 @@ int fb_phys_range(uint64_t *start, uint64_t *len);
 void fb_get_screen(uint32_t **px, uint64_t *w, uint64_t *h, uint64_t *pitch_px);
 int fb_is_ext(void);
 int fb_override(uint64_t phys, uint32_t w, uint32_t h, uint32_t pitch_bytes);
+const uint8_t *fb_edid(uint64_t *len);
+
+/* edid.c：只在引导后解析一次，不碰显示模式 */
+struct edid_info {
+    int valid;
+    int phys_w_mm, phys_h_mm;
+    int native_w, native_h;
+    int refresh;
+    int year, week;
+    int hmax_khz, vmin, vmax;
+    int product;
+    char vendor[4];
+    char name[14];
+};
+void edid_probe(void);
+const struct edid_info *edid_get(void);
 
 /* disp.c：SVGA II 的 2D 部分（没有硬件时退化成内存拷贝） */
 int disp_init(void);

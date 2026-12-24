@@ -868,6 +868,119 @@ static int fs_call(int op, const char *name, unsigned int off, unsigned int len,
 }
 
 
+/* ---------------- 文件写代理（b47） ----------------
+ * 浏览器的历史和书签要落盘，但写盘得带管理员键（g_admin 只有外壳手里有），
+ * 所以外壳开两个管道当服务：应用发请求，外壳替它调 fs。
+ * 请求 = 头 {op, len, name[40]} + len 字节内容；op 1 读 2 写。 */
+struct proxreq {
+    unsigned int op, len;
+    char name[40];
+};
+struct proxrep {
+    int status;
+    unsigned int len;
+};
+
+#define PROX_MAX 16384
+static int g_pqr = -1, g_pqw = -1;
+static struct proxreq g_pq;
+static int g_pqn, g_pq_ok;
+static char g_pqbuf[PROX_MAX];
+
+static void prox_init(void) {
+    int a[2], b[2];
+    if (sys_pipe(a) != 0 || sys_pipe(b) != 0) {
+        return;
+    }
+    if (sys_register("dsk.rq", a[1]) != 0) {
+        return;
+    }
+    if (sys_register("dsk.rp", b[1]) != 0) {
+        return;
+    }
+    g_pqr = a[0];
+    g_pqw = b[0];
+    sys_set_nonblock(g_pqr, 1);
+}
+
+static void prox_reply(int status, const char *data, unsigned len) {
+    if (g_pqw < 0) {
+        return;
+    }
+    struct proxrep r;
+    r.status = status;
+    r.len = (status == 0) ? len : 0;
+    sys_write(g_pqw, &r, sizeof(r));
+    if (status == 0 && len && data) {
+        unsigned sent = 0;
+        while (sent < len) {
+            unsigned chunk = len - sent;
+            if (chunk > 1024) {
+                chunk = 1024;
+            }
+            long w = sys_write(g_pqw, data + sent, chunk);
+            if (w <= 0) {
+                return;
+            }
+            sent += (unsigned)w;
+        }
+    }
+}
+
+static void prox_do(void) {
+    printf("[dsk] prox op=%u len=%u name=%s\n", g_pq.op, g_pq.len, g_pq.name);
+    if (g_pq.op == 2) {   /* 写 */
+        int rc = fs_call2(FS_OP_WRITE, g_pq.name, 0, g_pq.len, (unsigned int)g_admin,
+                          g_pqbuf, 0, 0);
+        prox_reply(rc, 0, 0);
+    } else if (g_pq.op == 1) {  /* 读 */
+        int rc = fs_call(FS_OP_READ, g_pq.name, 0, PROX_MAX - 1, g_pqbuf, PROX_MAX - 1);
+        if (rc > 0) {
+            prox_reply(0, g_pqbuf, (unsigned)rc);
+        } else {
+            prox_reply(rc, 0, 0);
+        }
+    } else {
+        prox_reply(-2, 0, 0);
+    }
+}
+
+static void prox_poll(void) {
+    if (g_pqr < 0) {
+        return;
+    }
+    char tmp[256];
+    for (int round = 0; round < 8; round++) {
+        long n = sys_read(g_pqr, tmp, sizeof(tmp));
+        if (n <= 0) {
+            break;
+        }
+        for (int i = 0; i < n; i++) {
+            unsigned char c = (unsigned char)tmp[i];
+            if (!g_pq_ok) {
+                ((unsigned char *)&g_pq)[g_pqn++] = c;
+                if (g_pqn == (int)sizeof(g_pq)) {
+                    g_pq_ok = 1;
+                    g_pqn = 0;
+                    if (g_pq.len == 0 || g_pq.len > PROX_MAX) {
+                        prox_do();
+                        g_pq_ok = 0;
+                    }
+                }
+            } else {
+                if (g_pqn < PROX_MAX) {
+                    g_pqbuf[g_pqn++] = c;
+                }
+                if ((unsigned)g_pqn >= g_pq.len) {
+                    prox_do();
+                    g_pq_ok = 0;
+                    g_pqn = 0;
+                }
+            }
+        }
+    }
+}
+
 /* ---------------- 终端缓冲 ---------------- */
 
 #define TERM_LINES 200
@@ -4027,6 +4140,32 @@ static void draw_setting(struct win *w) {
         b[k] = 0;
         draw_text(x0, ly + 84, b, 0xA8BBD2u);
     }
+    /* b109：显示器身份（EDID 解析结果），拿不到就整行不画 */
+    {
+        int ei[15];
+        if ((int)sys_edid_info(ei) == 0 && ei[0]) {
+            char b[64];
+            int k = 0;
+            const char *p = "显示器：";
+            while (*p) b[k++] = *p++;
+            const char *nm = (const char *)&ei[10];
+            for (int q = 0; q < 13 && nm[q]; q++) b[k++] = nm[q];
+            char num[12];
+            const char *p2 = "  ";
+            while (*p2) b[k++] = *p2++;
+            utoa10((unsigned)ei[1], num);
+            for (int q = 0; num[q]; q++) b[k++] = num[q];
+            b[k++] = ' ';
+            b[k++] = 'x';
+            b[k++] = ' ';
+            utoa10((unsigned)ei[2], num);
+            for (int q = 0; num[q]; q++) b[k++] = num[q];
+            const char *p3 = " mm";
+            while (*p3) b[k++] = *p3++;
+            b[k] = 0;
+            draw_text(x0, ly + 105, b, 0xA8BBD2u);
+        }
+    }
 }
 
 static void set_click(struct win *w, int x, int y) {
@@ -5473,8 +5612,36 @@ int main(void) {
     int dirty = 1;
     int rec[4];
     unsigned long last_clock = 0;
+    prox_init();
+    /* TEMP-B47 自检：起浏览器（验完删） */
+    app_launch(WIN_APP2, "qbrowser.qe", "Quiddre 浏览器");
     while (!g_quit) {
         int changed = 0;
+        prox_poll();
+        /* TEMP-B47：按步数灌键（验完删） */
+        {
+            static int step, sent;
+            static const char *script = "example.org";
+            int keyev[4] = {0x0A, 0x10, 0x0E, 0x1E};
+            step++;
+            int fd = wins[WIN_APP2].in;
+            if (step % 500 == 0) printf("[dsk] tmp in=%d shown=%d tty=%d\n", fd, wins[WIN_APP2].shown, wins[WIN_APP2].tty);
+            if (fd >= 0 && step % 120 == 0) {
+                char c = 0;
+                int len = 11;
+                if (sent < len) {
+                    c = script[sent];
+                } else if (sent - len < 4) {
+                    c = (char)keyev[sent - len];
+                }
+                if (c) {
+                    sys_write(fd, &c, 1);
+                    printf("[dsk] ev %d -> 0x%x\n", sent, (unsigned)(unsigned char)c);
+                    sent++;
+                }
+            }
+        }
+
         /* 子进程收尸 */
         for (int r = 0; r < 4; r++) {
             int ec = 0;

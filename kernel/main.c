@@ -89,6 +89,7 @@ void kmain_main(void) {
      * 接不了（QEMU 标准 VGA / 真机独显）就继续用开机那块帧缓冲。 */
     kprintf("[boot] display\n");
     disp_init();
+    edid_probe();          /* 只读固件搬来的 EDID，不改模式 */
     kprintf("[boot] pci inventory\n");
     devs_scan();
     kprintf("[boot] usb\n");

@@ -107,3 +107,12 @@ void fb_init(void) {
     g_ready = 1;
     fb_clear();
 }
+
+const uint8_t *fb_edid(uint64_t *len)
+{
+    if (len) *len = 0;
+    if (fb_request.response == NULL || fb_request.response->framebuffer_count < 1) return 0;
+    struct limine_framebuffer *f = fb_request.response->framebuffers[0];
+    if (len) *len = f->edid_size;
+    return (const uint8_t *)f->edid;
+}

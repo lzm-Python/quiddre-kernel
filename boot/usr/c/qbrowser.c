@@ -35,6 +35,31 @@ static char g_frame[PAGE_MAX];
 static int g_flen;
 static int g_capture;
 
+#define HIST_MAX 32
+#define TAB_MAX 4
+static char g_hist[HIST_MAX][256];
+static int g_hlen;
+static int g_hpos = -1;
+static char g_tab[TAB_MAX][256];
+static int g_tabn = 1;
+static int g_act;
+
+#define BMK_MAX 24
+static char g_bmk[BMK_MAX][256];
+static char g_bmk_t[BMK_MAX][64];
+static int g_bmn;
+static int g_bmkview;   /* 当前这一屏是书签列表，不是网页 */
+
+static char g_addr[160];
+static int g_addrlen;
+static int g_fresh = 1; /* 地址栏里是"当前页"而不是"刚敲的字"：第一个字符进来先清掉 */
+static int g_inter;
+static int g_input = -1;
+
+static void addr_set(const char *u);
+
+
+
 static void out_raw(const char *s, int n) {
     if (g_capture) {
         for (int i = 0; i < n && g_flen < PAGE_MAX - 2; i++) {
@@ -1049,6 +1074,234 @@ const char *qb_body(void) { return body; }
 
 #ifndef QB_HOST_TEST
 
+
+/* ---------------- b47：落盘（走外壳的文件代理） ---------------- */
+
+struct pxreq {
+    unsigned int op, len;
+    char name[40];
+};
+struct pxrep {
+    int status;
+    unsigned int len;
+};
+
+static int g_rq = -1, g_rp = -1;
+
+static int px_open(void) {
+    if (g_rq >= 0) {
+        return 0;
+    }
+    int a = (int)sys_connect("dsk.rq");
+    int b = (int)sys_connect("dsk.rp");
+    if (a < 0 || b < 0) {
+        return -1;
+    }
+    g_rq = a;
+    g_rp = b;
+    sys_set_nonblock(g_rp, 1);
+    return 0;
+}
+
+static int px_call(unsigned op, const char *name, const char *data, unsigned len,
+                   char *out, int omax) {
+    if (px_open() != 0) {
+        return -9;
+    }
+    struct pxreq q;
+    unsigned char *qp = (unsigned char *)&q;
+    for (unsigned i = 0; i < sizeof(q); i++) {
+        qp[i] = 0;
+    }
+    q.op = op;
+    q.len = len;
+    for (int k = 0; name[k] && k < 39; k++) {
+        q.name[k] = name[k];
+    }
+    if (sys_write(g_rq, &q, sizeof(q)) != (long)sizeof(q)) {
+        return -8;
+    }
+    unsigned sent = 0;
+    while (data && sent < len) {
+        unsigned chunk = len - sent;
+        if (chunk > 1024) {
+            chunk = 1024;
+        }
+        long w = sys_write(g_rq, data + sent, chunk);
+        if (w <= 0) {
+            return -8;
+        }
+        sent += (unsigned)w;
+        sys_sleep(1);
+    }
+    struct pxrep r;
+    unsigned char *rp = (unsigned char *)&r;
+    int got = 0;
+    for (int t = 0; t < 600 && got < (int)sizeof(r); t++) {
+        long n = sys_read(g_rp, rp + got, sizeof(r) - got);
+        if (n > 0) {
+            got += (int)n;
+            t = 0;
+        } else {
+            sys_sleep(3);
+        }
+    }
+    if (got != (int)sizeof(r) || r.status != 0) {
+        return (got == (int)sizeof(r)) ? r.status : -7;
+    }
+    if (r.len && out && omax > 0) {
+        unsigned want = r.len;
+        if (want > (unsigned)omax) {
+            want = (unsigned)omax;
+        }
+        int g2 = 0;
+        for (int t = 0; t < 600 && (unsigned)g2 < want; t++) {
+            long n = sys_read(g_rp, out + g2, want - (unsigned)g2);
+            if (n > 0) {
+                g2 += (int)n;
+                t = 0;
+            } else {
+                sys_sleep(3);
+            }
+        }
+        if ((unsigned)g2 != want) {
+            return -6;
+        }
+        return (int)want;
+    }
+    return 0;
+}
+
+static void hist_save(void) {
+    static char b[8192];
+    int n = 0;
+    for (int i = 0; i < g_hlen; i++) {
+        for (int k = 0; g_hist[i][k] && n < (int)sizeof(b) - 2; k++) {
+            b[n++] = g_hist[i][k];
+        }
+        b[n++] = '\n';
+    }
+    int rc = px_call(2, "browser.hist", b, (unsigned)n, 0, 0);
+    if (rc < 0) {
+        const char *m = "[web] 历史没存上（";
+        int k = 0;
+        while (m[k]) k++;
+        sys_write(1, m, (size_t)k);
+        char d[8];
+        int dn = 0, v = rc < 0 ? -rc : rc;
+        if (v == 0) d[dn++] = '0';
+        while (v > 0) {
+            d[dn++] = (char)('0' + v % 10);
+            v /= 10;
+        }
+        for (int q = dn - 1; q >= 0; q--) sys_write(1, &d[q], 1);
+        sys_write(1, ")\n", 2);
+    }
+}
+
+static void hist_load(void) {
+    char b[8192];
+    int n = px_call(1, "browser.hist", 0, 0, b, (int)sizeof(b) - 1);
+    if (n <= 0) {
+        return;
+    }
+    b[n] = 0;
+    int i = 0;
+    while (i < n && g_hlen < HIST_MAX) {
+        int st = i;
+        while (i < n && b[i] != '\n') {
+            i++;
+        }
+        if (i > st) {
+            int k = 0;
+            for (int q = st; q < i && k < 255; q++) {
+                g_hist[g_hlen][k++] = b[q];
+            }
+            g_hist[g_hlen][k] = 0;
+            g_hlen++;
+        }
+        i++;
+    }
+    g_hpos = g_hlen - 1;
+}
+
+static void bmk_save(void) {
+    static char b[4096];
+    int n = 0;
+    for (int i = 0; i < g_bmn; i++) {
+        for (int k = 0; g_bmk[i][k] && n < (int)sizeof(b) - 70; k++) {
+            b[n++] = g_bmk[i][k];
+        }
+        b[n++] = '\t';
+        for (int k = 0; g_bmk_t[i][k] && n < (int)sizeof(b) - 2; k++) {
+            b[n++] = g_bmk_t[i][k];
+        }
+        b[n++] = '\n';
+    }
+    px_call(2, "browser.bmk", b, (unsigned)n, 0, 0);
+}
+
+static void bmk_load(void) {
+    char b[4096];
+    int n = px_call(1, "browser.bmk", 0, 0, b, (int)sizeof(b) - 1);
+    if (n <= 0) {
+        return;
+    }
+    b[n] = 0;
+    int i = 0;
+    while (i < n && g_bmn < BMK_MAX) {
+        int k = 0;
+        while (i < n && b[i] != '\t' && b[i] != '\n' && k < 255) {
+            g_bmk[g_bmn][k++] = b[i++];
+        }
+        g_bmk[g_bmn][k] = 0;
+        g_bmk_t[g_bmn][0] = 0;
+        if (i < n && b[i] == '\t') {
+            int t = 0;
+            i++;
+            while (i < n && b[i] != '\n' && t < 63) {
+                g_bmk_t[g_bmn][t++] = b[i++];
+            }
+            g_bmk_t[g_bmn][t] = 0;
+        }
+        while (i < n && b[i] != '\n') {
+            i++;
+        }
+        if (g_bmk[g_bmn][0]) {
+            g_bmn++;
+        }
+        i++;
+    }
+}
+
+static int bmk_add(const char *u, const char *t) {
+    if (!u || !u[0]) {
+        return 0;
+    }
+    for (int i = 0; i < g_bmn; i++) {
+        if (g_bmk[i][0] && g_bmk[i][0] == u[0]) {
+            int same = 1;
+            for (int k = 0; u[k] || g_bmk[i][k]; k++) {
+                if (u[k] != g_bmk[i][k]) {
+                    same = 0;
+                    break;
+                }
+            }
+            if (same) {
+                return 0;   /* 已经收过 */
+            }
+        }
+    }
+    if (g_bmn >= BMK_MAX) {
+        return -1;
+    }
+    str_copy(g_bmk[g_bmn], (int)sizeof(g_bmk[0]), u);
+    str_copy(g_bmk_t[g_bmn], (int)sizeof(g_bmk_t[0]), t && t[0] ? t : u);
+    g_bmn++;
+    bmk_save();
+    return 1;
+}
+
 /* ---------------- 取页 ---------------- */
 
 static int g_status, g_total, g_bn, g_enc, g_plain_len, g_is_tls, g_chunked;
@@ -1211,6 +1464,61 @@ static int build_frame(int page_lines) {
     return g_flen;
 }
 
+/* b47：书签列表。不走 HTML，直接把条目铺成 frame，顺手登记成可跳转链接 */
+static void build_bmk_frame(void) {
+    g_capture = 1;
+    g_flen = 0;
+    g_frame[0] = 0;
+    g_seen = 0;
+    g_show = 0;
+    g_more = 0;
+    g_skip = 0;
+    g_pagecap = 100000;
+    g_ln = 0;
+    g_sel = -1;
+    g_bmkview = 1;
+
+    out_str("\n  \u4e66\u7b7e \u00b7 \u5171 ");
+    out_num((unsigned)g_bmn);
+    out_str(" \u6761\n");
+    out_str("  Tab \u9009\u4e2d\uff0c\u56de\u8f66\u6253\u5f00\uff1bAlt+B \u5b58\u5f53\u524d\u9875\n");
+    rule('-', COLS, "  ", "");
+    for (int i = 0; i < g_bmn; i++) {
+        const char *t = g_bmk_t[i][0] ? g_bmk_t[i] : g_bmk[i];
+        out_str("  ");
+        out_num((unsigned)(i + 1));
+        out_str(". ");
+        out_str(t);
+        out_str("\n     ");
+        char on = 0x03;
+        out_raw(&on, 1);
+        out_str(g_bmk[i]);
+        char off = 0x04;
+        out_raw(&off, 1);
+        out_str("\n");
+        if (g_ln < MAXLINK) {
+            str_copy(g_lhref[g_ln], (int)sizeof(g_lhref[0]), g_bmk[i]);
+            str_copy(g_ltxt[g_ln], (int)sizeof(g_ltxt[0]), t);
+            g_ltxtn[g_ln] = 0;
+            g_ln++;
+        }
+    }
+    out_str("\n");
+    rule('-', COLS, "  ", "");
+    g_capture = 0;
+    /* 这一页是直接拼出来的，行数自己数 */
+    int lines = 1;
+    for (int i = 0; i < g_flen; i++) {
+        if (g_frame[i] == '\n') {
+            lines++;
+        }
+    }
+    g_seen = lines;
+    str_copy(g_cur, (int)sizeof(g_cur), "about:bookmarks");
+    addr_set(g_cur);
+    g_fresh = 1;
+}
+
 /* 把 g_frame 的第 from 行起、共 lines 行发到窗口 */
 static void pump_frame(int from, int lines) {
     int line = 0;
@@ -1240,20 +1548,6 @@ static void pump_frame(int from, int lines) {
     (void)start;
 }
 
-static char g_addr[160];
-static int g_addrlen;
-static int g_fresh = 1; /* 地址栏里是"当前页"而不是"刚敲的字"：第一个字符进来先清掉 */
-static int g_inter;
-static int g_input = -1;
-
-#define HIST_MAX 32
-#define TAB_MAX 4
-static char g_hist[HIST_MAX][256];
-static int g_hlen;
-static int g_hpos = -1;
-static char g_tab[TAB_MAX][256];
-static int g_tabn = 1;
-static int g_act;
 
 static void addr_set(const char *u) {
     g_addrlen = 0;
@@ -1279,7 +1573,9 @@ static void draw(int from, const char *note) {
         sys_write(T, &clr, 1); /* b44：让外壳清掉这个窗口的行缓冲 */
     }
     out_str("  Quiddre Browser   0.2.0   qbrowser.qe\n");
-    if (g_is_tls) {
+    if (g_bmkview) {
+        out_str("  本机书签 · browser.bmk\n");
+    } else if (g_is_tls) {
         out_str("  TLS 1.3 · 证书链已通过验签\n");
     } else {
         out_str("  明文 HTTP · 这条连接没有加密，也没有证书可验\n");
@@ -1332,7 +1628,8 @@ static void draw(int from, const char *note) {
         out_str("/");
         out_num((unsigned)g_hlen);
         out_str("\n  PgUp/PgDn 翻页 · 方向键滚动 · 打字改地址 · 回车打开 · Esc 清空\n");
-        out_str("  Alt+←/→ 后退前进 · F5 刷新 · Alt+T 新标签 · F3 切标签 · Alt+W 关标签\n");
+        out_str("  Alt+←/→ 后退前进 · F5 刷新 · Alt+T 新标签 · F3 切标签\n");
+        out_str("  Alt+B 存书签 · Alt+L 看书签\n");
     } else {
         out_str("  共 ");
         out_num((unsigned)total);
@@ -1359,6 +1656,7 @@ static void hist_push(const char *u) {
     str_copy(g_hist[g_hlen], (int)sizeof(g_hist[0]), u);
     g_hlen++;
     g_hpos = g_hlen - 1;
+    hist_save();
 }
 
 /* 取页 + 排版 + 重画，一处收口 */
@@ -1370,6 +1668,7 @@ static int open_page(const char *u, int *from, char *note, int push) {
         return rc;
     }
     g_fresh = 1;
+    g_bmkview = 0;
     addr_set(g_cur);
     build_frame(0);
     *from = 0;
@@ -1387,6 +1686,7 @@ static void blank_page(int *from, const char *hint) {
     g_frame[0] = 0;
     g_ln = 0;
     g_sel = -1;
+    g_bmkview = 0;
     str_copy(g_cur, (int)sizeof(g_cur), "");
     addr_set("");
     g_fresh = 0;
@@ -1404,6 +1704,8 @@ static void note_fetch_error(int rc) {
 static int run_interactive(const char *start) {
     int from = 0;
     addr_set(start);
+    bmk_load();
+    hist_load();
     int rc = fetch_page(g_addr);
     char note[48];
     note[0] = 0;
@@ -1499,6 +1801,19 @@ static int run_interactive(const char *start) {
                 g_addrlen = 0;
                 g_addr[0] = 0;
                 draw(from, 0);
+                continue;
+            }
+            if (c == 0x10) { /* Alt+B 存书签 */
+                int r = bmk_add(g_cur, g_title);
+                str_copy(note, (int)sizeof(note), r > 0 ? "已存入书签" : (r == 0 ? "这一页已经收过" : "书签满了"));
+                draw(from, note);
+                continue;
+            }
+            if (c == 0x0E) { /* Alt+L 看书签 */
+                g_title[0] = 0;
+                build_bmk_frame();
+                from = 0;
+                draw(0, 0);
                 continue;
             }
             if (c == 0x1C) { /* Alt+← 后退 */

@@ -94,8 +94,15 @@ int main(void) {
         if (!c) {
             continue;
         }
-        if (alt && (c == 't' || c == 'w')) {
-            char k = (c == 't') ? 0x0B : 0x0F;
+        if (alt && (c == 't' || c == 'w' || c == 'b' || c == 'l')) {
+            char k = 0x0B;
+            if (c == 'w') {
+                k = 0x0F;
+            } else if (c == 'b') {
+                k = 0x10;
+            } else if (c == 'l') {
+                k = 0x0E;
+            }
             sys_write(p[1], &k, 1);
             continue;
         }

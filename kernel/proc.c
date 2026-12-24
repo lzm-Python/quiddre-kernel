@@ -1052,6 +1052,27 @@ void syscall_dispatch(struct regs *r) {
         r->rax = err < 0 ? (uint64_t)-14 : (uint64_t)sizeof(*a);
         return;
     }
+    case 59: { /* edid_info(uva)：显示器身份（数字 + 名字 + 厂商） */
+        uint64_t pml4 = sched_cr3(sched_current());
+        const struct edid_info *e = edid_get();
+        struct { int d[10]; char name[16]; char vendor[4]; } o;
+        o.d[0] = e->valid;
+        o.d[1] = e->phys_w_mm;
+        o.d[2] = e->phys_h_mm;
+        o.d[3] = e->native_w;
+        o.d[4] = e->native_h;
+        o.d[5] = e->refresh;
+        o.d[6] = e->year;
+        o.d[7] = e->week;
+        o.d[8] = e->product;
+        o.d[9] = e->hmax_khz;
+        for (int i = 0; i < 16; i++) o.name[i] = 0;
+        for (int i = 0; i < 13 && e->name[i]; i++) o.name[i] = e->name[i];
+        for (int i = 0; i < 4; i++) o.vendor[i] = e->vendor[i];
+        int err = vmm_copy_to_user(pml4, r->rdi, &o, (uint32_t)sizeof(o));
+        r->rax = err < 0 ? (uint64_t)-14 : 0;
+        return;
+    }
     case 53: { /* disp_info(uva)：屏幕尺寸 / 是否硬件加速 / 显存大小 */
         uint64_t pml4 = sched_cr3(sched_current());
         struct { int w, h, pitch_px, hw, vram_mb, ext; } di;

@@ -77,6 +77,7 @@ long sys_disp_flush(int x, int y, int w, int h) {
     return sc6(56, (long)q, 0, 0);
 }
 long sys_tasks(char *buf, int max) { return sc6(22, (long)buf, max, 0); }
+long sys_edid_info(void *info) { return sc6(59, (long)info, 0, 0); }
 long sys_readdir(char *buf, int max) { return sc6(43, (long)buf, (long)max, 0); }
 long sys_spawn_image(const void *img, unsigned len, const char *args) { return sc6(23, (long)img, len, (long)args); }
 long sys_blob(const char *name, void *buf, unsigned max) { return sc6(44, (long)name, (long)buf, (long)max); }
