@@ -31,6 +31,9 @@ UCFLAGS := --target=x86_64-elf -std=gnu11 -ffreestanding \
 UCDIR    := build/uc
 UC_OBJS  := $(UCDIR)/crt0.o $(UCDIR)/libc.o
 UC_PROGS := fsw ipc ipc-child kbtest block kbdsvc kbcli moused mousecli fsd paint hi wm fut thr kshell dsk demo qbrowser
+# b115：程序必须跟着头文件一起重编。之前只盯 .c，改了字库/接口的头文件后
+# 老二进制一直留在包里，历史调试打印就是这么混进真机镜像的。
+UC_HDRS  := $(wildcard boot/usr/c/*.h)
 UC_QES   := $(patsubst %,$(UCDIR)/%.qe,$(UC_PROGS))
 
 # 第十七批：所有程序都内嵌进内核，sys_spawn 只按名字查内存表，不再碰盘
@@ -47,7 +50,7 @@ $(UCDIR)/libc.o: boot/usr/c/libc.c boot/usr/c/libc.h
 	@mkdir -p $(UCDIR)
 	$(CC) $(UCFLAGS) -c -o $@ $<
 
-$(UCDIR)/%.o: boot/usr/c/%.c boot/usr/c/libc.h
+$(UCDIR)/%.o: boot/usr/c/%.c boot/usr/c/libc.h $(UC_HDRS)
 	@mkdir -p $(UCDIR)
 	$(CC) $(UCFLAGS) -c -o $@ $<
 
