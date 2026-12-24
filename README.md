@@ -365,6 +365,19 @@ APIC/IOAPIC 接管中断（8259 退回备用）、内核堆自旋锁、dmesg 环
 - `tools/test_qbrowser.c`：加 URL 拼接 6 例与解压 4 例（含截断用例）。
 详见 `docs/QK-0.2-第二十六批.md`。
 
+## 第二十七批：窗口输入通道（键、鼠标、滚轮）
+
+- `boot/usr/c/kbdsvc.c`：补 PgUp 0x19 / PgDn 0x1A。
+- `kernel/mouse.c`：IntelliMouse 协商（200/100/80 采样率 + id 探测），id=0x03 才走 4 字节包；`mouse_wheel()` 取滚轮增量。
+- `kernel/proc.c`：58 号系统调用 `mouse_info()`（bit0 滚轮可用）；修管道零长度写被误判
+  "缓冲满"导致进程永久挂起的老 bug。
+- `boot/usr/c/moused.c`：按滚轮可用决定 3/4 字节包，滚轮写成 `{3, -z, x, y}` 进 mouse 服务。
+- `boot/usr/c/dsk.c`：窗口新增 `in`（送输入的写端），`app_launch` 后连 `<svc>.in`；
+  焦点判定、客户区命中测试、键盘整键转发、滚轮与左右键转发；`term_feed` 支持 0x0C 清屏。
+- `boot/usr/c/qbrowser.c`：改交互式——抓帧排版 + 整帧重画、地址栏编辑、回车取页、
+  PgUp/PgDn 翻页、方向键与滚轮滚动；地址栏首个字符清掉"当前页地址"。
+详见 `docs/QK-0.2-第二十七批.md`。
+
 ## 版权
 
 © 2026 Quiddre (LZM). All Rights Reserved. 30 年不闭源。

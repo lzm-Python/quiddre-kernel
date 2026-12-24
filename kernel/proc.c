@@ -315,7 +315,9 @@ void syscall_dispatch(struct regs *r) {
             if (rc == 0) {
                 rc = kfile_write((int)r->rdi, tmp, (uint32_t)len);
             }
-            if (is_pipe && rc == 0) {
+            /* 长度 0 的写不该睡：pipe_write 对 0 字节也返回 0，
+               以前这里一律当成"缓冲满"去睡，结果空行写入把进程永久挂住。 */
+            if (is_pipe && rc == 0 && len > 0) {
                 /* 缓冲满了：等读端腾出空间 */
                 kfree(tmp);
                 block_retry(r, (uint64_t)kfile_pipe((int)r->rdi));

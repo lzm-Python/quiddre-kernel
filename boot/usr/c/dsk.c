@@ -5401,17 +5401,11 @@ int main(void) {
 
     render();
     int dirty = 1;
-    /* TEMP-B44 自检：起一个浏览器窗口，验证键盘能不能进去（验完删） */
-    {
-        long t = app_launch(WIN_APP2, "qbrowser.qe", "Quiddre 浏览器");
-        (void)t;
-    }
     int rec[4];
     unsigned long last_clock = 0;
 
     while (!g_quit) {
         int changed = 0;
-
         /* 子进程收尸 */
         for (int r = 0; r < 4; r++) {
             int ec = 0;
@@ -5448,6 +5442,12 @@ int main(void) {
         }
 
         /* 应用窗口的输出 */
+        {
+            static int ticks;
+            if (++ticks % 200 == 0) {
+                printf("[dsk] tick %d el?\n", ticks);
+            }
+        }
         for (int wi = WIN_APP1; wi <= WIN_APP2; wi++) {
             if (!wins[wi].shown || wins[wi].tty < 0) {
                 continue;
@@ -5463,6 +5463,7 @@ int main(void) {
                 term_feed(ab, n);
                 CB = save;
                 changed = 1;
+                printf("[dsk] app%d <- %d bytes\n", wi, n);
             }
         }
 

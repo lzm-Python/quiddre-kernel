@@ -17,6 +17,7 @@
 #define PAGE_MAX 65536
 #define COLS 72
 
+
 static int T = -1;          /* 应用窗口的控制台服务 */
 static char g_svc[10] = "tty";
 static char page[PAGE_MAX];   /* 原始响应，头 + 正文 */
@@ -883,7 +884,9 @@ static void pump_frame(int from, int lines) {
         while (g_frame[i] && g_frame[i] != '\n') {
             i++;
         }
-        sys_write(T, g_frame + a, (size_t)(i - a));
+        if (i > a) {
+            sys_write(T, g_frame + a, (size_t)(i - a));
+        }
         out_raw("\n", 1);
         shown++;
         if (g_frame[i] == '\n') {
@@ -895,6 +898,7 @@ static void pump_frame(int from, int lines) {
 
 static char g_addr[160];
 static int g_addrlen;
+static int g_fresh = 1; /* 地址栏里是"当前页"而不是"刚敲的字"：第一个字符进来先清掉 */
 static int g_inter;
 static int g_input = -1;
 
@@ -1036,15 +1040,12 @@ static int run_interactive(const char *start) {
                     v[q] = 0;
                     str_copy(u, (int)sizeof(u), v);
                 }
-                out_str("[web] 回车 → ");
-                out_str(u);
-                out_str("\n");
-                flush_line();
                 int rc2 = fetch_page(u);
                 if (rc2 < 0) {
                     str_copy(note, (int)sizeof(note), "取页失败，地址改一改");
                     draw(from, note);
                 } else {
+                    g_fresh = 1;
                     build_frame(0);
                     from = 0;
                     draw(0, 0);
@@ -1052,6 +1053,7 @@ static int run_interactive(const char *start) {
                 continue;
             }
             if (c == 0x08 || c == 0x7F) {
+                g_fresh = 0;
                 if (g_addrlen > 0) {
                     g_addrlen--;
                     while (g_addrlen > 0 && ((unsigned char)g_addr[g_addrlen] & 0xC0) == 0x80) {
@@ -1069,16 +1071,12 @@ static int run_interactive(const char *start) {
                 continue;
             }
             if (c == 0x19) { /* PgUp */
-                out_str("[web] PgUp\n");
-                flush_line();
                 from -= 16;
                 if (from < 0) from = 0;
                 draw(from, 0);
                 continue;
             }
             if (c == 0x1A) { /* PgDn */
-                out_str("[web] PgDn\n");
-                flush_line();
                 from += 16;
                 draw(from, 0);
                 continue;
@@ -1095,6 +1093,11 @@ static int run_interactive(const char *start) {
                 continue;
             }
             if (c >= 32 && c < 127) {
+                if (g_fresh) {
+                    g_addrlen = 0;
+                    g_addr[0] = 0;
+                    g_fresh = 0;
+                }
                 if (g_addrlen < 150) {
                     g_addr[g_addrlen++] = c;
                     g_addr[g_addrlen] = 0;
@@ -1175,10 +1178,17 @@ int main(void) {
     if (T < 0) {
         return 1;
     }
+    if (g_inter) {
+        const char *m = "[web] 窗口已连上，等键\n";
+        int k = 0;
+        while (m[k]) k++;
+        sys_write(1, m, (size_t)k);
+    }
 
     if (!url[0]) {
         str_copy(url, (int)sizeof(url), "https://example.com/");
     }
+    g_fresh = 1;
 
     if (g_inter) {
         return run_interactive(url);

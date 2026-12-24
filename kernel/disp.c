@@ -38,6 +38,9 @@ enum {
 };
 
 #define SVGA_ID_2 0x90000002u
+
+/* 1 = 真接管显存；0 = 只探测 FIFO 通不通，探完关掉 SVGA 回 VBE（不黑屏） */
+#define DISP_TAKEOVER 1
 #define SVGA_CAP_RECT_COPY 0x00000002u
 #define SVGA_FIFO_MAP_MAX (1024u * 1024u)
 
@@ -64,9 +67,9 @@ static int fifo_room(uint32_t words) {
         return 0;
     }
     uint32_t stop = g_fifo[SVGA_FIFO_STOP];
-    uint32_t max = g_fifo[SVGA_FIFO_MAX];
+    uint32_t max = g_fifo_len;
     uint32_t min = g_fifo[SVGA_FIFO_MIN];
-    uint32_t need = words * 4;
+    uint32_t need = words * 4 + 8;
     if (g_next >= stop) {
         return (g_next - stop) >= need;
     }
@@ -88,7 +91,7 @@ static void fifo_sync(void) {
 static void fifo_put(uint32_t v) {
     g_fifo[g_next / 4] = v;
     g_next += 4;
-    if (g_next >= g_fifo[SVGA_FIFO_MAX]) {
+    if (g_next + 4 >= g_fifo_len) {
         g_next = g_fifo[SVGA_FIFO_MIN];
     }
 }
@@ -104,16 +107,22 @@ int disp_hw(void) {
 }
 
 int disp_init(void) {
-    uint32_t w = 0, h = 0;
+    /*
+     * 顺序按 VMware 官方驱动来：先把 SVGA 打开，再读帧缓冲和 FIFO 的地址。
+     * 打开之前读到的 FIFO 地址可能是上一次会话留下的，映射过去命令全丢——
+     * b60 的黑屏就是这么来的。
+     *
+     * 这一版是"探针模式"：打开 -> 配 FIFO -> 发一条 UPDATE -> 看宿主有没有
+     * 消费命令（STOP 指针前进了多少、BUSY 有没有落）-> 立刻关掉 SVGA 回 VBE。
+     * 目的是拿到事实，不是拿显示：所以屏幕最多闪一下，不会留下黑屏。
+     */
     uint32_t *px = 0;
-    /* 当前画布尺寸（limine 给的 VBE 模式） */
     uint64_t cw = 0, ch = 0, cp = 0;
     fb_get_screen(&px, &cw, &ch, &cp);
     if (cw == 0 || ch == 0) {
         return 0;
     }
 
-    /* 找 15AD:0405 */
     struct pci_dev d;
     int found = 0;
     for (int bus = 0; bus < 256 && !found; bus++) {
@@ -141,7 +150,6 @@ int disp_init(void) {
         return 0;
     }
 
-    /* 打开 I/O + 内存 + 总线主控 */
     uint32_t cmd = pci_cfg_read(d.bus, d.slot, d.func, 4);
     pci_cfg_write(d.bus, d.slot, d.func, 4, cmd | 0x7);
 
@@ -161,9 +169,7 @@ int disp_init(void) {
         maxw = (uint32_t)cw;
         maxh = (uint32_t)ch;
     }
-    /* 不改分辨率：就沿用开机时的尺寸，少一次宿主窗口抖动 */
-    w = (uint32_t)cw;
-    h = (uint32_t)ch;
+    uint32_t w = (uint32_t)cw, h = (uint32_t)ch;
     if (w > maxw) w = maxw;
     if (h > maxh) h = maxh;
 
@@ -171,59 +177,90 @@ int disp_init(void) {
     svga_w(SVGA_REG_HEIGHT, h);
     svga_w(SVGA_REG_BPP, 32);
 
-    /* FIFO 位置与大小 */
+    /* 先开门，之后读到的地址才是这一轮的 */
+    svga_w(SVGA_REG_ENABLE, 1);
+
+    uint32_t fbstart = svga_r(SVGA_REG_FB_START);
+    uint32_t fboff = svga_r(SVGA_REG_FB_OFFSET);
+    uint32_t bpl = svga_r(SVGA_REG_BYTES_PER_LINE);
+    uint32_t realw = svga_r(SVGA_REG_WIDTH);
+    uint32_t realh = svga_r(SVGA_REG_HEIGHT);
     uint32_t fstart = svga_r(SVGA_REG_FIFO_START);
     uint32_t fsize = svga_r(SVGA_REG_FIFO_SIZE);
     uint32_t mregs = svga_r(SVGA_REG_MEM_REGS);
-    if (mregs == 0 || mregs > 512) {
-        mregs = 30;
-    }
-    if (fsize > SVGA_FIFO_MAP_MAX) {
-        fsize = SVGA_FIFO_MAP_MAX;
-    }
-    if (fstart && fsize > 4096) {
-        uint64_t va = vmm_map_mmio((uint64_t)fstart, fsize);
+    g_caps = svga_r(SVGA_REG_CAPABILITIES);
+    kprintf("[disp] probe fb=%p off=%x bpl=%d %dx%d fifo=%p size=%x mregs=%d caps=%x\n",
+            (void *)fbstart, (int)fboff, (int)bpl, (int)realw, (int)realh,
+            (void *)fstart, (int)fsize, (int)mregs, (int)g_caps);
+
+    int ok = 0;
+    uint32_t stop0 = 0, stop1 = 0, done = 0, busy = 0;
+    if (fstart && fsize > 8192) {
+        uint32_t min = mregs * 4;
+        if (min < 1172) {
+            min = 1172;
+        }
+        uint32_t map_len = fsize;
+        if (map_len > SVGA_FIFO_MAP_MAX) {
+            map_len = SVGA_FIFO_MAP_MAX;
+        }
+        uint64_t va = vmm_map_mmio((uint64_t)fstart, map_len);
         if (va) {
             g_fifo = (volatile uint32_t *)va;
-            g_fifo_len = fsize;
-            uint32_t min = mregs * 4;
+            g_fifo_len = map_len;
             g_fifo[SVGA_FIFO_MIN] = min;
             g_fifo[SVGA_FIFO_MAX] = fsize;
             g_fifo[SVGA_FIFO_NEXT] = min;
             g_fifo[SVGA_FIFO_STOP] = min;
             g_next = min;
             svga_w(SVGA_REG_CONFIG_DONE, 1);
+            done = svga_r(SVGA_REG_CONFIG_DONE);
+            stop0 = g_fifo[SVGA_FIFO_STOP];
+
+            /* 发一条全屏 UPDATE，看宿主认不认 */
+            fifo_put(SVGA_CMD_UPDATE);
+            fifo_put(0);
+            fifo_put(0);
+            fifo_put(w);
+            fifo_put(h);
+            fifo_commit();
+            svga_w(SVGA_REG_SYNC, 1);
+            for (int i = 0; i < 300000; i++) {
+                if (svga_r(SVGA_REG_BUSY) == 0) {
+                    break;
+                }
+            }
+            stop1 = g_fifo[SVGA_FIFO_STOP];
+            busy = svga_r(SVGA_REG_BUSY);
+            if (stop1 != stop0 && busy == 0) {
+                ok = 1;
+            }
         }
     }
+    kprintf("[disp] fifo probe: done=%d stop %x->%x busy=%d ok=%d\n",
+            (int)done, (int)stop0, (int)stop1, (int)busy, ok);
 
-    svga_w(SVGA_REG_ENABLE, 1);
-    g_caps = svga_r(SVGA_REG_CAPABILITIES);
-    uint32_t fbstart = svga_r(SVGA_REG_FB_START);
-    uint32_t fboff = svga_r(SVGA_REG_FB_OFFSET);
-    uint32_t bpl = svga_r(SVGA_REG_BYTES_PER_LINE);
-    if (bpl == 0) {
-        bpl = w * 4;
+#if DISP_TAKEOVER
+    if (ok && fbstart) {
+        if (bpl == 0) bpl = w * 4;
+        if (fb_override((uint64_t)fbstart + fboff, w, h, bpl) == 0) {
+            g_hw = 1;
+            kprintf("[disp] SVGA II takeover %dx%d bpl=%d fb=%p\n", (int)w, (int)h, (int)bpl,
+                    (void *)fbstart);
+            disp_fill(0, 0, (int)w, (int)h, 0x000A101E);
+            disp_flush(0, 0, (int)w, (int)h);
+            fifo_sync();
+            return 1;
+        }
+        kprintf("[disp] fb_override failed, reverting to VBE\n");
     }
-    uint32_t realw = svga_r(SVGA_REG_WIDTH);
-    uint32_t realh = svga_r(SVGA_REG_HEIGHT);
-    if (realw) w = realw;
-    if (realh) h = realh;
-
-    if (!fbstart) {
-        kprintf("[disp] SVGA enabled but FB_START=0, keeping boot framebuffer\n");
-        return 0;
-    }
-    if (fb_override((uint64_t)fbstart + fboff, w, h, bpl) != 0) {
-        kprintf("[disp] fb_override rejected %dx%d bpl=%d\n", (int)w, (int)h, (int)bpl);
-        return 0;
-    }
-    g_hw = 1;
-    kprintf("[disp] SVGA II on %x:%x.%x %dx%d bpl=%d fb=%p fifo=%p caps=%x\n",
-            d.bus, d.slot, d.func, (int)w, (int)h, (int)bpl, (void *)fbstart, (void *)g_fifo,
-            (int)g_caps);
-    disp_fill(0, 0, (int)w, (int)h, 0x000A101E);
-    disp_flush(0, 0, (int)w, (int)h);
-    return 1;
+#endif
+    /* 探针模式 / 探针失败：关掉 SVGA，让宿主回到 VBE 合成 */
+    svga_w(SVGA_REG_ENABLE, 0);
+    g_fifo = 0;
+    g_hw = 0;
+    kprintf("[disp] back on boot framebuffer %dx%d\n", (int)cw, (int)ch);
+    return 0;
 }
 
 /* 没有硬件就自己写内存——反正那块内存就是屏幕 */
