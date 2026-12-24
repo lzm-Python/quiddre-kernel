@@ -1197,6 +1197,9 @@ static void hist_save(void) {
         }
         b[n++] = '\n';
     }
+    if (n == 0) {
+        b[n++] = '\n';   /* 空历史也留一个空行：0 字节的文件 fsd 写不成 */
+    }
     int rc = px_call_wait(QK_PROX_WRITE, "browser.hist", b, (unsigned)n, 0, 0);
     if (rc < 0) {
         const char *m = "[web] 历史没存上（";
@@ -1253,6 +1256,9 @@ static void bmk_save(void) {
             b[n++] = g_bmk_t[i][k];
         }
         b[n++] = '\n';
+    }
+    if (n == 0) {
+        b[n++] = '\n';   /* 一条不剩也要留个空行，0 字节文件 fsd 写不成 */
     }
     px_call_wait(QK_PROX_WRITE, "browser.bmk", b, (unsigned)n, 0, 0);
 }
@@ -1314,6 +1320,46 @@ static int bmk_add(const char *u, const char *t) {
     str_copy(g_bmk[g_bmn], (int)sizeof(g_bmk[0]), u);
     str_copy(g_bmk_t[g_bmn], (int)sizeof(g_bmk_t[0]), t && t[0] ? t : u);
     g_bmn++;
+    bmk_save();
+    return 1;
+}
+
+/* b49：删书签。按地址删（普通页用）和按序号删（书签列表页用），
+ * 删完立刻落盘，不留"改了没存"的窗口。 */
+static int bmk_drop(int i);
+
+static int bmk_remove(const char *u) {
+    if (!u || !u[0]) {
+        return 0;
+    }
+    for (int i = 0; i < g_bmn; i++) {
+        int same = 1;
+        for (int k = 0; u[k] || g_bmk[i][k]; k++) {
+            if (u[k] != g_bmk[i][k]) {
+                same = 0;
+                break;
+            }
+        }
+        if (same) {
+            return bmk_drop(i);
+        }
+    }
+    return 0;
+}
+
+static int bmk_drop(int i) {
+    if (i < 0 || i >= g_bmn) {
+        return 0;
+    }
+    for (int k = i; k + 1 < g_bmn; k++) {
+        str_copy(g_bmk[k], (int)sizeof(g_bmk[0]), g_bmk[k + 1]);
+        str_copy(g_bmk_t[k], (int)sizeof(g_bmk_t[0]), g_bmk_t[k + 1]);
+    }
+    g_bmn--;
+    if (g_bmn >= 0) {
+        g_bmk[g_bmn][0] = 0;
+        g_bmk_t[g_bmn][0] = 0;
+    }
     bmk_save();
     return 1;
 }
@@ -1498,7 +1544,7 @@ static void build_bmk_frame(void) {
     out_str("\n  \u4e66\u7b7e \u00b7 \u5171 ");
     out_num((unsigned)g_bmn);
     out_str(" \u6761\n");
-    out_str("  Tab \u9009\u4e2d\uff0c\u56de\u8f66\u6253\u5f00\uff1bAlt+B \u5b58\u5f53\u524d\u9875\n");
+    out_str("  Tab \u9009\u4e2d\uff0c\u56de\u8f66\u6253\u5f00\uff1bAlt+B \u5b58\u5f53\u524d\u9875\uff1bAlt+D \u5220\u9009\u4e2d\u6761\n");
     rule('-', COLS, "  ", "");
     for (int i = 0; i < g_bmn; i++) {
         const char *t = g_bmk_t[i][0] ? g_bmk_t[i] : g_bmk[i];
@@ -1646,7 +1692,7 @@ static void draw(int from, const char *note) {
         out_num((unsigned)g_hlen);
         out_str("\n  PgUp/PgDn 翻页 · 方向键滚动 · 打字改地址 · 回车打开 · Esc 清空\n");
         out_str("  Alt+←/→ 后退前进 · F5 刷新 · Alt+T 新标签 · F3 切标签\n");
-        out_str("  Alt+B 存书签 · Alt+L 看书签\n");
+        out_str("  Alt+B 存书签 · Alt+L 看书签 · Alt+D 删 · Alt+H 清历史\n");
     } else {
         out_str("  共 ");
         out_num((unsigned)total);
@@ -1831,6 +1877,34 @@ static int run_interactive(const char *start) {
                 build_bmk_frame();
                 from = 0;
                 draw(0, 0);
+                continue;
+            }
+            if (c == 0x04) { /* Alt+D 删书签 */
+                if (g_bmkview) {
+                    if (g_sel < 0) {
+                        str_copy(note, (int)sizeof(note), "先 Tab 选中一条再删");
+                        draw(from, note);
+                    } else {
+                        int r = bmk_drop(g_sel);
+                        g_sel = -1;
+                        build_bmk_frame();
+                        from = 0;
+                        str_copy(note, (int)sizeof(note), r > 0 ? "已删掉这一条" : "没删成");
+                        draw(0, note);
+                    }
+                } else {
+                    int r = bmk_remove(g_cur);
+                    str_copy(note, (int)sizeof(note), r > 0 ? "已从书签里删掉当前页" : "当前页不在书签里");
+                    draw(from, note);
+                }
+                continue;
+            }
+            if (c == 0x05) { /* Alt+H 清空历史 */
+                g_hlen = 0;
+                g_hpos = 0;
+                hist_save();
+                str_copy(note, (int)sizeof(note), "历史已清空（browser.hist 已重写）");
+                draw(from, note);
                 continue;
             }
             if (c == 0x1C) { /* Alt+← 后退 */

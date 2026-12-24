@@ -429,6 +429,15 @@ APIC/IOAPIC 接管中断（8259 退回备用）、内核堆自旋锁、dmesg 环
   取页正常、`历史没存上` 不再出现，盘上 `browser.hist` / `browser.bmk` 条目仍在。
 详见 `docs/QK-0.2-第三十一批.md`。
 
+## 第三十二批：删书签、清历史
+
+- `boot/usr/c/kbdsvc.c`：Alt+D 发 `0x04`、Alt+H 发 `0x05`（低区码最后的干净空位）。
+- `boot/usr/c/qbrowser.c`：`bmk_drop()/bmk_remove()`——列表页删 Tab 选中那条、
+  普通页按地址删当前页，删完立即落盘；`Alt+H` 清空历史并重写 `browser.hist`。
+- 空表也写：`hist_save()/bmk_save()` 在长度为 0 时补一个空行，避开 fsd 对
+  0 字节写不落地的问题；`hist_load()` 本来就不计空行，行为不变。
+详见 `docs/QK-0.2-第三十二批.md`。
+
 ## 版权
 
 © 2026 Quiddre (LZM). All Rights Reserved. 30 年不闭源。

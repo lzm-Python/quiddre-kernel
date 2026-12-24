@@ -41,7 +41,12 @@ struct screen_info {
 #define C_TITLE_B  0x172848u
 #define C_BAR      0x0C1424u
 
-static int W, H, PT, OF;
+static int W, H, PT, OF;   /* W/H = 逻辑尺寸：整块桌面都按它排 */
+static int PW, PH;         /* 物理屏尺寸：只给 blit 最后那一次放大用 */
+static int PSC = 100;      /* 界面缩放百分比：100 / 125 / 150 */
+
+static void apply_scale(void);
+static void set_scale(int s);
 static unsigned *base;
 static unsigned *cv;
 static int cx, cy;
@@ -102,13 +107,8 @@ static void fill_rect(int x, int y, int w, int h, unsigned c) {
         return;
     }
     unsigned cc = lc(c);
-    /* 大块交给显卡填（长方形填充是 SVGA 的原生命令），小块自己写更快——
-     * 一个 syscall 来回上微秒，几百个小圆角就吃光了 */
-    if (g_hw && (long)w * h >= 4096) {
-        if (sys_disp_fill(x, y, w, h, cc) == 0) {
-            return;
-        }
-    }
+    /* b116：不能再用硬件矩形填充。那条路直写物理显存，而这里画的是逻辑坐标，
+     * 缩放一开大块颜色就会落到错位置。全部写 cv，blit 时统一放大。 */
     for (int j = 0; j < h; j++) {
         unsigned *row = cv + (unsigned long)(y + j) * W;
         for (int i = 0; i < w; i++) {
@@ -2155,6 +2155,9 @@ static void cfg_save(void) {
     b[n++] = (char)('0' + (g_grid_on ? 1 : 0));
     b[n++] = ' ';
     b[n++] = (char)('0' + (g_light ? 1 : 0));
+    b[n++] = ' ';
+    b[n++] = (char)('0' + (PSC / 100));
+    b[n++] = (char)('0' + ((PSC / 10) % 10));
     b[n] = 0;
     int rc = fs_call2(QK_FS_CFG, b, 1, 0, (unsigned int)g_admin, 0, 0, 0);
     printf("[dsk] cfg save '%s' rc=%d\n", b, rc);
@@ -2194,8 +2197,61 @@ static void cfg_load(void) {
             g_light = lt;
         }
     }
+    if (*p == ' ') p++;
+    int sc = cfg_num(&p);
+    if (sc == 100 || sc == 125 || sc == 150) {
+        PSC = sc;
+    }
     g_grid_on = gd ? 1 : 0;
-    printf("[dsk] cfg loaded theme=%d grid=%d light=%d\n", g_theme, g_grid_on, g_light);
+    printf("[dsk] cfg loaded theme=%d grid=%d light=%d scale=%d\n", g_theme, g_grid_on, g_light, PSC);
+}
+
+/* b116：改缩放 = 重算逻辑尺寸 + 窗口按比例搬，不做重新布局。
+   物理屏不变，只是桌面可用的逻辑空间变小，元素相对就变大了。 */
+static void apply_scale(void) {
+    int ow = W, oh = H;
+    W = (PW * 100) / PSC;
+    H = (PH * 100) / PSC;
+    if (W < 640) {
+        W = 640;
+    }
+    if (H < 400) {
+        H = 400;
+    }
+    if (ow < 1 || oh < 1) {
+        return;
+    }
+    for (int i = 0; i < NWIN; i++) {
+        struct win *w = &wins[i];
+        w->x = w->x * W / ow;
+        w->y = w->y * H / oh;
+        w->w = w->w * W / ow;
+        w->h = w->h * H / oh;
+        if (w->w < 260) {
+            w->w = 260;
+        }
+        if (w->h < 170) {
+            w->h = 170;
+        }
+        if (w->maxed) {
+            w->x = 0;
+            w->y = TB;
+            w->w = W;
+            w->h = H - TASKBAR - TB;
+        }
+    }
+    cx = cx * W / ow;
+    cy = cy * H / oh;
+}
+
+static void set_scale(int s) {
+    if (s == PSC) {
+        return;
+    }
+    PSC = s;
+    apply_scale();
+    printf("[dsk] scale=%d logical %dx%d\n", PSC, W, H);
+    cfg_save();
 }
 
 
@@ -4048,6 +4104,22 @@ static void draw_setting(struct win *w) {
     int cw = set_card_w(inner);
     int ch = 74;
 
+    /* b116：界面缩放在壁纸这行右边，三档胶囊，不占垂直空间 */
+    {
+        static const int scv[3] = {100, 125, 150};
+        static const char *scl[3] = {"100%", "125%", "150%"};
+        int bx = x0 + inner - 3 * 56 - 12 - 20;
+        draw_text(bx - 40, wy, "缩放", 0x7E93ACu);
+        for (int i = 0; i < 3; i++) {
+            int px = bx + i * 62;
+            int on = (PSC == scv[i]);
+            round_fill(px, wy - 5, 56, 24, 8, on ? 0x2E6FD0u : 0x1A2637u);
+            round_stroke(px, wy - 5, 56, 24, 8, on ? C_ACCENT : 0x3A4E66u, 1);
+            int tw = text_width(scl[i]);
+            draw_text(px + (56 - tw) / 2, wy + 1, scl[i], on ? 0xF2F8FFu : 0x9FB3C9u);
+        }
+    }
+
     /* 壁纸 */
     draw_text(x0, wy, "壁纸", 0x7E93ACu);
     for (int i = 0; i < THEME_N; i++) {
@@ -4184,6 +4256,20 @@ static void set_click(struct win *w, int x, int y) {
     int wy = w->y + 52;
     int cw = set_card_w(inner);
     int ch = 74;
+
+    {
+        static const int scv[3] = {100, 125, 150};
+        int bx = x0 + inner - 3 * 56 - 12 - 20;
+        if (y >= wy - 8 && y < wy + 22) {
+            for (int i = 0; i < 3; i++) {
+                int px = bx + i * 62;
+                if (x >= px && x < px + 56) {
+                    set_scale(scv[i]);
+                    return;
+                }
+            }
+        }
+    }
 
     for (int i = 0; i < THEME_N; i++) {
         int bx = x0 + (i % SET_COLS) * (cw + 10);
@@ -4995,28 +5081,39 @@ static void draw_cursor(void) {
 /* ---------------- 整屏 ---------------- */
 
 static void blit(void) {
-    static int once;
-    if (!once) {
-        once = 1;
-        printf("[dsk] blit base=%p pt=%d hw=%d\n", (void *)base, PT, g_hw);
-    }
-    for (int y = 0; y < H; y++) {
-        unsigned char *d = (unsigned char *)base + (unsigned long)y * PT * 4;
-        unsigned char *s = (unsigned char *)(cv + (unsigned long)y * W);
-        memcpy(d, s, (size_t)W * 4);
-    }
-    /* 自检：写完从显存读回来，跟画布首像素比，看这段映射到底通没通 */
-    {
-        static int once2;
-        if (!once2) {
-            once2 = 1;
-            printf("[dsk] blit check cv0=%x base0=%x mid=%x\n",
-                   (unsigned)cv[0], (unsigned)base[0], (unsigned)base[(H / 2) * PT]);
+    /* b116：把逻辑画布搬上物理屏。
+       100% 就是整行 memcpy；开了缩放才走最近邻放大，列索引先算一遍，内层只查表。 */
+    if (PSC == 100 || W == PW) {
+        for (int y = 0; y < PH; y++) {
+            int sy = y < H ? y : H - 1;
+            unsigned char *d = (unsigned char *)base + (unsigned long)y * PT * 4;
+            unsigned char *s = (unsigned char *)(cv + (unsigned long)sy * W);
+            memcpy(d, s, (size_t)(W < PW ? W : PW) * 4);
+        }
+    } else {
+        static int col[4096];
+        int cwid = PW < 4096 ? PW : 4096;
+        for (int x = 0; x < cwid; x++) {
+            int sx = (x * W) / PW;
+            if (sx >= W) {
+                sx = W - 1;
+            }
+            col[x] = sx;
+        }
+        for (int y = 0; y < PH; y++) {
+            int sy = (y * H) / PH;
+            if (sy >= H) {
+                sy = H - 1;
+            }
+            unsigned *sp = cv + (unsigned long)sy * W;
+            unsigned *dp = (unsigned *)((unsigned char *)base + (unsigned long)y * PT * 4);
+            for (int x = 0; x < cwid; x++) {
+                dp[x] = sp[col[x]];
+            }
         }
     }
-    /* 显存归显卡管的时候，写完得让宿主把这块刷上新 */
     if (g_hw) {
-        sys_disp_flush(0, 0, W, H);
+        sys_disp_flush(0, 0, PW, PH);
     }
 }
 
@@ -5502,13 +5599,16 @@ int main(void) {
         puts("[dsk] no screen\n");
         return 1;
     }
-    W = si.w;
-    H = si.h;
+    PW = si.w;
+    PH = si.h;
     PT = si.pitch_px;
     OF = si.off_px;
     base = (unsigned *)(SCR_VA + (unsigned long)OF * 4);
-    printf("[dsk] scr %dx%d pt=%d of=%d\n", W, H, PT, OF);
-    cv = (unsigned *)sys_mmap((unsigned long)(W * H * 4 + 4096), 3);
+    /* 先按 1:1 占位，画布按物理上限一次分够；真正的逻辑尺寸等读完配置再算
+       （fsd 这会儿可能还没登记完，cfg_load 必须放在拿 admin key 之后） */
+    W = PW;
+    H = PH;
+    cv = (unsigned *)sys_mmap((unsigned long)(PW * PH * 4 + 4096), 3);
     if (!cv) {
         puts("[dsk] no canvas\n");
         return 1;
@@ -5524,6 +5624,18 @@ int main(void) {
     }
     g_admin = (unsigned long)sys_fs_key();
     cfg_load();
+    if (PSC != 100 && PSC != 125 && PSC != 150) {
+        PSC = 100;
+    }
+    W = (PW * 100) / PSC;
+    H = (PH * 100) / PSC;
+    if (W < 640) {
+        W = 640;
+    }
+    if (H < 400) {
+        H = 400;
+    }
+    printf("[dsk] scr %dx%d pt=%d of=%d sc=%d logical %dx%d\n", PW, PH, PT, OF, PSC, W, H);
 
     for (int i = 0; i < NWIN; i++) {
         wins[i].shown = 0;
@@ -5931,10 +6043,12 @@ int main(void) {
                     break;
                 }
                 if (rec[0] == 3) {
-                    /* 滚轮：给应用发一个四字节小包 */
+                    /* 滚轮：给应用发一个四字节小包；坐标同样要折算成逻辑 */
+                    int wpx = (rec[2] * 100) / PSC;
+                    int wpy = (rec[3] * 100) / PSC;
                     int afd = app_focus_in();
                     if (afd >= 0 &&
-                        app_hit(app_focus(), rec[2], rec[3])) {
+                        app_hit(app_focus(), wpx, wpy)) {
                         char wb[4];
                         wb[0] = 0x03;
                         wb[1] = (char)(rec[1] & 0xFF);
@@ -5948,18 +6062,25 @@ int main(void) {
                 }
                 if (rec[0] == 2) {
                     int nb = rec[3] & 7;
+                    /* 内核报的是物理像素，桌面画在逻辑坐标上，先折算再进命中测试 */
+                    int ptx = (rec[1] * 100) / PSC;
+                    int pty = (rec[2] * 100) / PSC;
+                    if (ptx < 0) ptx = 0;
+                    if (pty < 0) pty = 0;
+                    if (ptx >= W) ptx = W - 1;
+                    if (pty >= H) pty = H - 1;
                     if ((nb & 1) && !(cbtn & 1)) {
                         press_edge = 1;
-                        epx = rec[1];
-                        epy = rec[2];
+                        epx = ptx;
+                        epy = pty;
                     }
                     if ((nb & 6) && !(cbtn & 6)) {
                         right_edge = 1;
-                        epx = rec[1];
-                        epy = rec[2];
+                        epx = ptx;
+                        epy = pty;
                     }
-                    cx = rec[1];
-                    cy = rec[2];
+                    cx = ptx;
+                    cy = pty;
                     cbtn = nb;
                     changed = 1;
                 }

@@ -94,7 +94,8 @@ int main(void) {
         if (!c) {
             continue;
         }
-        if (alt && (c == 't' || c == 'w' || c == 'b' || c == 'l')) {
+        /* b47 起 Alt 组合扩到 t/w/b/l，b49 再加 d（删书签）与 h（清历史） */
+        if (alt && (c == 't' || c == 'w' || c == 'b' || c == 'l' || c == 'd' || c == 'h')) {
             char k = 0x0B;
             if (c == 'w') {
                 k = 0x0F;
@@ -102,6 +103,10 @@ int main(void) {
                 k = 0x10;
             } else if (c == 'l') {
                 k = 0x0E;
+            } else if (c == 'd') {
+                k = 0x04;
+            } else if (c == 'h') {
+                k = 0x05;
             }
             sys_write(p[1], &k, 1);
             continue;
