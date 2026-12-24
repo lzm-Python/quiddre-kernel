@@ -43,7 +43,8 @@ def main():
     ap.add_argument("--diskimg", default="")   # 用现成的盘，别拿 build/qfs.img 覆盖
     ap.add_argument("--ahci", action="store_true")
     ap.add_argument("--dev", action="append", default=[])
-    ap.add_argument("--nic", default="none")  # 追加 -device，可重复
+    ap.add_argument("--nic", default="none")
+    ap.add_argument("--netdev", default="")  # 追加 -device，可重复
     ap.add_argument("--vga", default="std")  # q35 + AHCI 硬盘，验证真盘驱动
     a = ap.parse_args()
 
@@ -63,6 +64,8 @@ def main():
                  "-drive", "file=%s,format=raw,if=none,id=d0,file.locking=off" % disk,
                  "-device", "ide-hd,drive=d0,bus=ide.0"]
         qargs += sum([["-device", d] for d in a.dev], [])
+        if a.netdev:
+            qargs += ["-netdev", a.netdev]
     else:
         qargs = ["-M", "pc", "-cdrom", a.iso,
                  "-drive", "file=%s,format=raw,if=ide,index=0,file.locking=off" % disk]

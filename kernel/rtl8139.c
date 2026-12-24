@@ -61,7 +61,6 @@ static uint32_t g_off;          /* 我们已解析到的环形偏移 */
 static uint8_t *g_tx[TX_SLOTS];
 static int g_tx_cur;
 static uint8_t g_mac[6];
-static int g_dbg;
 
 static uint8_t rin8(uint16_t o)  { return inb((uint16_t)(g_io + o)); }
 static void    rout8(uint16_t o, uint8_t v)  { outb((uint16_t)(g_io + o), v); }
@@ -76,7 +75,8 @@ const uint8_t *rtl8139_mac(void) { return g_mac; }
  * 是芯片内部预取的老规矩，这里按规范留出这 16 字节。 */
 static void rx_advance(uint32_t next) {
     g_off = next & 0x1FFFu;
-    rout16(RTL_CAPR, (uint16_t)g_off);
+    /* CAPR(0x38)：芯片内部存的是"值 + 0x10"，所以要减 16 写进去 */
+    rout16(RTL_CAPR, (uint16_t)((g_off - 0x10u) & 0x1FFFu));
 }
 
 int rtl8139_init(struct pci_dev *d) {
@@ -142,7 +142,9 @@ int rtl8139_init(struct pci_dev *d) {
     rout32(RTL_TCR, 0x03000700u);
 
     g_off = 0;
-    rout16(RTL_CAPR, 0x0000);
+    /* 初值必须写 -16，芯片 +0x10 之后才是 0；写 0 会让可用空间只剩 16 字节，
+       QEMU/真卡都会把每一个进来的包当场丢掉 */
+    rout16(RTL_CAPR, 0xFFF0u);
     rout8(RTL_CR, CR_RE | CR_TE);
 
     g_on = 1;
@@ -181,7 +183,8 @@ int rtl8139_recv_frame(uint8_t *out, int max) {
     if (!g_on || !g_rx) {
         return 0;
     }
-    uint32_t cbr = (uint32_t)(rin16(RTL_CBR) & 0x1FFFu);
+    /* CBR(0x3A) 是芯片自己的写指针，没有偏移 */
+    uint32_t cbr = (uint32_t)rin16(RTL_CBR) & 0x1FFFu;
     if (cbr == g_off) {
         return 0;                       /* 空环 */
     }
@@ -191,24 +194,21 @@ int rtl8139_recv_frame(uint8_t *out, int max) {
     }
     uint8_t *p = g_rx + cur;
     uint16_t st = (uint16_t)(p[0] | ((uint16_t)p[1] << 8));
-    uint16_t len = (uint16_t)(p[2] | ((uint16_t)p[3] << 8));
-    if (g_dbg < 8) {
-        g_dbg++;
-        kprintf("[rtl] rx cur=%d st=%04x len=%d cbr=%d\n", cur, st, len, cbr);
-    }
-    if (!(st & 1u) || len == 0 || len > 1514) {
-        /* 坏包（或者我们偏移算错了）：跳过 4 字节头，往下走一格，别卡死 */
-        uint32_t skip = len > 0 && len <= 1514 ? len : 4;
+    /* 头里的长度字段是"数据长度 + 4"，那 4 字节就是帧尾的 CRC */
+    uint16_t hlen = (uint16_t)(p[2] | ((uint16_t)p[3] << 8));
+    int dlen = (int)hlen - 4;
+    if (!(st & 1u) || dlen < 14 || dlen > 1514) {
+        /* 坏包或者我们偏移错了：至少往前走一格，别卡死 */
+        uint32_t skip = (dlen > 0 && dlen <= 1514) ? (uint32_t)hlen : 4u;
         rx_advance((cur + ((skip + 4 + 3) & ~3u)) & 0x1FFFu);
-        if (g_dbg < 8) {
-            kprintf("[rtl] rx bad packet dropped\n");
-        }
         return 0;
     }
-    int n = len > max ? max : len;
+    int n = dlen > max ? max : dlen;
     rmc(out, p + 4, n);
-    rx_advance((cur + ((len + 4 + 3) & ~3u)) & 0x1FFFu);
-    return len;
+    /* 环占用 = 4 字节头 + 数据 + 4 字节 CRC，按 4 字节对齐 */
+    uint32_t nxt = (cur + (((uint32_t)hlen + 4 + 3) & ~3u)) & 0x1FFFu;
+    rx_advance(nxt);
+    return dlen;
 }
 
 int rtl8139_probe(struct pci_dev *d) {
