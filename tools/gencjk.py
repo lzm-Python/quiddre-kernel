@@ -14,6 +14,7 @@ PUNCT = set("，。、；：？！“”‘’（）《》【】〈〉…—～�
 FULLWIDTH = set(chr(c) for c in range(0xFF01, 0xFF5F))
 
 want = set()
+want.add("\u00b7")  # 间隔号：界面标题一直在用
 for hi in range(0xA1, 0xF8):
     for lo in range(0xA1, 0xFF):
         try:

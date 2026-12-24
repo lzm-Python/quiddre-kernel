@@ -44,7 +44,9 @@ static struct pass_slot g_pass[PASS_SLOTS];
 
 /* 服务注册表：名字 -> 一个句柄（管道的一端）。服务端把自己的端点交进来，
  * 客户端按名字 connect 时复制一份到自己表里。 */
-#define SVC_SLOTS 8
+/* b47：名字服务槽位 8 → 24。多了 dsk.rq/dsk.rp 这对读写代理，再算上 fs 与各窗口，
+ * 8 个已经不够分，浏览器注册输入端时会静默失败（表现为窗口能画、键盘全哑） */
+#define SVC_SLOTS 24
 #define SVC_NAME  24
 
 struct svc {

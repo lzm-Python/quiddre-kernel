@@ -1037,6 +1037,17 @@ void syscall_dispatch(struct regs *r) {
         r->rax = err < 0 ? (uint64_t)-14 : (uint64_t)got;
         return;
     }
+    case 60: { /* modes_info(uva,max)：可用显示模式表，每项 3 个 int(宽/高/bpp) */
+        uint64_t pml4 = sched_cr3(sched_current());
+        int buf[36];
+        int max = (int)r->rsi;
+        if (max < 1) max = 12;
+        if (max > 12) max = 12;
+        int n = fb_modes(buf, max);
+        int err = vmm_copy_to_user(pml4, r->rdi, buf, (uint32_t)(n * 3 * (int)sizeof(int)));
+        r->rax = err < 0 ? (uint64_t)-14 : (uint64_t)n;
+        return;
+    }
     case 58: { /* mouse_info()：bit0 = 滚轮可用（IntelliMouse 四字节包） */
         r->rax = (uint64_t)(mouse_wheel() ? 1 : 0);
         return;
@@ -1065,7 +1076,7 @@ void syscall_dispatch(struct regs *r) {
         o.d[6] = e->year;
         o.d[7] = e->week;
         o.d[8] = e->product;
-        o.d[9] = e->hmax_khz;
+        o.d[9] = edid_ppi();
         for (int i = 0; i < 16; i++) o.name[i] = 0;
         for (int i = 0; i < 13 && e->name[i]; i++) o.name[i] = e->name[i];
         for (int i = 0; i < 4; i++) o.vendor[i] = e->vendor[i];

@@ -100,3 +100,10 @@ void edid_probe(void)
     if (g_edid.name[0])
         kprintf("[edid] name: %s\n", g_edid.name);
 }
+
+/* 横向像素密度：PPI = 像素宽 / (物理宽 mm / 25.4) */
+int edid_ppi(void)
+{
+    if (!g_edid.valid || g_edid.phys_w_mm <= 0 || g_edid.native_w <= 0) return 0;
+    return (int)(((unsigned)g_edid.native_w * 254u) / ((unsigned)g_edid.phys_w_mm * 10u));
+}

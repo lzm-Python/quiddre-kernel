@@ -27,6 +27,7 @@ void fb_get_screen(uint32_t **px, uint64_t *w, uint64_t *h, uint64_t *pitch_px);
 int fb_is_ext(void);
 int fb_override(uint64_t phys, uint32_t w, uint32_t h, uint32_t pitch_bytes);
 const uint8_t *fb_edid(uint64_t *len);
+int fb_modes(int *out, int max);
 
 /* edid.c：只在引导后解析一次，不碰显示模式 */
 struct edid_info {
@@ -41,6 +42,7 @@ struct edid_info {
     char name[14];
 };
 void edid_probe(void);
+int edid_ppi(void);
 const struct edid_info *edid_get(void);
 
 /* disp.c：SVGA II 的 2D 部分（没有硬件时退化成内存拷贝） */

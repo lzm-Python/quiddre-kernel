@@ -32,6 +32,7 @@ long sys_disp_copy(int sx, int sy, int dx, int dy, int w, int h);
 long sys_disp_flush(int x, int y, int w, int h);
 long sys_tasks(char *buf, int max);
 long sys_edid_info(void *info);
+long sys_modes_info(void *out, int max);
 long sys_fs_key(void);
 long sys_readdir(char *buf, int max);
 long sys_spawn_image(const void *img, unsigned len, const char *args);

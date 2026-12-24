@@ -116,3 +116,19 @@ const uint8_t *fb_edid(uint64_t *len)
     if (len) *len = f->edid_size;
     return (const uint8_t *)f->edid;
 }
+
+int fb_modes(int *out, int max)
+{
+    if (fb_request.response == NULL || fb_request.response->framebuffer_count < 1) return 0;
+    struct limine_framebuffer *f = fb_request.response->framebuffers[0];
+    int n = 0;
+    for (uint64_t i = 0; i < f->mode_count && n < max; i++) {
+        struct limine_video_mode *m = f->modes[i];
+        if (!m) continue;
+        out[n * 3 + 0] = (int)m->width;
+        out[n * 3 + 1] = (int)m->height;
+        out[n * 3 + 2] = (int)m->bpp;
+        n++;
+    }
+    return n;
+}

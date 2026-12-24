@@ -932,9 +932,11 @@ static void prox_do(void) {
     if (g_pq.op == 2) {   /* 写 */
         int rc = fs_call2(FS_OP_WRITE, g_pq.name, 0, g_pq.len, (unsigned int)g_admin,
                           g_pqbuf, 0, 0);
+        printf("[dsk] prox write rc=%d\n", rc);
         prox_reply(rc, 0, 0);
     } else if (g_pq.op == 1) {  /* 读 */
         int rc = fs_call(FS_OP_READ, g_pq.name, 0, PROX_MAX - 1, g_pqbuf, PROX_MAX - 1);
+        printf("[dsk] prox read rc=%d\n", rc);
         if (rc > 0) {
             prox_reply(0, g_pqbuf, (unsigned)rc);
         } else {
@@ -4092,7 +4094,7 @@ static void draw_setting(struct win *w) {
     draw_text(x0, ly, "系统：Quiddre VEK OS 0.2", 0xA8BBD2u);
     draw_text(x0, ly + 21, "内核：QK 0.2 Basis（自研微内核）", 0xA8BBD2u);
     {
-        char b[48];
+        char b[72];
         int k = 0;
         const char *p = "分辨率：";
         while (*p) b[k++] = *p++;
@@ -4104,6 +4106,16 @@ static void draw_setting(struct win *w) {
         b[k++] = ' ';
         utoa10((unsigned)H, num);
         for (int q = 0; num[q]; q++) b[k++] = num[q];
+        int md[36];
+        int n = (int)sys_modes_info(md, 12);
+        if (n > 0) {
+            const char *p2 = " / 可选 ";
+            while (*p2) b[k++] = *p2++;
+            utoa10((unsigned)n, num);
+            for (int q = 0; num[q]; q++) b[k++] = num[q];
+            const char *p3 = " 种";
+            while (*p3) b[k++] = *p3++;
+        }
         b[k] = 0;
         draw_text(x0, ly + 42, b, 0xA8BBD2u);
     }
@@ -4162,6 +4174,14 @@ static void draw_setting(struct win *w) {
             for (int q = 0; num[q]; q++) b[k++] = num[q];
             const char *p3 = " mm";
             while (*p3) b[k++] = *p3++;
+            if (ei[9] > 0) {
+                const char *p4 = " / ";
+                while (*p4) b[k++] = *p4++;
+                utoa10((unsigned)ei[9], num);
+                for (int q = 0; num[q]; q++) b[k++] = num[q];
+                const char *p5 = " ppi";
+                while (*p5) b[k++] = *p5++;
+            }
             b[k] = 0;
             draw_text(x0, ly + 105, b, 0xA8BBD2u);
         }
@@ -4210,7 +4230,7 @@ static void open_set(void) {
         w->x = 110;
         w->y = TB + 14;
         w->w = 552;
-        w->h = 614;
+        w->h = 660;
         if (w->x + w->w > W - 16) w->x = W - 16 - w->w;
         if (w->y + w->h > H - TASKBAR - 16) w->h = H - TASKBAR - 16 - w->y;
     }

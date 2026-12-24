@@ -1146,6 +1146,13 @@ static int px_call(unsigned op, const char *name, const char *data, unsigned len
             sys_sleep(3);
         }
     }
+    { const char *m="[web] px got="; int k=0; while(m[k])k++; sys_write(1,m,(size_t)k);
+      char d[12]; int dn=0, v=got<0?-got:got; if(v==0)d[dn++]='0'; while(v>0){d[dn++]=(char)('0'+v%10);v/=10;}
+      for(int q=dn-1;q>=0;q--) sys_write(1,&d[q],1);
+      const char *m2=" st="; k=0; while(m2[k])k++; sys_write(1,m2,(size_t)k);
+      v=r.status; int neg=0; if(v<0){neg=1;v=-v;} dn=0; if(v==0)d[dn++]='0'; while(v>0){d[dn++]=(char)('0'+v%10);v/=10;}
+      if(neg) sys_write(1,"-",1);
+      for(int q=dn-1;q>=0;q--) sys_write(1,&d[q],1); sys_write(1,"\n",1); }
     if (got != (int)sizeof(r) || r.status != 0) {
         return (got == (int)sizeof(r)) ? r.status : -7;
     }
@@ -1181,7 +1188,13 @@ static void hist_save(void) {
         }
         b[n++] = '\n';
     }
+    { const char *m = "[web] hist_save n="; int k=0; while (m[k]) k++; sys_write(1, m, (size_t)k);
+      char d[8]; int dn=0, v=n; if (v==0) d[dn++]='0'; while (v>0){ d[dn++]=(char)('0'+v%10); v/=10; }
+      for (int q=dn-1;q>=0;q--) sys_write(1,&d[q],1); sys_write(1,"\n",1); }
     int rc = px_call(2, "browser.hist", b, (unsigned)n, 0, 0);
+    { const char *m = "[web] hist_rc="; int k=0; while (m[k]) k++; sys_write(1, m, (size_t)k);
+      char d[8]; int dn=0, v=rc<0?-rc:rc; if (v==0) d[dn++]='0'; while (v>0){ d[dn++]=(char)('0'+v%10); v/=10; }
+      for (int q=dn-1;q>=0;q--) sys_write(1,&d[q],1); sys_write(1,"\n",1); }
     if (rc < 0) {
         const char *m = "[web] 历史没存上（";
         int k = 0;
