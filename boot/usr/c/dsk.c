@@ -642,6 +642,51 @@ static int draw_wrapped(int x, int y, int maxw, const char *s, unsigned fg, int 
     return y + lineh;
 }
 
+/* b45：行内格式。0x01 粗体开 / 0x02 粗体关 / 0x03 链接色开 / 0x04 关 /
+ * 0x05 标题色开 / 0x06 关。粗体用同字再打一遍、右移 1px 模拟，不另建字体。 */
+static int draw_rich(int x, int y, int maxw, const char *s, unsigned fg, int lineh) {
+    int px = 0;
+    int bold = 0, link = 0, head = 0;
+    while (*s) {
+        unsigned char cb = (unsigned char)*s;
+        if (cb >= 0x01 && cb <= 0x06) {
+            if (cb == 0x01) bold = 1;
+            else if (cb == 0x02) bold = 0;
+            else if (cb == 0x03) link = 1;
+            else if (cb == 0x04) link = 0;
+            else if (cb == 0x05) head = 1;
+            else head = 0;
+            s++;
+            continue;
+        }
+        unsigned int cp = 0;
+        int n = utf8_next(s, &cp);
+        int cw = (cp < 0x80) ? FONT_W : CJK_W;
+        if (px + cw > maxw) {
+            y += lineh;
+            px = 0;
+        }
+        char one[8];
+        for (int i = 0; i < n && i < 7; i++) {
+            one[i] = s[i];
+        }
+        one[n] = 0;
+        unsigned col = fg;
+        if (link) {
+            col = 0x5AA9FFu;
+        } else if (head) {
+            col = 0xEDF4FFu;
+        }
+        draw_text(x + px, y, one, col);
+        if (bold || head) {
+            draw_text(x + px + 1, y, one, col);
+        }
+        px += cw;
+        s += n;
+    }
+    return x + px;
+}
+
 /* ---------------- fs 服务客户端 ---------------- */
 
 struct fsreq {
@@ -865,6 +910,15 @@ static void term_out(const char *s, int maxw) {
     char one[TERM_LINE_BYTES];
     int px = 0, j = 0;
     while (*s) {
+        /* b45：0x01~0x06 是行内的格式开关（粗体/链接色/标题色），零宽、原样带过去，
+         * 由绘制端 draw_rich 解释；折行宽度不能被它们算进去。 */
+        if ((unsigned char)*s >= 0x01 && (unsigned char)*s <= 0x06) {
+            if (j + 1 < TERM_LINE_BYTES - 1) {
+                one[j++] = *s;
+            }
+            s++;
+            continue;
+        }
         unsigned int cp = 0;
         int n = utf8_next(s, &cp);
         int cw = (cp < 0x80) ? FONT_W : CJK_W;
@@ -4050,7 +4104,7 @@ static void draw_app(struct win *w) {
     CB = w->buf;
     int start = tcount > rows ? tcount - rows : 0;
     for (int i = 0; i < rows && start + i < tcount; i++) {
-        draw_wrapped(x, y0 + i * lineh, w->w - 2 * pad, tline[start + i], C_TEXT, lineh);
+        draw_rich(x, y0 + i * lineh, w->w - 2 * pad, tline[start + i], C_TEXT, lineh);
     }
     CB = save;
 

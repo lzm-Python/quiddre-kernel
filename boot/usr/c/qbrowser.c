@@ -58,8 +58,76 @@ static int g_more;
 #define PAGE_LINES 150
 static int g_pagecap = PAGE_LINES; /* 抓帧时临时放大，好把整页都装进去 */
 
+/* b45：行内格式开关（外壳 draw_rich 解释），零宽字节 */
+static int g_center;   /* 标题居中 */
+static int g_ind;      /* 缩进级数，一级 2 列 */
+static int g_bullet;   /* 待落的前缀：0 无 1 圆点 2 有序号 */
+static int g_olmode;   /* 1 = 有序表 */
+static int g_oln[4];
+static int g_pre;
+static int g_b;    /* 粗体 */
+static int g_lk;   /* 链接色 */
+static int g_hd;   /* 标题色（外壳那边顺带加粗） */
+static int g_qt;   /* 引用块 */
+#define MAXLINK 24
+static char g_lhref[MAXLINK][256];
+static char g_ltxt[MAXLINK][64];
+static int g_ltxtn[MAXLINK];
+static int g_ln;
+static int g_in_a = -1;
+static int g_sel = -1;
+
+static void put_bytes(const char *b, int n, int w);
+
+static void fmt_toggle(unsigned char on_b, unsigned char off_b, int on) {
+    char c = (char)(on ? on_b : off_b);
+    put_bytes(&c, 1, 0);
+}
+
+static void vis_width(const char *s, int n, int *w) {
+    int v = 0;
+    for (int i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c >= 0x01 && c <= 0x06) {
+            continue;
+        }
+        if (c < 0x80) {
+            v += 1;
+        } else if ((c & 0xC0) != 0x80) {
+            v += 2;
+        }
+    }
+    *w = v;
+}
+
 static void flush_line(void) {
+    /* 行尾的空格和格式标记一律剪掉：空链接、图片锚点这类东西不该留下裸标记 */
+    int e = ll;
+    while (e > 0) {
+        unsigned char c = (unsigned char)lb[e - 1];
+        if (c == ' ' || c == '\t' || (c >= 0x01 && c <= 0x06)) {
+            e--;
+        } else {
+            break;
+        }
+    }
+    ll = e;
     lb[ll] = 0;
+    if (g_center && ll > 0) {
+        int vw = 0;
+        vis_width(lb, ll, &vw);
+        int pad = (COLS - vw) / 2;
+        if (pad > 0 && pad + ll < (int)sizeof(lb) - 1) {
+            for (int i = ll - 1; i >= 0; i--) {
+                lb[i + pad] = lb[i];
+            }
+            for (int i = 0; i < pad; i++) {
+                lb[i] = ' ';
+            }
+            ll += pad;
+            lb[ll] = 0;
+        }
+    }
     g_seen++;
     if (g_seen > g_skip) {
         if (g_show < g_pagecap) {
@@ -78,10 +146,62 @@ static void put_bytes(const char *b, int n, int w) {
     if (lw + w > COLS && lw > 0) {
         flush_line();
     }
+    if (lw == 0 && w > 0 && n > 0) {
+        for (int k = 0; k < g_ind; k++) {
+            if (ll + 2 < (int)sizeof(lb) - 2) {
+                lb[ll++] = ' ';
+                lb[ll++] = ' ';
+            }
+        }
+        lw += g_ind * 2;
+        if (g_qt) {
+            lb[ll++] = '|';
+            lb[ll++] = ' ';
+            lw += 2;
+        }
+        if (g_hd) {
+            lb[ll++] = 0x05;
+        }
+        if (g_b) {
+            lb[ll++] = 0x01;
+        }
+        if (g_lk) {
+            lb[ll++] = 0x03;
+        }
+        if (g_bullet == 1) {
+            lb[ll++] = '-';
+            lb[ll++] = ' ';
+            lw += 2;
+            g_bullet = 0;
+        } else if (g_bullet == 2) {
+            int v = ++g_oln[g_ind < 4 ? g_ind : 3];
+            char d[6];
+            int dn = 0;
+            if (v == 0) d[dn++] = '0';
+            while (v > 0) { d[dn++] = (char)('0' + v % 10); v /= 10; }
+            for (int q = dn - 1; q >= 0 && ll < (int)sizeof(lb) - 3; q--) lb[ll++] = d[q];
+            lb[ll++] = '.';
+            lb[ll++] = ' ';
+            lw += dn + 2;
+            g_bullet = 0;
+        }
+    }
     for (int i = 0; i < n && ll < (int)sizeof(lb) - 2; i++) {
         lb[ll++] = b[i];
     }
     lw += w;
+    if (g_in_a >= 0 && g_in_a < MAXLINK) {
+        for (int i = 0; i < n; i++) {
+            unsigned char bc = (unsigned char)b[i];
+            if (bc < 0x20 && bc != 0) {
+                continue;
+            }
+            if (g_ltxtn[g_in_a] < (int)sizeof(g_ltxt[g_in_a]) - 1) {
+                g_ltxt[g_in_a][g_ltxtn[g_in_a]++] = b[i];
+                g_ltxt[g_in_a][g_ltxtn[g_in_a]] = 0;
+            }
+        }
+    }
 }
 
 /* UTF-8 一个码点：返回消耗的字节数，*w 是它占几列 */
@@ -300,6 +420,7 @@ static int block_tag(const char *t) {
 }
 
 static char g_title[80];
+static char g_cur[256];   /* 当前页地址，链接相对地址要靠它拼接 */
 
 /* 前缀比较：eqi 要求两串一起到头，用来认标签会永远不成立（后面还有 '>'） */
 static int eqpre(const char *a, const char *b) {
@@ -370,6 +491,69 @@ static void grab_title(const char *s, int n) {
 
 static int g_lines;
 
+/* b45：行内格式靠三个状态位。切换时当场吐一个标记，行首再重吐一遍，
+ * 粗体/链接跨行都不会断（draw_rich 每行复位状态）。 */
+
+/* 整行横线：走 lb/flush_line 这条路，才会计进总行数、分页不会错 */
+static void frame_rule(char c, const char *pre) {
+    int saved = g_center;
+    g_center = 0;
+    ll = 0;
+    lw = 0;
+    int k = 0;
+    while (pre[k] && ll < (int)sizeof(lb) - 2) {
+        lb[ll++] = pre[k];
+        lw++;
+        k++;
+    }
+    for (int i = k; i < COLS; i++) {
+        lb[ll++] = c;
+        lw++;
+    }
+    flush_line();
+    g_center = saved;
+}
+
+
+/* 从 <a href="..."> 里把地址抠出来 */
+static int attr_href(const char *s, int from, int to, char *out, int cap) {
+    for (int i = from; i + 4 < to; i++) {
+        if (low(s[i]) != 'h' || low(s[i + 1]) != 'r' || low(s[i + 2]) != 'e' || low(s[i + 3]) != 'f') {
+            continue;
+        }
+        int p = i + 4;
+        while (p < to && (s[p] == ' ' || s[p] == '\t')) {
+            p++;
+        }
+        if (p >= to || s[p] != '=') {
+            continue;
+        }
+        p++;
+        while (p < to && (s[p] == ' ' || s[p] == '\t')) {
+            p++;
+        }
+        char q = 0;
+        if (p < to && (s[p] == '"' || s[p] == '\'')) {
+            q = s[p++];
+        }
+        int k = 0;
+        while (p < to && k < cap - 1) {
+            char c = s[p];
+            if (q && c == q) {
+                break;
+            }
+            if (!q && (c == ' ' || c == '>' || c == '\t')) {
+                break;
+            }
+            out[k++] = c;
+            p++;
+        }
+        out[k] = 0;
+        return k > 0;
+    }
+    return 0;
+}
+
 /* 把 HTML 正文掏成可读文本，逐行写出去 */
 static void html_render(const char *s, int n) {
     int skip = 0;       /* 在 <script>/<style> 里 */
@@ -430,6 +614,148 @@ static void html_render(const char *s, int n) {
                 skip_tag[k] = 0;
                 continue;
             }
+            /* b45：标题层级。h1 上下双线、h2 下单线、h3 起只留空行；全部加粗+标题色 */
+            if (tn[0] == 'h' && tn[1] >= '1' && tn[1] <= '6' && tn[2] == 0) {
+                int lv = tn[1] - '0';
+                if (lw > 0) {
+                    flush_line();
+                }
+                g_b = 0;
+                g_lk = 0;
+                g_hd = 0;
+                g_center = 0;
+                if (!closing) {
+                    flush_line();                 /* 前空行 */
+                    g_hd = 1;
+                    g_b = 1;
+                    if (lv == 1) {
+                        frame_rule('=', "  ");
+                    } else if (lv == 2) {
+                        g_center = 1;
+                    }
+                } else {
+                    if (lw > 0) {
+                        flush_line();
+                    }
+                    g_hd = 0;
+                    g_b = 0;
+                    g_center = 0;
+                    if (lv == 1) {
+                        frame_rule('=', "  ");
+                    } else if (lv == 2) {
+                        frame_rule('-', "  ");
+                    } else {
+                        flush_line();
+                    }
+                }
+                continue;
+            }
+
+            /* b45：列表。一级缩进 2 列，圆点/序号由 put_bytes 在行首落 */
+            if (eqi(tn, "ul") || eqi(tn, "ol")) {
+                if (lw > 0) {
+                    flush_line();
+                }
+                if (closing) {
+                    if (g_ind > 0) {
+                        g_ind--;
+                    }
+                    flush_line();
+                } else {
+                    if (g_ind < 3) {
+                        g_ind++;
+                    }
+                    for (int q = 0; q < 4; q++) {
+                        g_oln[q] = 0;
+                    }
+                    g_bullet = 0;
+                    g_olmode = (tn[0] == 'o');
+                }
+                continue;
+            }
+            if (eqi(tn, "li")) {
+                if (lw > 0) {
+                    flush_line();
+                }
+                if (!closing) {
+                    g_bullet = g_olmode ? 2 : 1;
+                }
+                continue;
+            }
+
+            if (eqi(tn, "blockquote")) {
+                if (lw > 0) {
+                    flush_line();
+                }
+                if (closing) {
+                    g_qt = 0;
+                    if (g_ind > 0) {
+                        g_ind--;
+                    }
+                } else {
+                    g_qt = 1;
+                    if (g_ind < 3) {
+                        g_ind++;
+                    }
+                }
+                continue;
+            }
+            if (eqi(tn, "pre")) {
+                if (lw > 0) {
+                    flush_line();
+                }
+                if (closing) {
+                    g_pre = 0;
+                    if (g_ind > 0) {
+                        g_ind--;
+                    }
+                    flush_line();
+                } else {
+                    g_pre = 1;
+                    if (g_ind < 3) {
+                        g_ind++;
+                    }
+                }
+                continue;
+            }
+
+            /* b45：粗体 / 链接 */
+            if (eqi(tn, "b") || eqi(tn, "strong")) {
+                g_b = closing ? 0 : 1;
+                fmt_toggle(0x01, 0x02, g_b);
+                continue;
+            }
+            if (eqi(tn, "a")) {
+                if (!closing) {
+                    char h[256];
+                    if (g_ln < MAXLINK && attr_href(s, j, e, h, (int)sizeof(h))) {
+                        char full[256];
+                        if (qb_url_join(g_cur, h, full, (int)sizeof(full)) == 0) {
+                            str_copy(g_lhref[g_ln], (int)sizeof(g_lhref[g_ln]), full);
+                        } else {
+                            str_copy(g_lhref[g_ln], (int)sizeof(g_lhref[g_ln]), h);
+                        }
+                        g_ltxt[g_ln][0] = 0;
+                        g_ltxtn[g_ln] = 0;
+                        g_in_a = g_ln;
+                        g_ln++;
+                        g_lk = 1;
+                        fmt_toggle(0x03, 0x04, 1);
+                    }
+                } else {
+                    g_in_a = -1;
+                    g_lk = 0;
+                    fmt_toggle(0x03, 0x04, 0);
+                    /* 空链接（图片锚点之类）别留个空标记和空格，整条撤掉 */
+                    if (g_ltxtn[g_ln > 0 ? g_ln - 1 : 0] == 0 && g_ln > 0) {
+                        g_ln--;
+                    } else {
+                        put_bytes(" ", 1, 1);
+                    }
+                }
+                continue;
+            }
+
             if (eqi(tn, "br")) {
                 pending_nl = 1;
                 continue;
@@ -465,6 +791,11 @@ static void html_render(const char *s, int n) {
          * 会被下面 "c < 0x20 当控制字符丢掉" 那一条整段吞掉，表现为中文一个字不剩 */
         unsigned char c = (unsigned char)s[i];
         if (c == '\r' || c == '\n' || c == '\t' || c == ' ') {
+            if (g_pre && c == '\n') {
+                flush_line();
+                i++;
+                continue;
+            }
             if (lw > 0 && lw < COLS) {
                 put_bytes(" ", 1, 1);
             }
@@ -723,7 +1054,6 @@ const char *qb_body(void) { return body; }
 static int g_status, g_total, g_bn, g_enc, g_plain_len, g_is_tls, g_chunked;
 static const char *g_src;
 static int g_slen;
-static char g_cur[256];
 
 /* 抓到 g_frame 之后就不用 g_src 了，这里只留一份给抓帧用 */
 static int fetch_page(const char *url) {
@@ -823,6 +1153,20 @@ static int build_frame(int page_lines) {
     g_show = 0;
     g_more = 0;
     g_pagecap = 100000; /* 整页都收，切段留给 pump_frame */
+    g_ind = 0;
+    g_bullet = 0;
+    g_olmode = 0;
+    g_center = 0;
+    g_b = 0;
+    g_lk = 0;
+    g_hd = 0;
+    g_pre = 0;
+    g_qt = 0;
+    g_in_a = -1;
+    g_ln = 0;
+    g_sel = -1;
+    ll = 0;
+    lw = 0;
 
     out_str("\n");
     out_str("  HTTP ");
@@ -957,6 +1301,19 @@ static void draw(int from, const char *note) {
             out_str("   ");
             out_str(note);
         }
+        if (g_ln > 0) {
+            out_str("\n  Tab 切链接 ");
+            out_num((unsigned)(g_sel < 0 ? 1 : g_sel + 1));
+            out_str("/");
+            out_num((unsigned)g_ln);
+            out_str("  ");
+            if (g_sel >= 0 && g_ltxt[g_sel][0]) {
+                out_str(g_ltxt[g_sel]);
+            } else if (g_ln > 0 && g_ltxt[0][0]) {
+                out_str(g_ltxt[0]);
+            }
+            out_str("   回车即打开");
+        }
         out_str("\n  PgUp/PgDn 翻页 · 方向键滚动 · 打字改地址 · 回车打开 · Esc 清空\n");
     } else {
         out_str("  共 ");
@@ -1020,7 +1377,25 @@ static int run_interactive(const char *start) {
                 continue;
             }
             if (c == '\n' || c == '\r') {
-                char u[160];
+                char u[256];
+                if (g_fresh && g_ln > 0) {
+                    if (g_sel < 0) {
+                        g_sel = 0;
+                    }
+                    str_copy(u, (int)sizeof(u), g_lhref[g_sel]);
+                    addr_set(u);
+                    int rc3 = fetch_page(u);
+                    if (rc3 < 0) {
+                        str_copy(note, (int)sizeof(note), "链接打不开，换个地址");
+                        draw(from, note);
+                    } else {
+                        g_fresh = 1;
+                        build_frame(0);
+                        from = 0;
+                        draw(0, 0);
+                    }
+                    continue;
+                }
                 addr_set(g_addr);
                 int k = 0;
                 int has = 0;
@@ -1068,6 +1443,13 @@ static int run_interactive(const char *start) {
                 g_addrlen = 0;
                 g_addr[0] = 0;
                 draw(from, 0);
+                continue;
+            }
+            if (c == 0x09) { /* Tab：在链接之间跳 */
+                if (g_ln > 0) {
+                    g_sel = (g_sel + 1) % g_ln;
+                    draw(from, 0);
+                }
                 continue;
             }
             if (c == 0x19) { /* PgUp */
