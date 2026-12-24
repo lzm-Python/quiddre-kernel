@@ -93,6 +93,8 @@ void kmain_main(void) {
     devs_scan();
     kprintf("[boot] usb\n");
     usb_probe();
+    int usb_devs = usb_hid_init();
+    (void)usb_devs;
 
     kprintf("[boot] network\n");
     net_init();
@@ -105,6 +107,9 @@ void kmain_main(void) {
 
     if (net_ready()) {
         sched_spawn("netd", net_task);
+    }
+    if (usb_devs > 0) {
+        sched_spawn("usbh", usb_task);
     }
     if (sched_spawn("init", init_task) < 0) {
         panic("cannot spawn init");
