@@ -30,7 +30,7 @@ UCFLAGS := --target=x86_64-elf -std=gnu11 -ffreestanding \
            -Wall -Wextra -O2 -nostdlib -Iboot/usr/c -Iinclude
 UCDIR    := build/uc
 UC_OBJS  := $(UCDIR)/crt0.o $(UCDIR)/libc.o
-UC_PROGS := fsw ipc ipc-child kbtest block kbdsvc kbcli moused mousecli fsd paint hi wm fut thr kshell dsk demo qbrowser
+UC_PROGS := fsw ipc ipc-child kbtest block kbdsvc kbcli moused mousecli fsd paint hi wm fut thr kshell dsk demo qbrowser netd
 # b115：程序必须跟着头文件一起重编。之前只盯 .c，改了字库/接口的头文件后
 # 老二进制一直留在包里，历史调试打印就是这么混进真机镜像的。
 UC_HDRS  := $(wildcard boot/usr/c/*.h)

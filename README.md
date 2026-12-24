@@ -438,6 +438,22 @@ APIC/IOAPIC 接管中断（8259 退回备用）、内核堆自旋锁、dmesg 环
   0 字节写不落地的问题；`hist_load()` 本来就不计空行，行为不变。
 详见 `docs/QK-0.2-第三十二批.md`。
 
+## 第三十三批：网卡搬家的第一步（netd.qe 只读探测）
+
+- 新增系统调用：61 `pci_nic(uva)`（拷网卡 PCI 条目给用户）、62 `dma_alloc(pages, *phys)`
+  （分连续物理页 + 清零 + 映射进调用者，回写物理地址；窗口 `0x24000000` 起，与
+  `mmio_map` 的 `0x20000000` 段错开）。
+- 新程序 `boot/usr/c/netd.c` → `netd.qe`：拿 BAR0 → `mmio_map` 128 KiB → 读 RAL0/RAH0
+  拼 MAC、读 STATUS 看链路 → `dma_alloc` 两块连续页做读写自检。
+  **只读，不复位、不开 RX/TX**：内核 `net.c` 此刻还在用同一张卡发包。
+- `boot/usr/c/libc.c/.h`：`sys_pci_nic` / `sys_dma_alloc` 封装；`kernel/init.c` 在 kbdsvc
+  之后拉起 `netd.qe`。
+- 坑：e1000 寄存器不是挤在开头，`RAL0` 在 `0x5400`，第一次只映射 8 KiB 直接踩空页错误，
+  映射长度改成 128 KiB。
+- 验证：`mac 52:54:00:12:34:56`、`status … link up`、`dma va 24000000 phys 001b8000`
+  读写自检 ok，且同盘内核取页照常（只读探测没打扰内核）。
+详见 `docs/QK-0.2-第三十三批.md`。
+
 ## 版权
 
 © 2026 Quiddre (LZM). All Rights Reserved. 30 年不闭源。

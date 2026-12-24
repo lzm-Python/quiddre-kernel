@@ -116,6 +116,13 @@ long sys_fs_key(void) {
     return r < 0 ? r : (long)v;
 }
 
+long sys_pci_nic(void *out) { return sc6(61, (long)out, 0, 0); }
+
+void *sys_dma_alloc(int pages, unsigned long *phys) {
+    long r = sc6(62, pages, (long)phys, 0);
+    return (void *)r;
+}
+
 size_t strlen(const char *s) {
     size_t n = 0;
     while (s && s[n]) {

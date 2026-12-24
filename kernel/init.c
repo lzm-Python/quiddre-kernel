@@ -114,6 +114,12 @@ void init_task(void) {
 
     g_kbd_tid = blob_task("kbdsvc.qe", keyboard_pipe(), 3);
     kprintf("[init] kbdsvc.qe -> task %d\n", g_kbd_tid);
+
+    /* b50：网卡探测的 ring3 程序。只读探一遍，不抢内核手里的 e1000 */
+    {
+        int nt = blob_task("netd.qe", 0, -1);
+        kprintf("[init] netd.qe -> task %d\n", nt);
+    }
     g_msd_tid = blob_task("moused.qe", mouse_pipe(), 3);
     kprintf("[init] moused.qe -> task %d\n", g_msd_tid);
 

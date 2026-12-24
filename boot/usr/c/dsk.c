@@ -2158,6 +2158,7 @@ static void cfg_save(void) {
     b[n++] = ' ';
     b[n++] = (char)('0' + (PSC / 100));
     b[n++] = (char)('0' + ((PSC / 10) % 10));
+    b[n++] = (char)('0' + (PSC % 10));
     b[n] = 0;
     int rc = fs_call2(QK_FS_CFG, b, 1, 0, (unsigned int)g_admin, 0, 0, 0);
     printf("[dsk] cfg save '%s' rc=%d\n", b, rc);
@@ -2223,21 +2224,39 @@ static void apply_scale(void) {
     }
     for (int i = 0; i < NWIN; i++) {
         struct win *w = &wins[i];
+        /* 尺寸一律不动。窗口内容是按逻辑像素排的，箱子不变小就不会溢出；
+           缩放的效果来自"同一块逻辑面积在物理上变大"。 */
         w->x = w->x * W / ow;
         w->y = w->y * H / oh;
-        w->w = w->w * W / ow;
-        w->h = w->h * H / oh;
-        if (w->w < 260) {
-            w->w = 260;
-        }
-        if (w->h < 170) {
-            w->h = 170;
-        }
         if (w->maxed) {
             w->x = 0;
             w->y = TB;
             w->w = W;
             w->h = H - TASKBAR - TB;
+        }
+        if (w->w > W - 8) {
+            w->w = W - 8;
+        }
+        if (w->h > H - TASKBAR - TB - 8) {
+            w->h = H - TASKBAR - TB - 8;
+        }
+        if (w->h < 120) {
+            w->h = 120;
+        }
+        if (w->x < 6) {
+            w->x = 6;
+        }
+        if (w->x + w->w > W - 6) {
+            w->x = W - 6 - w->w;
+        }
+        if (w->y < TB + 4) {
+            w->y = TB + 4;
+        }
+        if (w->y + w->h > H - TASKBAR - 4) {
+            w->y = H - TASKBAR - 4 - w->h;
+        }
+        if (w->y < TB + 4) {
+            w->y = TB + 4;
         }
     }
     cx = cx * W / ow;
@@ -4096,64 +4115,111 @@ static void apps_click(struct win *w, int x, int y) {
     (void)x0;
 }
 
+/* ---------------- 设置面板（b116：分页 + 缩放档 + 高度自适应） ---------------- */
+
+static int g_set_tab = 0;   /* 0 外观 / 1 系统 */
+
+static int set_x0(struct win *w) { return w->x + 18; }
+static int set_inner(struct win *w) { return w->w - 36; }
+static int set_top(struct win *w) { return w->y + 76; }
+
+/* 壁纸网格的行高按窗口剩余高度算，画和点共用这一份，才不会错位 */
+static void set_grid(struct win *w, int *cols, int *ch, int *wy) {
+    int wx = set_top(w) + 34;
+    int avail = w->y + w->h - 10 - (wx + 26) - 92;
+    if (avail < 90) {
+        avail = 90;
+    }
+    int c2 = 4, r2 = 3;
+    int chh = (avail - (r2 - 1) * 30) / r2;
+    if (chh < 40) {
+        c2 = 6;
+        r2 = 2;
+        chh = (avail - 30) / r2;
+    }
+    if (chh > 74) {
+        chh = 74;
+    }
+    if (chh < 24) {
+        chh = 24;
+    }
+    *cols = c2;
+    *ch = chh;
+    *wy = wx;
+}
+
+static int set_grid_dy(struct win *w) {
+    int cols, ch, wy;
+    set_grid(w, &cols, &ch, &wy);
+    return wy + 26 + ((THEME_N + cols - 1) / cols) * (ch + 30) + 8;
+}
+
 static void draw_setting(struct win *w) {
-    int pad = 18;
-    int x0 = w->x + pad;
-    int inner = w->w - 2 * pad;
-    int wy = w->y + 52;
-    int cw = set_card_w(inner);
-    int ch = 74;
+    int x0 = set_x0(w);
+    int inner = set_inner(w);
 
-    /* b116：界面缩放在壁纸这行右边，三档胶囊，不占垂直空间 */
+    /* 页签 */
     {
-        static const int scv[3] = {100, 125, 150};
-        static const char *scl[3] = {"100%", "125%", "150%"};
-        int bx = x0 + inner - 3 * 56 - 12 - 20;
-        draw_text(bx - 40, wy, "缩放", 0x7E93ACu);
-        for (int i = 0; i < 3; i++) {
-            int px = bx + i * 62;
-            int on = (PSC == scv[i]);
-            round_fill(px, wy - 5, 56, 24, 8, on ? 0x2E6FD0u : 0x1A2637u);
-            round_stroke(px, wy - 5, 56, 24, 8, on ? C_ACCENT : 0x3A4E66u, 1);
-            int tw = text_width(scl[i]);
-            draw_text(px + (56 - tw) / 2, wy + 1, scl[i], on ? 0xF2F8FFu : 0x9FB3C9u);
+        static const char *nm[2] = {"外观", "系统"};
+        for (int i = 0; i < 2; i++) {
+            int bx = x0 + i * 92;
+            int on = (g_set_tab == i);
+            round_fill(bx, w->y + 44, 84, 26, 9, on ? 0x2E6FD0u : 0x1A2637u);
+            round_stroke(bx, w->y + 44, 84, 26, 9, on ? C_ACCENT : 0x3A4E66u, 1);
+            int tw = text_width(nm[i]);
+            draw_text(bx + (84 - tw) / 2, w->y + 49, nm[i], on ? 0xF2F8FFu : 0x9FB3C9u);
         }
     }
 
-    /* 壁纸 */
-    draw_text(x0, wy, "壁纸", 0x7E93ACu);
-    for (int i = 0; i < THEME_N; i++) {
-        int bx = x0 + (i % SET_COLS) * (cw + 10);
-        int by = set_row_y(w, i);
-        paint_card(bx, by, cw, ch, i);
-        round_stroke(bx, by, cw, ch, 10, (i == g_theme) ? C_ACCENT : 0x2B3F58u, 1);
-        if (i == g_theme) {
-            round_stroke(bx + 1, by + 1, cw - 2, ch - 2, 9, C_ACCENT, 1);
+    if (g_set_tab == 0) {
+        int top = set_top(w);
+        draw_text(x0, top, "界面缩放", 0x7E93ACu);
+        {
+            static const int scv[3] = {100, 125, 150};
+            static const char *scl[3] = {"100%", "125%", "150%"};
+            for (int i = 0; i < 3; i++) {
+                int px = x0 + inner - 3 * 62 + i * 62;
+                int on = (PSC == scv[i]);
+                round_fill(px, top - 5, 54, 24, 8, on ? 0x2E6FD0u : 0x1A2637u);
+                round_stroke(px, top - 5, 54, 24, 8, on ? C_ACCENT : 0x3A4E66u, 1);
+                int tw = text_width(scl[i]);
+                draw_text(px + (54 - tw) / 2, top + 1, scl[i], on ? 0xF2F8FFu : 0x9FB3C9u);
+            }
         }
-        int nw = text_width(theme_name[i]);
-        draw_text(bx + (cw - nw) / 2, by + ch + 5,
-                  theme_name[i], (i == g_theme) ? 0xE6EDF7u : 0x7E93ACu);
+        int cols, ch, wy;
+        set_grid(w, &cols, &ch, &wy);
+        draw_text(x0, wy, "壁纸", 0x7E93ACu);
+        int cw = (inner - (cols - 1) * 10) / cols;
+        for (int i = 0; i < THEME_N; i++) {
+            int bx = x0 + (i % cols) * (cw + 10);
+            int by = wy + 26 + (i / cols) * (ch + 30);
+            paint_card(bx, by, cw, ch, i);
+            round_stroke(bx, by, cw, ch, 10, (i == g_theme) ? C_ACCENT : 0x2B3F58u, 1);
+            if (i == g_theme) {
+                round_stroke(bx + 1, by + 1, cw - 2, ch - 2, 9, C_ACCENT, 1);
+            }
+            int nw = text_width(theme_name[i]);
+            draw_text(bx + (cw - nw) / 2, by + ch + 4, theme_name[i],
+                      (i == g_theme) ? 0xE6EDF7u : 0x7E93ACu);
+        }
+        int dy = set_grid_dy(w);
+        draw_text(x0, dy, "桌面", 0x7E93ACu);
+        int sy = dy + 24;
+        draw_text(x0, sy + 3, "显示桌面网格", 0xC7D6E8u);
+        {
+            int swx = x0 + inner - 46;
+            round_fill(swx, sy, 46, 24, 12, g_grid_on ? 0x2E6FD0u : 0x1A2637u);
+            round_stroke(swx, sy, 46, 24, 12, g_grid_on ? C_ACCENT : 0x3A4E66u, 1);
+            int kx = g_grid_on ? swx + 24 : swx + 3;
+            round_fill(kx, sy + 3, 18, 18, 9, g_grid_on ? 0xF2F8FFu : 0x7E93ACu);
+        }
+        return;
     }
 
-    /* 桌面 */
-    int dy = set_row_y(w, THEME_N - 1) + ch + 22 + 16;
-    draw_text(x0, dy, "桌面", 0x7E93ACu);
-    int sy = dy + 26;
-    draw_text(x0, sy + 3, "显示桌面网格", 0xC7D6E8u);
-    {
-        int swx = x0 + inner - 46;
-        round_fill(swx, sy, 46, 24, 12, g_grid_on ? 0x2E6FD0u : 0x1A2637u);
-        round_stroke(swx, sy, 46, 24, 12, g_grid_on ? C_ACCENT : 0x3A4E66u, 1);
-        int kx = g_grid_on ? swx + 24 : swx + 3;
-        round_fill(kx, sy + 3, 18, 18, 9, g_grid_on ? 0xF2F8FFu : 0x7E93ACu);
-    }
-
-    /* 关于本机 */
-    int ay = sy + 44;
-    draw_text(x0, ay, "关于本机", 0x7E93ACu);
-    int ly = ay + 24;
+    /* 系统页 */
+    int ly = set_top(w);
     draw_text(x0, ly, "系统：Quiddre VEK OS 0.2", 0xA8BBD2u);
-    draw_text(x0, ly + 21, "内核：QK 0.2 Basis（自研微内核）", 0xA8BBD2u);
+    draw_text(x0, ly + 22, "内核：QK 0.2 Basis（自研微内核）", 0xA8BBD2u);
     {
         char b[72];
         int k = 0;
@@ -4178,7 +4244,27 @@ static void draw_setting(struct win *w) {
             while (*p3) b[k++] = *p3++;
         }
         b[k] = 0;
-        draw_text(x0, ly + 42, b, 0xA8BBD2u);
+        draw_text(x0, ly + 44, b, 0xA8BBD2u);
+    }
+    {
+        char b[64];
+        int k = 0;
+        const char *p = "缩放：";
+        while (*p) b[k++] = *p++;
+        char num[12];
+        utoa10((unsigned)PSC, num);
+        for (int q = 0; num[q]; q++) b[k++] = num[q];
+        const char *p2 = "%  /  逻辑 ";
+        while (*p2) b[k++] = *p2++;
+        utoa10((unsigned)W, num);
+        for (int q = 0; num[q]; q++) b[k++] = num[q];
+        b[k++] = ' ';
+        b[k++] = 'x';
+        b[k++] = ' ';
+        utoa10((unsigned)H, num);
+        for (int q = 0; num[q]; q++) b[k++] = num[q];
+        b[k] = 0;
+        draw_text(x0, ly + 66, b, 0xA8BBD2u);
     }
     {
         char b[48];
@@ -4191,7 +4277,7 @@ static void draw_setting(struct win *w) {
         const char *p2 = " 个文件";
         while (*p2) b[k++] = *p2++;
         b[k] = 0;
-        draw_text(x0, ly + 63, b, 0xA8BBD2u);
+        draw_text(x0, ly + 88, b, 0xA8BBD2u);
     }
     {
         int n = (int)sys_tasks(lbuf, (int)sizeof(lbuf));
@@ -4211,9 +4297,8 @@ static void draw_setting(struct win *w) {
         const char *p2 = " 个（含本桌面）";
         while (*p2) b[k++] = *p2++;
         b[k] = 0;
-        draw_text(x0, ly + 84, b, 0xA8BBD2u);
+        draw_text(x0, ly + 110, b, 0xA8BBD2u);
     }
-    /* b109：显示器身份（EDID 解析结果），拿不到就整行不画 */
     {
         int ei[15];
         if ((int)sys_edid_info(ei) == 0 && ei[0]) {
@@ -4244,37 +4329,45 @@ static void draw_setting(struct win *w) {
                 while (*p5) b[k++] = *p5++;
             }
             b[k] = 0;
-            draw_text(x0, ly + 105, b, 0xA8BBD2u);
+            draw_text(x0, ly + 132, b, 0xA8BBD2u);
         }
     }
 }
 
 static void set_click(struct win *w, int x, int y) {
-    int pad = 18;
-    int x0 = w->x + pad;
-    int inner = w->w - 2 * pad;
-    int wy = w->y + 52;
-    int cw = set_card_w(inner);
-    int ch = 74;
+    int x0 = set_x0(w);
+    int inner = set_inner(w);
 
-    {
-        static const int scv[3] = {100, 125, 150};
-        int bx = x0 + inner - 3 * 56 - 12 - 20;
-        if (y >= wy - 8 && y < wy + 22) {
-            for (int i = 0; i < 3; i++) {
-                int px = bx + i * 62;
-                if (x >= px && x < px + 56) {
-                    set_scale(scv[i]);
-                    return;
-                }
+    if (y >= w->y + 42 && y < w->y + 74) {
+        for (int i = 0; i < 2; i++) {
+            int bx = x0 + i * 92;
+            if (x >= bx && x < bx + 84) {
+                g_set_tab = i;
+                return;
             }
         }
     }
-
+    if (g_set_tab != 0) {
+        return;
+    }
+    int top = set_top(w);
+    if (y >= top - 8 && y < top + 22) {
+        static const int scv[3] = {100, 125, 150};
+        for (int i = 0; i < 3; i++) {
+            int px = x0 + inner - 3 * 62 + i * 62;
+            if (x >= px && x < px + 54) {
+                set_scale(scv[i]);
+                return;
+            }
+        }
+    }
+    int cols, ch, wy;
+    set_grid(w, &cols, &ch, &wy);
+    int cw = (inner - (cols - 1) * 10) / cols;
     for (int i = 0; i < THEME_N; i++) {
-        int bx = x0 + (i % SET_COLS) * (cw + 10);
-        int by = set_row_y(w, i);
-        if (x >= bx && x < bx + cw && y >= by && y < by + ch) {
+        int bx = x0 + (i % cols) * (cw + 10);
+        int by = wy + 26 + (i / cols) * (ch + 30);
+        if (x >= bx && x < bx + cw && y >= by && y < by + ch + 18) {
             g_theme = i;
             g_light = theme_light[i];
             printf("[dsk] theme=%d light=%d\n", i, g_light);
@@ -4282,8 +4375,8 @@ static void set_click(struct win *w, int x, int y) {
             return;
         }
     }
-    int dy = set_row_y(w, THEME_N - 1) + ch + 22 + 16;
-    int sy = dy + 26;
+    int dy = set_grid_dy(w);
+    int sy = dy + 24;
     if (y >= sy - 4 && y < sy + 28) {
         int swx = x0 + inner - 46;
         if (x >= swx - 8 && x <= swx + 56) {
@@ -4305,9 +4398,9 @@ static void open_set(void) {
         w->x = 110;
         w->y = TB + 14;
         w->w = 552;
-        w->h = 660;
-        if (w->x + w->w > W - 16) w->x = W - 16 - w->w;
-        if (w->y + w->h > H - TASKBAR - 16) w->h = H - TASKBAR - 16 - w->y;
+        w->h = H - TASKBAR - 8 - w->y;
+        if (w->h < 380) w->h = 380;
+        if (w->x + w->w > W - 8) w->x = W - 8 - w->w;
     }
     {
         const char *t = "设置";

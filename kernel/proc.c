@@ -1048,6 +1048,52 @@ void syscall_dispatch(struct regs *r) {
         r->rax = err < 0 ? (uint64_t)-14 : (uint64_t)n;
         return;
     }
+    case 61: { /* pci_nic(uva)：把找到的网卡信息拷给用户（vendor/device/bar[]） */
+        struct pci_dev d;
+        for (unsigned i = 0; i < sizeof(d); i++) {
+            ((unsigned char *)&d)[i] = 0;
+        }
+        if (!pci_find_nic(&d)) {
+            r->rax = (uint64_t)-1;
+            return;
+        }
+        if (user_mem_out(r->rdi, &d, (uint32_t)sizeof(d)) != 0) {
+            r->rax = (uint64_t)-1;
+            return;
+        }
+        r->rax = 1;
+        return;
+    }
+    case 62: { /* dma_alloc(pages, u64 *out_phys)：分连续物理页并映射进调用者，返回虚拟地址 */
+        uint64_t pml4 = sched_cr3(sched_current());
+        uint64_t n = r->rdi;
+        if (!pml4 || n == 0 || n > 256) {
+            r->rax = (uint64_t)-1;
+            return;
+        }
+        uint64_t phys = pmm_alloc_contig(n);
+        if (!phys) {
+            r->rax = (uint64_t)-1;
+            return;
+        }
+        /* 清零：DMA 环要么全 0，要么描述符状态位乱飞 */
+        uint8_t *z = (uint8_t *)(phys + hhdm_offset());
+        for (uint64_t i = 0; i < n * 4096ull; i++) {
+            z[i] = 0;
+        }
+        static int dslot;
+        uint64_t base = 0x24000000ull + (uint64_t)dslot * 0x200000ull;
+        dslot = (dslot + 1) % 32;
+        for (uint64_t i = 0; i < n; i++) {
+            vmm_map_user_flags(pml4, base + i * 4096ull, phys + i * 4096ull,
+                               VMM_UP_RW | VMM_UP_NX);
+        }
+        if (r->rsi) {
+            user_mem_out(r->rsi, &phys, 8);
+        }
+        r->rax = base;
+        return;
+    }
     case 58: { /* mouse_info()：bit0 = 滚轮可用（IntelliMouse 四字节包） */
         r->rax = (uint64_t)(mouse_wheel() ? 1 : 0);
         return;

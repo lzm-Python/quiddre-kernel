@@ -34,6 +34,8 @@ long sys_tasks(char *buf, int max);
 long sys_edid_info(void *info);
 long sys_modes_info(void *out, int max);
 long sys_fs_key(void);
+long sys_pci_nic(void *out);
+void *sys_dma_alloc(int pages, unsigned long *phys);
 long sys_readdir(char *buf, int max);
 long sys_spawn_image(const void *img, unsigned len, const char *args);
 long sys_blob(const char *name, void *buf, unsigned max);
