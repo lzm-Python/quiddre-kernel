@@ -64,7 +64,8 @@ int mouse_wheel(void);
 int sched_on(void);
 void sched_boot(void);
 int sched_spawn(const char *name, void (*entry)(void));
-int sched_spawn_user(const char *name, uint64_t user_entry, uint64_t user_stack);
+int sched_spawn_user(const char *name, uint64_t user_entry, uint64_t user_stack,
+                     uint64_t cr3);
 int sched_set_cr3(int i, uint64_t cr3);
 uint64_t sched_cr3(int i);
 void sched_tick(struct regs *r);
@@ -386,6 +387,9 @@ const uint8_t *rtl8139_mac(void);
  * TCP 不在这里，等这块实机跑通再往上垒。 */
 enum { NET_IF_DOWN = 0, NET_IF_UP = 1 };
 int net_init(void);
+int netirq_install(void);
+int netirq_line(void);
+unsigned netirq_count(void);
 int net_service_start(void);
 int net_service_info(unsigned char mac[6], int *link);
 int net_service_send(const uint8_t *frame, int len);

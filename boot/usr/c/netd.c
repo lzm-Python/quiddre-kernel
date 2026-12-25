@@ -166,7 +166,7 @@ static int nic_up(void) {
     }
     reg_wr(R_CTRL, reg_rd(R_CTRL) | CTRL_SLU | CTRL_ASDE);
     reg_wr(R_IMS, 0);
-    reg_wr(R_ICR, 0xFFFFFFFFu);
+    reg_wr(R_ICR, 0xFFFFFFFFu); /* 先清干净，等描述符都挂好再开中断 */
     for (int i = 0; i < 128; i++) {
         reg_wr(R_MTA + (unsigned)i * 4, 0);
     }
@@ -244,6 +244,11 @@ static int nic_up(void) {
         spin_delay();
         g_link = (reg_rd(R_STATUS) & 2u) ? 1 : 0;
     }
+    /* b57：收完描述符、开好 RCTL 之后再放开接收中断：
+     * RXT0(0x80) 收帧计时、RXO(0x40) 溢出、RXDMT0(0x10) 空闲描述符见底。
+     * 中断进了内核（网卡由 netd 持有，但 IDT 只有内核有），内核读 ICR 清掉，
+     * 再叫醒睡在环通道上的 netd。 */
+    reg_wr(R_IMS, 0x80u | 0x40u | 0x10u);
     put("[netd] nic up: mac ");
     put_hex((ral >> 0) & 0xFF, 2);
     put(":");
@@ -895,6 +900,18 @@ static void frame_in(const unsigned char *f, int n) {
     ip_in(f + 14, n - 14);
 }
 
+/* 连收最多 n 帧，返回收到几帧 */
+static int net_pump(int n) {
+    int c = 0;
+    while (c < n) {
+        if (!rx_once()) {
+            break;
+        }
+        c++;
+    }
+    return c;
+}
+
 static int rx_once(void) {
     unsigned char buf[QK_NET_MAX];
     int n = rx_frame(buf, QK_NET_MAX);
@@ -974,32 +991,19 @@ int main(void) {
     for (;;) {
         struct qk_netreq q;
         int got = 0;
+        /* b57：每轮先看网卡，不管有没有请求要处理。
+         * 只把收帧放在"空闲分支"里的话，一旦内核连着来请求，
+         * 这一轮就永远走不到空闲，网卡里的帧跟着压死（b57 第一版就栽在这）。 */
+        net_pump(16);
         while (got < (int)sizeof(q)) {
             long n = sys_read(3, (unsigned char *)&q + got, sizeof(q) - got);
             if (n <= 0) {
-                /* b54：内核不再每帧来问一次，空闲时得自己收——
-                 * 收到的 TCP 帧投进共享环，由内核那边取走。 */
-                for (int k = 0; k < 16; k++) {
-                    if (!rx_once()) {
-                        break;
-                    }
-                }
-                /* b56：先连转 64 轮再睡。开机那几秒别的任务在抢 CPU，
-                 * sys_sleep(1) 实际会睡到 200 ms，网卡环里的 SYN-ACK
-                 * 就这么被压住、连接超时。空转 64 轮只花几十微秒，
-                 * 拿到帧就清零重新计。 */
-                static int spin;
-                if (++spin < 64) {
-                    if (g_ring) {
-                        g_ring->from_service++;
-                    }
-                    continue;
-                }
-                spin = 0;
-                sys_sleep(1);
+                /* b57：不再空转。睡在环的通道上，网卡中断一到内核就把
+                 * 本进程叫醒；8 ms 只是保险丝。 */
                 if (g_ring) {
                     g_ring->from_service++;
                 }
+                sys_net_ring_wait(8);
                 continue;
             }
             got += (int)n;
@@ -1012,13 +1016,23 @@ int main(void) {
                 q.len = QK_NET_MAX;
             }
             int gotf = 0;
+            unsigned long t0 = now_ms();
             while (gotf < (int)q.len) {
                 long n = sys_read(3, frame + gotf, (int)q.len - gotf);
                 if (n <= 0) {
-                    sys_sleep(1);
+                    if (now_ms() - t0 > 200) {
+                        break; /* 请求体没跟上：丢掉，别把整个收帧循环拖死 */
+                    }
+                    net_pump(4);
+                    sys_net_ring_wait(2);
                     continue;
                 }
                 gotf += (int)n;
+            }
+            if (gotf < (int)q.len) {
+                rep.status = -5;
+                sys_write(4, &rep, sizeof(rep));
+                continue;
             }
             rep.status = tx_frame(frame, (int)q.len);
 

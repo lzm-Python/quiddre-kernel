@@ -16,6 +16,9 @@
 #include "pinyin.h"
 #include "ci.h"
 
+static int g_fps;          /* b121：最近一次统计出来的帧率 */
+static int g_render_us;    /* b121：平均每帧花在 render 上的微秒 */
+
 static void open_edit(const char *nm);
 static void term_clear(void);
 
@@ -810,6 +813,9 @@ static int utf8_next(const char *s, unsigned int *cp) {
 }
 
 static void glyph_ascii(int x, int y, unsigned cp, unsigned fg) {
+    if (x >= gcx1 || x + FONT_W <= gcx0 || y >= gcy1 || y + FONT_H <= gcy0) {
+        return;
+    }
     const unsigned char *g = font8x16[cp - FONT_FIRST];
     for (int j = 0; j < FONT_H; j++) {
         int yy = y + j;
@@ -831,6 +837,10 @@ static void glyph_ascii(int x, int y, unsigned cp, unsigned fg) {
 }
 
 static void glyph_cjk(int x, int y, const unsigned char *g, unsigned fg) {
+    /* b121：整个字都在裁剪区外面就别画了，省 16 行循环 */
+    if (x >= gcx1 || x + CJK_W <= gcx0 || y >= gcy1 || y + CJK_H <= gcy0) {
+        return;
+    }
     fg = lc(fg);
     for (int j = 0; j < CJK_H; j++) {
         int yy = y + j;
@@ -4811,7 +4821,7 @@ static void draw_syswin(struct win *w) {
     int lh = 26;
     char b[96];
 
-    struct { const char *k; char v[44]; unsigned c; } rows[8];
+    struct { const char *k; char v[44]; unsigned c; } rows[12];
     int n = 0;
     int k;
     const char *s1 = "Quiddre VEK OS 0.2";
@@ -4840,6 +4850,21 @@ static void draw_syswin(struct win *w) {
     n++;
 
     /* b26：分辨率、开机时长、任务数，像现代系统那样把话说全 */
+    rows[n].k = "刷新";
+    k = 0;
+    {
+        char nb[12];
+        utoa10((unsigned)g_fps, nb);
+        k = sput(rows[n].v, k, nb);
+        k = sput(rows[n].v, k, " fps / ");
+        utoa10((unsigned)g_render_us, nb);
+        k = sput(rows[n].v, k, nb);
+        k = sput(rows[n].v, k, " us");
+        rows[n].v[k] = 0;
+    }
+    rows[n].c = C_TEXT;
+    n++;
+
     rows[n].k = "屏幕";
     k = 0;
     char num[12];
@@ -4981,7 +5006,35 @@ static void draw_dock(void) {
 
     const char *cr = "(C) 2026 Quiddre (LZM). All Rights Reserved.";
     int cw = text_width(cr);
-    draw_text((W - cw) / 2, H - 20, cr, 0x4E6478u);
+    int cxp = (W - cw) / 2;
+    draw_text(cxp, H - 20, cr, 0x4E6478u);
+    /* b121：帧率常驻在版权行右边，好不好看数字说话（0 表示还没统计出来） */
+    if (g_fps > 0) {
+        char fb[24];
+        char nb[12];
+        int k = 0;
+        const char *lb = "fps ";
+        for (int i = 0; lb[i]; i++) {
+            fb[k++] = lb[i];
+        }
+        utoa10((unsigned)g_fps, nb);
+        for (int i = 0; nb[i]; i++) {
+            fb[k++] = nb[i];
+        }
+        fb[k++] = ' ';
+        fb[k++] = '/';
+        fb[k++] = ' ';
+        utoa10((unsigned)(g_render_us / 1000), nb);
+        for (int i = 0; nb[i]; i++) {
+            fb[k++] = nb[i];
+        }
+        const char *ms = "ms";
+        for (int i = 0; ms[i]; i++) {
+            fb[k++] = ms[i];
+        }
+        fb[k] = 0;
+        draw_text(cxp + cw + 16, H - 20, fb, 0x4E6478u);
+    }
 }
 
 /* 电源菜单：Dock 最右那颗按下去才出来 */
@@ -5570,6 +5623,130 @@ static void blit(void) {
     }
 }
 
+/* b121：按脏矩形重画。
+   以前只要键盘、应用输出、悬停、时钟任何一样动了就整屏重画（1280x800 全刷），
+   打字和鼠标划过时就能感到一顿一顿的。现在把"变了的地方"记成矩形，
+   只重画那一块；有别的窗口压着、或者拿不准，就老老实实退回整屏。 */
+static int g_pdw[4];
+static int g_pdwn;
+static int g_pr_x0, g_pr_y0, g_pr_x1, g_pr_y1;
+static int g_pa;
+
+static void pd_all(void) {
+    g_pa = 1;
+}
+
+static void pd_win(int i) {
+    if (g_pa || i < 0 || i >= NWIN) {
+        return;
+    }
+    for (int k = 0; k < g_pdwn; k++) {
+        if (g_pdw[k] == i) {
+            return;
+        }
+    }
+    if (g_pdwn >= 4) {
+        g_pa = 1;
+        return;
+    }
+    g_pdw[g_pdwn++] = i;
+}
+
+static void pd_rect(int x0, int y0, int x1, int y1) {
+    if (g_pa || x1 <= x0 || y1 <= y0) {
+        return;
+    }
+    if (g_pr_x1 <= g_pr_x0) {
+        g_pr_x0 = x0;
+        g_pr_y0 = y0;
+        g_pr_x1 = x1;
+        g_pr_y1 = y1;
+        return;
+    }
+    if (x0 < g_pr_x0) g_pr_x0 = x0;
+    if (y0 < g_pr_y0) g_pr_y0 = y0;
+    if (x1 > g_pr_x1) g_pr_x1 = x1;
+    if (y1 > g_pr_y1) g_pr_y1 = y1;
+}
+
+/* b121：帧率自测。每 2 秒往内核日志打一行，好不好看数字说话 */
+static unsigned long long st_since;
+static unsigned long long st_sf_ns;
+static unsigned long long st_sp_ns;
+static int st_frames;
+static int st_full;
+static int st_part;
+
+static void pd_clear(void) {
+    g_pdwn = 0;
+    g_pr_x0 = 0;
+    g_pr_y0 = 0;
+    g_pr_x1 = 0;
+    g_pr_y1 = 0;
+    g_pa = 0;
+}
+
+/* 算出这一轮该刷的那一块。返回 0 表示只能整屏 */
+static int pd_bounds(int *bx0, int *by0, int *bx1, int *by1) {
+    if (g_pa) {
+        return 0;
+    }
+    if (g_pdwn == 0 && g_pr_x1 <= g_pr_x0) {
+        return 0;
+    }
+    int x0 = 1 << 20, y0 = 1 << 20, x1 = -1, y1 = -1;
+    for (int k = 0; k < g_pdwn; k++) {
+        struct win *w = &wins[g_pdw[k]];
+        if (!w->shown || w->min) {
+            return 0;
+        }
+        int ax0 = w->x - 22, ay0 = w->y - 22;
+        int ax1 = w->x + w->w + 22, ay1 = w->y + w->h + 22;
+        if (ax0 < x0) x0 = ax0;
+        if (ay0 < y0) y0 = ay0;
+        if (ax1 > x1) x1 = ax1;
+        if (ay1 > y1) y1 = ay1;
+    }
+    if (g_pr_x1 > g_pr_x0) {
+        if (g_pr_x0 < x0) x0 = g_pr_x0;
+        if (g_pr_y0 < y0) y0 = g_pr_y0;
+        if (g_pr_x1 > x1) x1 = g_pr_x1;
+        if (g_pr_y1 > y1) y1 = g_pr_y1;
+    }
+    if (x1 <= x0 || y1 <= y0) {
+        return 0;
+    }
+    /* b121：这里本来有道"别的窗口压着就整屏"的保险，其实多余：
+       render 从壁纸开始自底向上画，只刷这块时被压住的窗口会按原层次
+       重画一遍，像素照样对。去掉后，"终端 + 浏览器互相叠着"这种最常见的
+       桌面布局也能走局部重画。 */
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > W) x1 = W;
+    if (y1 > H) y1 = H;
+    /* b122：顶栏的时钟、底下的 Dock、最下面那行版权（还带着 fps 数字）
+       是每帧都按当前时间/状态重画的常驻界面。脏区只要碰到这三条，
+       就按整条宽来，否则局部重画会把上一帧的数字和图标留在旁边。 */
+    if (y0 < TB + 12) {
+        y0 = 0;
+        x0 = 0;
+        x1 = W;
+    }
+    if (y1 > H - TASKBAR - 26) {
+        y1 = H;
+        x0 = 0;
+        x1 = W;
+    }
+    if (x1 <= x0 || y1 <= y0) {
+        return 0;
+    }
+    *bx0 = x0;
+    *by0 = y0;
+    *bx1 = x1;
+    *by1 = y1;
+    return 1;
+}
+
 static void render(void) {
     if (g_cur_force >= 0 && --g_cur_hold <= 0) {
         g_cur_force = -1;
@@ -5579,7 +5756,14 @@ static void render(void) {
     draw_core();
     for (int k = 0; k < NWIN; k++) {
         int i = order[k];
-        if (!wins[i].shown || wins[i].min) {
+        struct win *wd = &wins[i];
+        if (!wd->shown || wd->min) {
+            continue;
+        }
+        /* b121：不在裁剪区里的窗口连排版都不做。终端一窗 80 行 × 100 字，
+           以前每帧都白算一遍，这是打字发涩的主因。 */
+        if (wd->x - 24 >= gcx1 || wd->x + wd->w + 24 <= gcx0 ||
+            wd->y - 24 >= gcy1 || wd->y + wd->h + 24 <= gcy0) {
             continue;
         }
         draw_window_frame(&wins[i], focused_win() == i);
@@ -6214,6 +6398,10 @@ int main(void) {
     prox_init();
     while (!g_quit) {
         int changed = 0;
+        /* b122：只敲字不动内容时，终端只刷输入行那一横条 */
+        int tc0 = tcount;
+        int ink_line = 0;
+        int did_draw = 0;
         prox_poll();
         /* 子进程收尸 */
         for (int r = 0; r < 4; r++) {
@@ -6237,6 +6425,7 @@ int main(void) {
             b[j] = 0;
             term_push(b);
             changed = 1;
+            pd_win(WIN_TERM);
             int dead_tid = (int)((reaped >> 8) & 0xFF);
             for (int wi = 0; wi < NWIN; wi++) {
                 if (wins[wi].kind == 2 && wins[wi].tid == dead_tid) {
@@ -6266,6 +6455,7 @@ int main(void) {
                 term_feed(ab, n);
                 CB = save;
                 changed = 1;
+                pd_win(wi);
             }
         }
 
@@ -6284,6 +6474,7 @@ int main(void) {
                 }
                 term_feed(b, n);
                 changed = 1;
+                pd_win(WIN_TERM);
             }
         }
 
@@ -6523,6 +6714,9 @@ int main(void) {
                     tinput[tlen++] = ch;
                     tinput[tlen] = 0;
                 }
+                /* b122：走到底的都是命令行这一路的输入，先当"只动输入行"，
+                   真往屏幕上推了新行（tcount 变了）再由下面自动降级 */
+                ink_line = 1;
                 changed = 1;
             }
         }
@@ -6531,6 +6725,31 @@ int main(void) {
            以前只看最后一条，重绘慢的那一下就把整次点击吞了——
            双击、点按钮偶发失灵就是这么来的。现在逐条看边沿。 */
         if (changed || dirty) {
+            /* b121：这些变化通常只影响焦点窗口，别整屏重画。
+               b122：终端里敲字连整个窗口都不用刷——输入行 + 候选条就占
+               窗口底下那一横条，把这条刷了像素就是对。 */
+            int fw = focused_win();
+            if (ink_line && tc0 == tcount && fw == WIN_TERM &&
+                wins[WIN_TERM].shown && !wins[WIN_TERM].min) {
+                struct win *tw = &wins[WIN_TERM];
+                int b0 = tw->y + tw->h - 96;
+                if (b0 < 0) {
+                    b0 = 0;
+                }
+                pd_rect(tw->x + 1, b0, tw->x + tw->w, tw->y + tw->h + 4);
+            } else if (fw >= 0 && fw < NWIN && wins[fw].shown && !wins[fw].min) {
+                pd_win(fw);
+            } else {
+                pd_all();
+            }
+            if (g_ime_on && plen > 0) {
+                int iw = 340;
+                if (iw > W - 80) {
+                    iw = W - 80;
+                }
+                int ix = (W - iw) / 2;
+                pd_rect(ix - 20, H - TASKBAR - 58, ix + iw + 20, H - TASKBAR - 18);
+            }
             only_cursor = 0;
         }
         int press_edge = 0, right_edge = 0;
@@ -6630,6 +6849,7 @@ int main(void) {
         }
         if (g_drag && (cbtn & 1)) {
             struct win *w = &wins[g_drag - 1];
+            int mo_x = w->x, mo_y = w->y, mo_w = w->w, mo_h = w->h; /* b122：拖动前的位置 */
             w->x = cx - drag_dx;
             w->y = cy - drag_dy;
             if (w->y < TB) {
@@ -6644,10 +6864,15 @@ int main(void) {
             if (w->y > H - TASKBAR - 40) {
                 w->y = H - TASKBAR - 40;
             }
+            /* b122：拖窗口就是"旧的这块补回来、新的这块画上去"，
+               不必把 1280x800 整个重排一遍 */
+            pd_rect(mo_x - 24, mo_y - 24, mo_x + mo_w + 24, mo_y + mo_h + 24);
+            pd_rect(w->x - 24, w->y - 24, w->x + w->w + 24, w->y + w->h + 24);
             changed = 1;
         }
         if (g_rsz && (cbtn & 1)) {
             struct win *w = &wins[g_rsz - 1];
+            int mo_x = w->x, mo_y = w->y, mo_w = w->w, mo_h = w->h; /* b122：缩放前的框 */
             int dx = cx - rsz_px;
             int dy = cy - rsz_py;
             int nx = rsz_x0, ny = rsz_y0, nw = rsz_w0, nh = rsz_h0;
@@ -6672,6 +6897,8 @@ int main(void) {
             w->w = nw;
             w->h = nh;
             w->maxed = 0;
+            pd_rect(mo_x - 24, mo_y - 24, mo_x + mo_w + 24, mo_y + mo_h + 24);
+            pd_rect(w->x - 24, w->y - 24, w->x + w->w + 24, w->y + w->h + 24);
             changed = 1;
         }
         if (!(cbtn & 1)) {
@@ -6698,6 +6925,7 @@ int main(void) {
             last_clock = now;
             g_clock = (unsigned)now;
             changed = 1; /* 时钟走一格就得重画，不然顶栏时间停在开机那一刻 */
+            pd_rect(W - 220, 0, W, TB + 10);
             only_cursor = 0;
         }
 
@@ -6721,35 +6949,88 @@ int main(void) {
         }
 
         if (changed || dirty) {
-            if (only_cursor) {
-                /* 只把光标旧位置和新位置两小块重画一遍 */
-                int x0 = ox0 < cx ? ox0 : cx;
-                int y0 = oy0 < cy ? oy0 : cy;
-                int x1 = (ox0 > cx ? ox0 : cx) + 34;
-                int y1 = (oy0 > cy ? oy0 : cy) + 38;
-                if (x0 < 0) { x0 = 0; }
-                if (y0 < 0) { y0 = 0; }
-                if (x1 > W) { x1 = W; }
-                if (y1 > H) { y1 = H; }
-                if (x1 > x0 && y1 > y0) {
-                    gcx0 = x0;
-                    gcy0 = y0;
-                    gcx1 = x1;
-                    gcy1 = y1;
-                } else {
-                    only_cursor = 0;
+            /* b122：这一帧如果光标也挪了，光标新旧两块也得进脏区，
+               否则局部重画会把人家的残影留在屏幕上 */
+            if (cx != ox0 || cy != oy0) {
+                pd_rect(cx - 20, cy - 22, cx + 42, cy + 42);
+                pd_rect(ox0 - 20, oy0 - 22, ox0 + 42, oy0 + 42);
+            }
+            int bx0 = 0, by0 = 0, bx1 = 0, by1 = 0;
+            int pd_ok = pd_bounds(&bx0, &by0, &bx1, &by1);
+            if (pd_ok) {
+                /* b122：这里以前有个致命的覆盖——pd_bounds 好不容易算出局部
+                   区域，下面那句"没走光标路径就整屏"又把它盖回全屏，于是
+                   局部重画从来没真生效过（数字上还看着像是快了一倍，其实
+                   量的是同一件事）。现在局部成功就直接用这块，不再动它。 */
+                gcx0 = bx0;
+                gcy0 = by0;
+                gcx1 = bx1;
+                gcy1 = by1;
+                only_cursor = 0;
+            } else {
+                if (only_cursor) {
+                    /* 只把光标旧位置和新位置两小块重画一遍。
+                       b122：光标不是从落点向右下长 34x38 的一个方块——彗星尾羽、
+                       I 形光标上方那颗蓝点、帮助形态的环都长在落点之外，
+                       以前上面的部分全被切在裁剪区外面，鼠标划过就留下一串残影。 */
+                    int x0 = (ox0 < cx ? ox0 : cx) - 20;
+                    int y0 = (oy0 < cy ? oy0 : cy) - 22;
+                    int x1 = (ox0 > cx ? ox0 : cx) + 42;
+                    int y1 = (oy0 > cy ? oy0 : cy) + 42;
+                    if (x0 < 0) { x0 = 0; }
+                    if (y0 < 0) { y0 = 0; }
+                    if (x1 > W) { x1 = W; }
+                    if (y1 > H) { y1 = H; }
+                    if (x1 > x0 && y1 > y0) {
+                        gcx0 = x0;
+                        gcy0 = y0;
+                        gcx1 = x1;
+                        gcy1 = y1;
+                    } else {
+                        only_cursor = 0;
+                    }
+                }
+                if (!only_cursor) {
+                    gcx0 = 0;
+                    gcy0 = 0;
+                    gcx1 = W;
+                    gcy1 = H;
                 }
             }
-            if (!only_cursor) {
-                gcx0 = 0;
-                gcy0 = 0;
-                gcx1 = W;
-                gcy1 = H;
-            }
+            unsigned long long rt0 = sys_clock();
             render();
+            did_draw = 1;
+            unsigned long long rt1 = sys_clock();
+            st_frames++;
+            if (pd_ok) {
+                st_part++;
+                st_sp_ns += rt1 - rt0;
+            } else {
+                st_full++;
+                st_sf_ns += rt1 - rt0;
+            }
+            if (st_since == 0) {
+                st_since = rt1;
+            } else if (rt1 - st_since >= 2000000000ull) {
+                unsigned long long el = rt1 - st_since;
+                int fps = (int)((unsigned long long)st_frames * 1000000000ull / el);
+                int fa = st_full ? (int)(st_sf_ns / st_full / 1000ull) : 0;
+                int pa = st_part ? (int)(st_sp_ns / st_part / 1000ull) : 0;
+                g_fps = fps;
+                g_render_us = st_frames ? (int)((st_sf_ns + st_sp_ns) / st_frames / 1000ull) : 0;
+                printf("[dsk] fps=%d full=%d(%dus) part=%d(%dus)\n", fps, st_full, fa, st_part, pa);
+                st_since = rt1;
+                st_sf_ns = 0;
+                st_sp_ns = 0;
+                st_frames = 0;
+                st_full = 0;
+                st_part = 0;
+            }
             dirty = 0;
+            pd_clear();
         }
-        sys_sleep(12);
+        /* b122：刚画过帧说明人正在动它，少睡一点把延迟让出来；闲着就多睡省电 */
+        sys_sleep(did_draw ? 4 : 12);
     }
     return 0;
 }

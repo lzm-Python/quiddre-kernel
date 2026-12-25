@@ -142,12 +142,11 @@ int elf_load_blob(const char *name, const uint8_t *blob, uint64_t size, uint64_t
     }
 
     (void)USER_STACK_TOP;
-    int t = sched_spawn_user(task, h->entry, stack_top);
+    int t = sched_spawn_user(task, h->entry, stack_top, pml4);
     if (t < 0) {
         kprintf("[elf] no free task slot\n");
         return -1;
     }
-    sched_set_cr3(t, pml4);
     if (pml4_out) {
         *pml4_out = pml4;
     }

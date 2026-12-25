@@ -185,7 +185,7 @@ int proc_spawn_user(const char *name, int slot) {
     kprintf("[user] %s: code %p <- phys %p, %d bytes\n", name, (void *)code_va, (void *)code_phys, n);
     kprintf("[user] %s: stack %p <- phys %p, top %p\n", name, (void *)stack_va, (void *)stack_phys, (void *)stack_top);
 
-    int t = sched_spawn_user(name, code_va, stack_top);
+    int t = sched_spawn_user(name, code_va, stack_top, 0);
     if (t < 0) {
         kprintf("[user] no free task slot for %s\n", name);
         return -1;
@@ -1105,6 +1105,11 @@ void syscall_dispatch(struct regs *r) {
         uint64_t pml4 = sched_cr3(sched_current());
         uint64_t va = netring_map_user(pml4);
         r->rax = va ? va : (uint64_t)-1;
+        return;
+    }
+    case 66: { /* net_ring_wait(ms)：睡在环的通道上，等网卡中断或 netd 推帧（b57） */
+        sched_block_timed_from(r, netring_chan(), r->rdi);
+        r->rax = 0;
         return;
     }
     case 65: { /* net_wake()：netd 投完一帧叫内核起来收（b55） */

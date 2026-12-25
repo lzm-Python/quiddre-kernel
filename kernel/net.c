@@ -1153,8 +1153,8 @@ void net_task(void) {
     tcp_selftest();
     tls_selftest();
     kprintf("[net] rx=%u tx=%u\n", (unsigned)g_rx_frames, (unsigned)g_tx_frames);
-    kprintf("[net] ring: pushed=%u dropped=%u slept=%u woken=%u polls=%u at %llu ms\n",
+    kprintf("[net] ring: pushed=%u dropped=%u slept=%u woken=%u polls=%u irq=%u(line %d) at %llu ms\n",
             netring_pushed(), netring_dropped(), netring_slept(), netring_woken(),
-            netring_polls(), (unsigned long long)timer_ticks());
+            netring_polls(), netirq_count(), netirq_line(), (unsigned long long)timer_ticks());
     sched_exit();
 }

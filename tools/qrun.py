@@ -132,6 +132,17 @@ def main():
                 mx, my = [int(v) for v in parts[1].split(",")]
                 move_to(mx, my)
                 press(2)   # qemu monitor: 2 = 右键（PS/2 包里是 bit1）
+            elif op == "drag" and len(parts) >= 3:
+                p0 = parts[1].split(",")
+                p1 = parts[2].split(",")
+                move_to(int(p0[0]), int(p0[1]))
+                time.sleep(0.2)
+                mon("mouse_button 1", 0.05)
+                time.sleep(0.2)
+                move_to(int(p1[0]), int(p1[1]))
+                time.sleep(0.3)
+                mon("mouse_button 0", 0.05)
+                time.sleep(0.3)
             elif op == "dclick" and len(parts) >= 2:
                 mx, my = [int(v) for v in parts[1].split(",")]
                 dbl(mx, my)

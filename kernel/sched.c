@@ -125,7 +125,8 @@ int sched_spawn(const char *name, void (*entry)(void)) {
         if (t->state != T_FREE) {
             continue;
         }
-        t->state = T_RUNNABLE;
+        /* 顺序要紧：字段全填好、栈帧也伪造好，最后才把 state 放成 RUNNABLE。
+         * 中途被计时器抢走的话，调度器看到一个半成品任务，跳进去就是野指针。 */
         t->user = 0;
         t->cr3 = 0;
         t->entry = entry;
@@ -143,6 +144,7 @@ int sched_spawn(const char *name, void (*entry)(void)) {
         }
         t->name[k] = 0;
         task_prime(t);
+        t->state = T_RUNNABLE;
         return i;
     }
     return -1;
@@ -250,7 +252,8 @@ uint64_t sched_cr3(int i) {
     return g_tasks[i].cr3;
 }
 
-int sched_spawn_user(const char *name, uint64_t user_entry, uint64_t user_stack) {
+int sched_spawn_user(const char *name, uint64_t user_entry, uint64_t user_stack,
+                     uint64_t cr3) {
     int slot = -1;
     for (int i = 0; i < MAX_TASKS; i++) {
         if (g_tasks[i].state == T_FREE) {
@@ -272,9 +275,12 @@ int sched_spawn_user(const char *name, uint64_t user_entry, uint64_t user_stack)
     {
         int i = slot;
         struct task *t = &g_tasks[i];
-        t->state = T_RUNNABLE;
+        /* b57：cr3 必须在挂上 RUNNABLE 之前就填好。
+         * 早期是在 spawn 返回之后才 sched_set_cr3，中间只要被计时器抢走一次，
+         * 调度器就会拿着 cr3=0（内核页表）去跑用户入口，
+         * 落在 0x1000000 上一条取指缺页 —— b52 那次冷启动 double fault 的邻居。 */
         t->user = 1;
-        t->cr3 = 0;
+        t->cr3 = cr3;
         t->entry = (void (*)(void))user_entry;
         t->kstack_top = (uint64_t)g_stacks[i] + KSTACK_SIZE;
         t->wake = 0;
@@ -293,6 +299,7 @@ int sched_spawn_user(const char *name, uint64_t user_entry, uint64_t user_stack)
         t->name[k] = 0;
         task_prime(t);
         ((struct regs *)(t->rsp))->rsp = user_stack;
+        t->state = T_RUNNABLE;
         return i;
     }
     return -1;

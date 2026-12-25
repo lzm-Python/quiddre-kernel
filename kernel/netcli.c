@@ -186,6 +186,7 @@ int net_service_start(void) {
     }
     kfile_give_pipe_at(g_req, 0, t, 3);   /* fd 3 读请求 */
     kfile_give_pipe_at(g_rep, 1, t, 4);   /* fd 4 写答复 */
+    netirq_install();   /* b57：网卡中断挂上，netd 不用空转 */
     kprintf("[netc] netd.qe running as task %d\n", t);
 
     g_ready = 1;
