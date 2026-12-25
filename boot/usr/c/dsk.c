@@ -502,6 +502,102 @@ static void ime_commit_buf(char *dst, int *dl, int max, int idx) {
     ppage = 0;
 }
 
+/* b119：应用窗口里的输入法前端。
+ * 应用只认字节流，不知道中文输入法存在：这里拦住拼音键，把选中的字编成
+ * UTF-8 再写进应用的输入 fd。控制键（Ctrl/Alt/方向/回车）原样放过去，
+ * 免得抢掉应用自己的快捷键。 */
+static int app_ime_out(int afd, int idx) {
+    char u[32];
+    int n = 0;
+    if (idx < 0 || idx >= pcn) {
+        return 0;
+    }
+    for (int g = 0; g < pcdn[idx] && g < 8; g++) {
+        unsigned short cp = pcd[idx][g];
+        if (!cp) {
+            break;
+        }
+        n += utf8_enc(cp, u + n);
+    }
+    if (n <= 0) {
+        return 0;
+    }
+    sys_write(afd, u, (size_t)n);
+    plen = 0;
+    pbuf[0] = 0;
+    pcn = 0;
+    ppage = 0;
+    return 1;
+}
+
+static int app_ime_feed(int afd, char ch) {
+    if (!g_ime) {
+        return 0;
+    }
+    if (ch >= 'a' && ch <= 'z') {
+        if (plen == 0) {
+            /* 新一轮拼音开始：先告诉应用"有人在打字"，让它把输入框切到编辑态。
+               b119 的应用只认字节流，没有这个信号就不知道字是由输入法送来的。 */
+            char sig = 1;
+            sys_write(afd, &sig, 1);
+        }
+        if (plen < 20) {
+            pbuf[plen++] = ch;
+            pbuf[plen] = 0;
+            ppage = 0;
+            py_lookup();
+        }
+        return 1;
+    }
+    if (ch == 8 || ch == 127) {
+        if (plen > 0) {
+            plen--;
+            pbuf[plen] = 0;
+            ppage = 0;
+            py_lookup();
+            return 1;
+        }
+        return 0;
+    }
+    if (ch == ' ') {
+        if (plen > 0 && pcn > 0) {
+            return app_ime_out(afd, 0);
+        }
+        if (plen > 0) {
+            /* 拼不出候选就把拼音原样落上去，别把键吞掉 */
+            for (int i = 0; i < plen; i++) {
+                sys_write(afd, &pbuf[i], 1);
+            }
+            plen = 0;
+            pbuf[0] = 0;
+            pcn = 0;
+            return 1;
+        }
+        return 0;
+    }
+    if (ch >= '1' && ch <= '9' && plen > 0 && pcn > 0) {
+        int k = ppage * 9 + (ch - '1');
+        if (k < pcn) {
+            return app_ime_out(afd, k);
+        }
+        return 0;
+    }
+    if ((ch == 0x11 || ch == 0x12) && plen > 0 && pcn > 0) {
+        int pages = (pcn + 8) / 9;
+        if (pages > 1) {
+            ppage = (ppage + (ch == 0x11 ? 1 : pages - 1)) % pages;
+        }
+        return 1;
+    }
+    if (ch == 27 && plen > 0) {
+        plen = 0;
+        pbuf[0] = 0;
+        pcn = 0;
+        return 1;
+    }
+    return 0;
+}
+
 /* 退格：按 UTF-8 边界退，别把汉字劈成半个 */
 static void tinput_back(void) {
     if (tlen <= 0) {
@@ -2773,7 +2869,10 @@ static void draw_terminal(struct win *w) {
     }
     /* 光标：细竖条 */
     fill_rect(px + 1, iny, 2, 16, C_ACCENT);
-    draw_ime(inx, iny - 34, w->x + w->w - pad, w->w - 2 * pad);
+    /* 候选条只在终端是焦点窗口时画，别和应用态的浮动候选条同时出现两份 */
+    if (focused_win() == WIN_TERM) {
+        draw_ime(inx, iny - 34, w->x + w->w - pad, w->w - 2 * pad);
+    }
 }
 
 /* ---------------- 文件管理器 ----------------
@@ -3002,7 +3101,9 @@ static void draw_files(struct win *w) {
         int cw2 = text_width(fnam);
         fill_rect(x0 + 18 + cw2 + 1, top + 7, 1, 15, 0x7FE3FFu);
         draw_text(x0 + 392, top + 7, "回车确认  Esc 取消", 0x7E93ACu);
-        draw_ime(x0 + 10, top + 30, x0 + 382, inner - 30);
+        if (focused_win() == WIN_FILES) {
+            draw_ime(x0 + 10, top + 30, x0 + 382, inner - 30);
+        }
     } else {
         draw_text(x0 + 12, top + 7, "QFS 根目录", 0xB8C6DAu);
         {
@@ -5334,6 +5435,15 @@ static void render(void) {
     if (g_cal) {
         draw_calendar();
     }
+    /* b119：应用窗口打字时的候选条，浮在 Dock 上方居中，不跟应用抢行缓冲 */
+    if (g_ime_on && plen > 0 && app_focus_in() >= 0) {
+        int iw = 340;
+        if (iw > W - 80) {
+            iw = W - 80;
+        }
+        int ix = (W - iw) / 2;
+        draw_ime(ix, H - TASKBAR - 48, ix + iw, iw);
+    }
     draw_cursor();
     blit();
 }
@@ -6015,6 +6125,19 @@ int main(void) {
                 if (ch != 0x18) {
                     int afd = app_focus_in();
                     if (afd >= 0) {
+                        if (ch == 0x1F) { /* Ctrl+Space 开关中文，应用里也得响应 */
+                            g_ime_on = !g_ime_on;
+                            g_ime = g_ime_on;
+                            plen = 0;
+                            pcn = 0;
+                            pbuf[0] = 0;
+                            changed = 1;
+                            continue;
+                        }
+                        if (app_ime_feed(afd, ch)) {
+                            changed = 1;
+                            continue;
+                        }
                         if (sys_write(afd, &ch, 1) == 1) {
                             changed = 1;
                         }

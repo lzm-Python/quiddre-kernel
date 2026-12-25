@@ -1624,7 +1624,7 @@ static void addr_set(const char *u) {
 /* 只重画整个窗口：地址栏 + 页的当前切段 */
 static void draw(int from, const char *note) {
     int total = g_seen ? g_seen : 0;
-    int pg = g_inter ? 18 : PAGE_LINES;
+    int pg = g_inter ? 17 : PAGE_LINES;   /* 留一行给底部的地址行，打字时才看得见 */
     if (from > total - 1) {
         from = total > pg ? total - pg : 0;
     }
@@ -1693,6 +1693,9 @@ static void draw(int from, const char *note) {
         out_str("\n  PgUp/PgDn 翻页 · 方向键滚动 · 打字改地址 · 回车打开 · Esc 清空\n");
         out_str("  Alt+←/→ 后退前进 · F5 刷新 · Alt+T 新标签 · F3 切标签\n");
         out_str("  Alt+B 存书签 · Alt+L 看书签 · Alt+D 删 · Alt+H 清历史\n");
+        out_str("  地址 ");
+        out_str(g_addr);
+        out_str(g_fresh ? "\n" : "_\n");
     } else {
         out_str("  共 ");
         out_num((unsigned)total);
@@ -2023,7 +2026,17 @@ static int run_interactive(const char *start) {
                 draw(from, 0);
                 continue;
             }
-            if (c >= 32 && c < 127) {
+            if (c == 0x01) { /* 外壳通知：开始编辑地址栏，清掉当前页那串 */
+                if (g_fresh) {
+                    g_addrlen = 0;
+                    g_addr[0] = 0;
+                    g_fresh = 0;
+                }
+                draw(from, 0);
+                continue;
+            }
+            if ((c >= 32 && c < 127) || (unsigned char)c >= 0x80) {
+                /* 高位字节是外壳输入法送来的 UTF-8，按字节收下，显示交给外壳排字 */
                 if (g_fresh) {
                     g_addrlen = 0;
                     g_addr[0] = 0;

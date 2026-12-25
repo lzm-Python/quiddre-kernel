@@ -15,7 +15,7 @@
 #define ELF_MACHINE 62 /* x86-64 */
 
 #define USER_STACK_TOP  0x2000000ull
-#define USER_STACK_PGS  3
+#define USER_STACK_PGS  8
 
 struct elf64_ehdr {
     uint32_t magic;
