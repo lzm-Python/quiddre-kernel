@@ -293,6 +293,588 @@ static int rx_frame(unsigned char *out, int max) {
     return len;
 }
 
+/* ---------- IP 层（b52：从 kernel/net.c 搬过来的 ARP/UDP/DHCP/DNS/ICMP） ----------
+ *
+ * 搬过来的理由跟 b51 一样：这些协议只依赖"发一帧、取一帧"，而这两个原语
+ * 现在就在本进程里。留在内核只会让 ring0 继续持有 IP 地址、ARP 表、DNS 事务号
+ * 这些"网络状态"，kernel 那边就永远退不成纯协议层。
+ *
+ * 只有 TCP/TLS 还留在内核：它们依赖内核定时器与重传，netd 里没有时钟。
+ */
+static unsigned char g_ip[4], g_mask[4], g_gw[4], g_dns[4];
+static unsigned int g_ip_id;
+
+static void mzero(void *d, int n) {
+    unsigned char *p = (unsigned char *)d;
+    for (int i = 0; i < n; i++) p[i] = 0;
+}
+
+static void mcopy(void *d, const void *s, int n) {
+    unsigned char *a = (unsigned char *)d;
+    const unsigned char *b = (const unsigned char *)s;
+    for (int i = 0; i < n; i++) a[i] = b[i];
+}
+
+static int meqn(const void *x, const void *y, int n) {
+    const unsigned char *a = (const unsigned char *)x;
+    const unsigned char *b = (const unsigned char *)y;
+    for (int i = 0; i < n; i++) if (a[i] != b[i]) return 0;
+    return 1;
+}
+
+static unsigned short rd16(const unsigned char *p) {
+    return (unsigned short)(((unsigned)p[0] << 8) | p[1]);
+}
+
+static void wr16(unsigned char *p, unsigned short v) {
+    p[0] = (unsigned char)(v >> 8);
+    p[1] = (unsigned char)v;
+}
+
+static unsigned int rd32(const unsigned char *p) {
+    return ((unsigned int)p[0] << 24) | ((unsigned int)p[1] << 16) |
+           ((unsigned int)p[2] << 8) | p[3];
+}
+
+static void wr32(unsigned char *p, unsigned int v) {
+    p[0] = (unsigned char)(v >> 24);
+    p[1] = (unsigned char)(v >> 16);
+    p[2] = (unsigned char)(v >> 8);
+    p[3] = (unsigned char)v;
+}
+
+static unsigned int sum16(const unsigned char *p, int n) {
+    unsigned int s = 0;
+    for (int i = 0; i + 1 < n; i += 2) {
+        s += ((unsigned int)p[i] << 8) | p[i + 1];
+    }
+    if (n & 1) {
+        s += (unsigned int)p[n - 1] << 8;
+    }
+    return s;
+}
+
+static unsigned short fold16(unsigned int s) {
+    while (s >> 16) {
+        s = (s & 0xFFFF) + (s >> 16);
+    }
+    return (unsigned short)~s;
+}
+
+/* ---------- ARP ---------- */
+struct arp_ent {
+    unsigned char ip[4];
+    unsigned char mac[6];
+    int valid;
+};
+
+static struct arp_ent g_arp[8];
+static int g_arp_next;
+
+static void arp_learn(const unsigned char *ip, const unsigned char *mac) {
+    for (int i = 0; i < 8; i++) {
+        if (g_arp[i].valid && meqn(g_arp[i].ip, ip, 4)) {
+            mcopy(g_arp[i].mac, mac, 6);
+            return;
+        }
+    }
+    struct arp_ent *e = &g_arp[g_arp_next];
+    g_arp_next = (g_arp_next + 1) % 8;
+    mcopy(e->ip, ip, 4);
+    mcopy(e->mac, mac, 6);
+    e->valid = 1;
+}
+
+static int arp_lookup(const unsigned char *ip, unsigned char mac[6]) {
+    for (int i = 0; i < 8; i++) {
+        if (g_arp[i].valid && meqn(g_arp[i].ip, ip, 4)) {
+            mcopy(mac, g_arp[i].mac, 6);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void arp_send(unsigned short op, const unsigned char *tha, const unsigned char *tpa) {
+    unsigned char f[42];
+    static const unsigned char bcast[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+    mcopy(f, op == 1 ? bcast : tha, 6);
+    mcopy(f + 6, g_mac, 6);
+    wr16(f + 12, 0x0806);
+    wr16(f + 14, 1);
+    wr16(f + 16, 0x0800);
+    f[18] = 6;
+    f[19] = 4;
+    wr16(f + 20, op);
+    mcopy(f + 22, g_mac, 6);
+    mcopy(f + 28, g_ip, 4);
+    mcopy(f + 32, op == 1 ? bcast : tha, 6);
+    mcopy(f + 38, tpa, 4);
+    tx_frame(f, 42);
+}
+
+static void arp_in(const unsigned char *p, int n) {
+    if (n < 28) {
+        return;
+    }
+    unsigned short op = rd16(p + 6);
+    const unsigned char *sha = p + 8;
+    const unsigned char *spa = p + 14;
+    if (op == 1) {
+        if (meqn(spa, g_ip, 4)) {
+            arp_send(2, sha, spa);
+        }
+        return;
+    }
+    if (op == 2) {
+        arp_learn(spa, sha);
+    }
+}
+
+/* ---------- IPv4 发送 ---------- */
+static unsigned char g_frame[1600];
+
+static int ip_send(const unsigned char dm[6], const unsigned char dip[4],
+                   unsigned char proto, const void *payload, int n) {
+    int total = 20 + n;
+    if (total > 1500) {
+        return -1;
+    }
+    unsigned char *f = g_frame;
+    mcopy(f, dm, 6);
+    mcopy(f + 6, g_mac, 6);
+    wr16(f + 12, 0x0800);
+    unsigned char *ip = f + 14;
+    mzero(ip, 20);
+    ip[0] = 0x45;
+    wr16(ip + 2, (unsigned short)total);
+    wr16(ip + 4, (unsigned short)g_ip_id++);
+    wr16(ip + 6, 0x4000);
+    ip[8] = 64;
+    ip[9] = proto;
+    mcopy(ip + 12, g_ip, 4);
+    mcopy(ip + 16, dip, 4);
+    wr16(ip + 10, fold16(sum16(ip, 20)));
+    mcopy(ip + 20, payload, n);
+    return tx_frame(f, 14 + total);
+}
+
+static const unsigned char *next_hop(const unsigned char *dip) {
+    for (int i = 0; i < 4; i++) {
+        if ((dip[i] & g_mask[i]) != (g_ip[i] & g_mask[i])) {
+            return g_gw;
+        }
+    }
+    return dip;
+}
+
+/* 等 ARP：private 的轮询循环，timeout_ms 用 sys_sleep 折算 */
+static int rx_once(void);
+static int arp_wait(const unsigned char *ip, unsigned char mac[6], int loops) {
+    if (arp_lookup(ip, mac)) {
+        return 1;
+    }
+    arp_send(1, ip, ip);
+    for (int i = 0; i < loops; i++) {
+        rx_once();
+        if (arp_lookup(ip, mac)) {
+            return 1;
+        }
+        sys_sleep(2);
+    }
+    return arp_lookup(ip, mac);
+}
+
+static int udp_send(const unsigned char dm[6], const unsigned char dip[4],
+                    unsigned short sport, unsigned short dport, const void *pl, int n) {
+    unsigned char pkt[600];
+    if (n > 560) {
+        return -1;
+    }
+    int l = 8 + n;
+    wr16(pkt, sport);
+    wr16(pkt + 2, dport);
+    wr16(pkt + 4, (unsigned short)l);
+    wr16(pkt + 6, 0);
+    mcopy(pkt + 8, pl, n);
+    return ip_send(dm, dip, 17, pkt, l);
+}
+
+/* ---------- ICMP ---------- */
+static volatile int g_ping_got;
+static unsigned short g_ping_seq;
+
+static void icmp_in(const unsigned char *src, const unsigned char *p, int n) {
+    (void)src;
+    if (n < 8 || p[0] != 0) {
+        return;
+    }
+    if (rd16(p + 4) != 0x514B || rd16(p + 6) != g_ping_seq) {
+        return;
+    }
+    g_ping_got = 1;
+}
+
+/* ---------- DHCP ---------- */
+static volatile int g_dhcp_phase;
+static unsigned int g_dhcp_xid;
+static unsigned char g_dhcp_yi[4], g_dhcp_msk[4], g_dhcp_rtr[4], g_dhcp_dns[4], g_dhcp_srv[4];
+
+static int dhcp_build(unsigned char *p, int type, const unsigned char *req_ip) {
+    mzero(p, 300);
+    p[0] = 1;
+    p[1] = 1;
+    p[2] = 6;
+    wr32(p + 4, g_dhcp_xid);
+    wr16(p + 10, 0x8000);
+    mcopy(p + 28, g_mac, 6);
+    wr32(p + 236, 0x63825363u);
+    int i = 240;
+    p[i++] = 53;
+    p[i++] = 1;
+    p[i++] = (unsigned char)type;
+    if (type == 3 && req_ip) {
+        p[i++] = 50;
+        p[i++] = 4;
+        mcopy(p + i, req_ip, 4);
+        i += 4;
+    }
+    if (g_dhcp_srv[0] || g_dhcp_srv[1] || g_dhcp_srv[2] || g_dhcp_srv[3]) {
+        p[i++] = 54;
+        p[i++] = 4;
+        mcopy(p + i, g_dhcp_srv, 4);
+        i += 4;
+    }
+    p[i++] = 12;
+    p[i++] = 8;
+    mcopy(p + i, "QBROWSER", 8);
+    i += 8;
+    p[i++] = 255;
+    return i;
+}
+
+static void dhcp_in(const unsigned char *p, int n) {
+    if (n < 240 || !meqn(p + 28, g_mac, 6)) {
+        return;
+    }
+    if (rd32(p + 236) != 0x63825363u) {
+        return;
+    }
+    int type = 0;
+    int i = 240;
+    while (i < n) {
+        unsigned char c = p[i++];
+        if (c == 255) {
+            break;
+        }
+        if (c == 0) {
+            continue;
+        }
+        if (i >= n) {
+            break;
+        }
+        unsigned char l = p[i++];
+        if (i + l > n) {
+            break;
+        }
+        const unsigned char *o = p + i;
+        if (c == 53 && l >= 1) {
+            type = o[0];
+        } else if (c == 54 && l >= 4) {
+            mcopy(g_dhcp_srv, o, 4);
+        } else if (c == 1 && l >= 4) {
+            mcopy(g_dhcp_msk, o, 4);
+        } else if (c == 3 && l >= 4) {
+            mcopy(g_dhcp_rtr, o, 4);
+        } else if (c == 6 && l >= 4) {
+            mcopy(g_dhcp_dns, o, 4);
+        }
+        i += l;
+    }
+    if (type == 2) {
+        if (p[16] || p[17] || p[18] || p[19]) {
+            mcopy(g_dhcp_yi, p + 16, 4);
+            if (g_dhcp_phase < 2) {
+                g_dhcp_phase = 2;
+            }
+        }
+    } else if (type == 5) {
+        mcopy(g_dhcp_yi, p + 16, 4);
+        if (g_dhcp_phase < 1) {
+            g_dhcp_phase = 1;
+        }
+    }
+}
+
+static int netd_dhcp(void) {
+    static const unsigned char bcast_ip[4] = {255, 255, 255, 255};
+    static const unsigned char bcast_mac[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+    unsigned char pkt[300];
+    g_dhcp_xid = 0x514B5142u ^ (unsigned int)(g_ip_id * 2654435761u);
+    mzero(g_dhcp_srv, 4);
+    mzero(g_dhcp_msk, 4);
+    mzero(g_dhcp_rtr, 4);
+    mzero(g_dhcp_dns, 4);
+
+    g_dhcp_phase = 0;
+    for (int round = 0; round < 4 && g_dhcp_phase == 0; round++) {
+        int l = dhcp_build(pkt, 1, 0);
+        udp_send(bcast_mac, bcast_ip, 68, 67, pkt, l);
+        for (int k = 0; k < 250; k++) {
+            rx_once();
+            if (g_dhcp_phase != 0) {
+                break;
+            }
+            sys_sleep(4);
+        }
+        if (g_dhcp_phase == 0) {
+            put("[netd] dhcp: no offer, resend\n");
+        }
+    }
+    if (g_dhcp_phase != 1 && g_dhcp_phase != 2) {
+        return 0;
+    }
+    put("[netd] dhcp ");
+    put(g_dhcp_phase == 2 ? "ack " : "offer ");
+    for (int i = 0; i < 4; i++) {
+        put_hex(g_dhcp_yi[i], 2);
+        if (i < 3) put(".");
+    }
+    put("\n");
+
+    if (g_dhcp_phase == 1) {
+        g_dhcp_phase = 0;
+        for (int round = 0; round < 4 && g_dhcp_phase != 2; round++) {
+            int l = dhcp_build(pkt, 3, g_dhcp_yi);
+            udp_send(bcast_mac, bcast_ip, 68, 67, pkt, l);
+            g_dhcp_phase = 0;
+            for (int k = 0; k < 250; k++) {
+                rx_once();
+                if (g_dhcp_phase == 2) {
+                    break;
+                }
+                sys_sleep(4);
+            }
+        }
+        if (g_dhcp_phase != 2) {
+            return 0;
+        }
+    }
+
+    mcopy(g_ip, g_dhcp_yi, 4);
+    if (!g_dhcp_msk[0] && !g_dhcp_msk[1] && !g_dhcp_msk[2] && !g_dhcp_msk[3]) {
+        static const unsigned char m24[4] = {255, 255, 255, 0};
+        mcopy(g_mask, m24, 4);
+    } else {
+        mcopy(g_mask, g_dhcp_msk, 4);
+    }
+    mcopy(g_gw, g_dhcp_rtr, 4);
+    mcopy(g_dns, g_dhcp_dns, 4);
+    if (!g_gw[0] && !g_gw[1] && !g_gw[2] && !g_gw[3]) {
+        g_gw[0] = g_ip[0];
+        g_gw[1] = g_ip[1];
+        g_gw[2] = g_ip[2];
+        g_gw[3] = 1;
+    }
+    if (!g_dns[0] && !g_dns[1] && !g_dns[2] && !g_dns[3]) {
+        mcopy(g_dns, g_gw, 4);
+    }
+    return 1;
+}
+
+/* ---------- DNS ---------- */
+static volatile int g_dns_done;
+static unsigned short g_dns_id;
+static unsigned char g_dns_a[4];
+
+static int dns_skip_name(const unsigned char *p, int n, int i) {
+    while (i < n) {
+        unsigned char c = p[i];
+        if (c == 0) {
+            return i + 1;
+        }
+        if ((c & 0xC0) == 0xC0) {
+            return i + 2;
+        }
+        i += 1 + (int)c;
+    }
+    return -1;
+}
+
+static void dns_in(const unsigned char *p, int n) {
+    if (n < 12 || rd16(p) != g_dns_id || !(p[2] & 0x80)) {
+        return;
+    }
+    int qd = rd16(p + 4);
+    int an = rd16(p + 6);
+    int i = 12;
+    for (int k = 0; k < qd; k++) {
+        i = dns_skip_name(p, n, i);
+        if (i < 0) return;
+        i += 4;
+    }
+    for (int k = 0; k < an; k++) {
+        i = dns_skip_name(p, n, i);
+        if (i < 0) return;
+        if (i + 10 > n) return;
+        unsigned short type = rd16(p + i);
+        unsigned short klass = rd16(p + i + 2);
+        unsigned short rdlen = rd16(p + i + 8);
+        int rdoff = i + 10;
+        if (rdoff + rdlen > n) return;
+        if (type == 1 && klass == 1 && rdlen == 4) {
+            mcopy(g_dns_a, p + rdoff, 4);
+            g_dns_done = 1;
+            return;
+        }
+        i = rdoff + rdlen;
+    }
+}
+
+static int dns_build(unsigned char *p, int max, const char *name) {
+    mzero(p, max);
+    wr16(p, g_dns_id);
+    p[2] = 0x01;
+    wr16(p + 4, 1);
+    int i = 12;
+    const char *s = name;
+    while (*s) {
+        const char *dot = s;
+        while (*dot && *dot != '.') dot++;
+        int l = (int)(dot - s);
+        if (l <= 0 || l > 63 || i + 1 + l >= max - 6) {
+            return -1;
+        }
+        p[i++] = (unsigned char)l;
+        mcopy(p + i, s, l);
+        i += l;
+        s = (*dot == '.') ? dot + 1 : dot;
+    }
+    p[i++] = 0;
+    wr16(p + i, 1);
+    i += 2;
+    wr16(p + i, 1);
+    i += 2;
+    return i;
+}
+
+static int netd_dns(const char *name, unsigned char ip[4]) {
+    unsigned char pkt[512];
+    unsigned char mac[6];
+    if (!arp_wait(next_hop(g_dns), mac, 500)) {
+        put("[netd] dns: no arp for server\n");
+        return 0;
+    }
+    g_dns_id = (unsigned short)(g_ip_id * 40503u + 0x1234);
+    g_dns_done = 0;
+    int l = dns_build(pkt, sizeof(pkt), name);
+    if (l < 0) {
+        return 0;
+    }
+    unsigned short id = g_dns_id;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        g_dns_id = id;
+        udp_send(mac, g_dns, (unsigned short)(40000 + (id & 0x3FF)), 53, pkt, l);
+        for (int k = 0; k < 500; k++) {
+            rx_once();
+            if (g_dns_done) {
+                mcopy(ip, g_dns_a, 4);
+                return 1;
+            }
+            sys_sleep(4);
+        }
+    }
+    return 0;
+}
+
+/* ---------- 收包分发 ---------- */
+static void ip_in(const unsigned char *p, int n) {
+    if (n < 20) return;
+    int ihl = (p[0] & 0xF) * 4;
+    if (ihl < 20 || n < ihl) return;
+    int tot = rd16(p + 2);
+    if (tot < ihl || tot > n) tot = n;
+    unsigned char proto = p[9];
+    if (rd16(p + 6) & 0x1FFF) return;
+    const unsigned char *src = p + 12;
+    (void)src;
+    if (proto == 1) {
+        icmp_in(src, p + ihl, tot - ihl);
+    } else if (proto == 17) {
+        const unsigned char *u = p + ihl;
+        int ul = tot - ihl;
+        if (ul < 8) return;
+        int sport = rd16(u);
+        int dport = rd16(u + 2);
+        int len = rd16(u + 4);
+        if (len < 8 || len > ul) len = ul;
+        if (dport == 68 && sport == 67) {
+            dhcp_in(u + 8, len - 8);
+        } else if (sport == 53 && dport >= 40000) {
+            dns_in(u + 8, len - 8);
+        }
+    }
+}
+
+static void frame_in(const unsigned char *f, int n) {
+    if (n < 14) return;
+    unsigned short et = rd16(f + 12);
+    if (et == 0x0806) {
+        arp_in(f + 14, n - 14);
+    } else if (et == 0x0800) {
+        ip_in(f + 14, n - 14);
+    }
+}
+
+static int rx_once(void) {
+    unsigned char buf[QK_NET_MAX];
+    int n = rx_frame(buf, QK_NET_MAX);
+    if (n <= 0) {
+        return 0;
+    }
+    frame_in(buf, n);
+    return 1;
+}
+
+static int icmp_ping(const unsigned char ip[4], int seq, int loops) {
+    unsigned char pkt[40];
+    unsigned char mac[6];
+    if (!arp_wait(next_hop(ip), mac, 500)) {
+        return 0;
+    }
+    mzero(pkt, sizeof(pkt));
+    pkt[0] = 8;
+    wr16(pkt + 4, 0x514B);
+    wr16(pkt + 6, (unsigned short)seq);
+    for (int i = 8; i < 40; i++) pkt[i] = (unsigned char)(0x40 + i);
+    wr16(pkt + 2, fold16(sum16(pkt, 40)));
+    g_ping_seq = (unsigned short)seq;
+    g_ping_got = 0;
+    if (ip_send(mac, ip, 1, pkt, 40) < 0) {
+        return 0;
+    }
+    for (int k = 0; k < loops; k++) {
+        rx_once();
+        if (g_ping_got) return 1;
+        sys_sleep(2);
+    }
+    return 0;
+}
+
+/* 从 fd3 把请求体读满；读不到返回 0 */
+static int read_body(unsigned char *dst, int n) {
+    int got = 0;
+    while (got < n) {
+        long r = sys_read(3, dst + got, n - got);
+        if (r <= 0) {
+            sys_sleep(1);
+            continue;
+        }
+        got += (int)r;
+    }
+    return 1;
+}
+
 int main(void) {
     put("[netd] 起来了，这次真的接管网卡\n");
     if (!nic_up()) {
@@ -352,6 +934,57 @@ int main(void) {
             sys_write(4, &rep, sizeof(rep));
             sys_write(4, &info, sizeof(info));
             continue;
+        } else if (q.op == QK_NET_ARP) {
+            /* 体入 ip[4] → 体出 mac[6]；ARP 表里没有再发一次请求 */
+            unsigned char ip[4];
+            unsigned char mac[6];
+            if (q.len != 4 || !read_body(ip, 4)) {
+                rep.status = -2;
+            } else {
+                rep.status = arp_wait(ip, mac, 500) ? 0 : -1;
+                if (rep.status == 0) {
+                    mcopy(frame, mac, 6);
+                    rep.len = 6;
+                }
+            }
+        } else if (q.op == QK_NET_DHCP) {
+            struct qk_netipinfo info;
+            rep.status = netd_dhcp() ? 0 : -1;
+            if (rep.status == 0) {
+                rep.len = (unsigned)sizeof(info);
+                mcopy(info.ip, g_ip, 4);
+                mcopy(info.mask, g_mask, 4);
+                mcopy(info.gw, g_gw, 4);
+                mcopy(info.dns, g_dns, 4);
+                sys_write(4, &rep, sizeof(rep));
+                sys_write(4, &info, sizeof(info));
+                continue;
+            }
+        } else if (q.op == QK_NET_DNS) {
+            /* 体入域名串（最多 127） → 体出 ip[4] */
+            char name[128];
+            unsigned char ip[4];
+            if (q.len == 0 || q.len > 127) {
+                rep.status = -2;
+            } else if (!read_body((unsigned char *)name, (int)q.len)) {
+                rep.status = -2;
+            } else {
+                name[q.len] = 0;
+                rep.status = netd_dns(name, ip) ? 0 : -1;
+                if (rep.status == 0) {
+                    mcopy(frame, ip, 4);
+                    rep.len = 4;
+                }
+            }
+        } else if (q.op == QK_NET_PING) {
+            unsigned char body[6];
+            unsigned char ip[4];
+            if (q.len != 6 || !read_body(body, 6)) {
+                rep.status = -2;
+            } else {
+                mcopy(ip, body, 4);
+                rep.status = icmp_ping(ip, (int)rd16(body + 4), 1000) ? 0 : -1;
+            }
         } else {
             rep.status = -2;
         }

@@ -28,15 +28,32 @@ struct qk_netinfo {
     unsigned char pad[1];
 };
 
+/* DHCP 拿到的四元组（b52）：内核自己不再发 DHCP，问 netd 要结果 */
+struct qk_netipinfo {
+    unsigned char ip[4];
+    unsigned char mask[4];
+    unsigned char gw[4];
+    unsigned char dns[4];
+};
+
 #define QK_NET_MAX 1514
 #define QK_NET_SVC_REQ "netd.req"
 #define QK_NET_SVC_REP "netd.rp"
 #define QK_NET_SVC_INFO "netd.info"
 
-enum { QK_NET_SEND = 1, QK_NET_RECV = 2, QK_NET_INFO = 3 };
+enum {
+    QK_NET_SEND = 1,   /* 收一帧原始以太网帧去发 */
+    QK_NET_RECV = 2,   /* 取一帧进来的原始帧 */
+    QK_NET_INFO = 3,   /* 身份：MAC + 链路 */
+    QK_NET_ARP  = 4,   /* 体入 ip[4]，体出 mac[6] */
+    QK_NET_DHCP = 5,   /* 无体入，体出 qk_netipinfo */
+    QK_NET_DNS  = 6,   /* 体入域名串，体出 ip[4] */
+    QK_NET_PING = 7    /* 体入 {ip[4], seq[2]}，status 0 = 有回包 */
+};
 
 _Static_assert(sizeof(struct qk_netreq) == 8, "qk_netreq 必须是 8 字节");
 _Static_assert(sizeof(struct qk_netrep) == 8, "qk_netrep 必须是 8 字节");
 _Static_assert(sizeof(struct qk_netinfo) == 8, "qk_netinfo 必须是 8 字节");
+_Static_assert(sizeof(struct qk_netipinfo) == 16, "qk_netipinfo 必须是 16 字节");
 
 #endif /* QK_QKNET_H */

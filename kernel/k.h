@@ -388,7 +388,12 @@ int net_service_start(void);
 int net_service_info(unsigned char mac[6], int *link);
 int net_service_send(const uint8_t *frame, int len);
 int net_service_recv(uint8_t *out, int max);
-int net_service_ready(void);                       /* 找卡、复位、建环；返回 1 = 就绪 */
+int net_service_ready(void);
+struct qk_netipinfo;
+int net_service_arp(const unsigned char ip[4], unsigned char mac[6]);
+int net_service_dhcp(struct qk_netipinfo *out);
+int net_service_dns(const char *name, unsigned char ip[4]);
+int net_service_ping(const unsigned char ip[4], int seq);                       /* 找卡、复位、建环；返回 1 = 就绪 */
 int net_ready(void);
 int net_wait_ready(int ms);
 int net_link_up(void);

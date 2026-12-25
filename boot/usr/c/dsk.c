@@ -51,6 +51,13 @@ static void layout_term(void);
 static void set_scale(int s);
 static unsigned *base;
 static unsigned *cv;
+/* 本帧重画范围（逻辑坐标）。平时是全屏；只有光标单独移动时才收缩成两小块，
+   这样鼠标在桌面上滑过去不用把整屏重画一遍。 */
+static int gcx0, gcy0, gcx1, gcy1;
+static unsigned *g_wall;   /* 壁纸缓存：主题不变就只算一次 */
+static int g_wall_key = -1;
+static int g_dock_i = -1;             /* 上次点中的 Dock 图标 */
+static unsigned long long g_dock_t;   /* 上次点它的时刻（ns） */
 static int cx, cy;
 static int cbtn, prev_btn;
 static unsigned long g_admin;
@@ -101,10 +108,10 @@ static unsigned lc(unsigned c) {
 static int g_hw;   /* 内核那边 SVGA 接手了显存吗 */
 
 static void fill_rect(int x, int y, int w, int h, unsigned c) {
-    if (x < 0) { w += x; x = 0; }
-    if (y < 0) { h += y; y = 0; }
-    if (x + w > W) { w = W - x; }
-    if (y + h > H) { h = H - y; }
+    if (x < gcx0) { w += x - gcx0; x = gcx0; }
+    if (y < gcy0) { h += y - gcy0; y = gcy0; }
+    if (x + w > gcx1) { w = gcx1 - x; }
+    if (y + h > gcy1) { h = gcy1 - y; }
     if (w <= 0 || h <= 0) {
         return;
     }
@@ -126,10 +133,10 @@ static void blend_rect(int x, int y, int w, int h, unsigned c, int a) {
     if (a > 255) {
         a = 255;
     }
-    if (x < 0) { w += x; x = 0; }
-    if (y < 0) { h += y; y = 0; }
-    if (x + w > W) { w = W - x; }
-    if (y + h > H) { h = H - y; }
+    if (x < gcx0) { w += x - gcx0; x = gcx0; }
+    if (y < gcy0) { h += y - gcy0; y = gcy0; }
+    if (x + w > gcx1) { w = gcx1 - x; }
+    if (y + h > gcy1) { h = gcy1 - y; }
     if (w <= 0 || h <= 0) {
         return;
     }
@@ -176,7 +183,7 @@ static void round_fill(int x, int y, int w, int h, int r, unsigned c) {
     }
     for (int j = 0; j < h; j++) {
         int yy = y + j;
-        if (yy < 0 || yy >= H) {
+        if (yy < gcy0 || yy >= gcy1) {
             continue;
         }
         int inset = 0;
@@ -198,8 +205,8 @@ static void round_fill(int x, int y, int w, int h, int r, unsigned c) {
             right = x + w - r + dx - 1;
         }
         unsigned *row = cv + (unsigned long)yy * W;
-        int a = left < 0 ? 0 : left;
-        int b = right >= W ? W - 1 : right;
+        int a = left < gcx0 ? gcx0 : left;
+        int b = right >= gcx1 ? gcx1 - 1 : right;
         unsigned cc = lc(c);
         for (int k = a; k <= b; k++) {
             row[k] = cc;
@@ -218,7 +225,7 @@ static unsigned mix(unsigned a, unsigned b, int t) { /* t 0..255，0 = a */
 static void round_vgrad(int x, int y, int w, int h, int r, unsigned top, unsigned bot) {
     for (int j = 0; j < h; j++) {
         int yy = y + j;
-        if (yy < 0 || yy >= H) {
+        if (yy < gcy0 || yy >= gcy1) {
             continue;
         }
         int inset = 0;
@@ -275,13 +282,13 @@ static void round_stroke(int x, int y, int w, int h, int r, unsigned c, int th) 
         }
         for (int j = 0; j < hh; j++) {
             int py = yy + j;
-            if (py < 0 || py >= H) {
+            if (py < gcy0 || py >= gcy1) {
                 continue;
             }
             unsigned *row = cv + (unsigned long)py * W;
             for (int i = 0; i < ww; i++) {
                 int px = xx + i;
-                if (px < 0 || px >= W) {
+                if (px < gcx0 || px >= gcx1) {
                     continue;
                 }
                 int in = corner_in(i, j, ww, hh, rr);
@@ -536,14 +543,14 @@ static void glyph_ascii(int x, int y, unsigned cp, unsigned fg) {
     const unsigned char *g = font8x16[cp - FONT_FIRST];
     for (int j = 0; j < FONT_H; j++) {
         int yy = y + j;
-        if (yy < 0 || yy >= H) {
+        if (yy < gcy0 || yy >= gcy1) {
             continue;
         }
         unsigned *row = cv + (unsigned long)yy * W;
         unsigned char bits = g[j];
         for (int i = 0; i < FONT_W; i++) {
             int xx = x + i;
-            if (xx < 0 || xx >= W) {
+            if (xx < gcx0 || xx >= gcx1) {
                 continue;
             }
             if (bits & (0x80u >> i)) {
@@ -557,14 +564,14 @@ static void glyph_cjk(int x, int y, const unsigned char *g, unsigned fg) {
     fg = lc(fg);
     for (int j = 0; j < CJK_H; j++) {
         int yy = y + j;
-        if (yy < 0 || yy >= H) {
+        if (yy < gcy0 || yy >= gcy1) {
             continue;
         }
         unsigned *row = cv + (unsigned long)yy * W;
         unsigned char hi = g[j * 2], lo = g[j * 2 + 1];
         for (int i = 0; i < 8; i++) {
             int xx = x + i;
-            if (xx >= 0 && xx < W && (hi & (0x80u >> i))) {
+            if (xx >= gcx0 && xx < gcx1 && (hi & (0x80u >> i))) {
                 row[xx] = fg;
             }
             int x2 = x + 8 + i;
@@ -1927,7 +1934,7 @@ static void run_line(void) {
 
 /* 单像素混合：a=255 就是直接覆盖 */
 static void blend_px(int x, int y, unsigned c, int a) {
-    if (x < 0 || y < 0 || x >= W || y >= H) {
+    if (x < gcx0 || y < gcy0 || x >= gcx1 || y >= gcy1) {
         return;
     }
     if (a <= 0) {
@@ -1962,7 +1969,7 @@ static void blend_round(int x, int y, int w, int h, int r, unsigned c, int a) {
     unsigned ia = (unsigned)(255 - a);
     for (int j = 0; j < h; j++) {
         int yy = y + j;
-        if (yy < 0 || yy >= H) {
+        if (yy < gcy0 || yy >= gcy1) {
             continue;
         }
         int l = x, rt = x + w - 1;
@@ -1980,8 +1987,8 @@ static void blend_round(int x, int y, int w, int h, int r, unsigned c, int a) {
             l = x + (r - 1 - dx);
             rt = x + w - (r - dx);
         }
-        if (l < 0) { l = 0; }
-        if (rt >= W) { rt = W - 1; }
+        if (l < gcx0) { l = gcx0; }
+        if (rt >= gcx1) { rt = gcx1 - 1; }
         unsigned *row = cv + (unsigned long)yy * W;
         for (int i = l; i <= rt; i++) {
             unsigned d = row[i];
@@ -2003,7 +2010,7 @@ static void blend_round_stroke(int x, int y, int w, int h, int r, unsigned c, in
     if (r > h / 2) { r = h / 2; }
     for (int j = 0; j < h; j++) {
         int yy = y + j;
-        if (yy < 0 || yy >= H) {
+        if (yy < gcy0 || yy >= gcy1) {
             continue;
         }
         int l = x, rt = x + w - 1;
@@ -2286,6 +2293,10 @@ static void apply_scale(void) {
         }
     }
     layout_term();
+    gcx0 = 0;
+    gcy0 = 0;
+    gcx1 = W;
+    gcy1 = H;
     cx = cx * W / ow;
     cy = cy * H / oh;
 }
@@ -2301,7 +2312,43 @@ static void set_scale(int s) {
 }
 
 
+static void wall_paint(void);
 static void draw_wallpaper(void) {
+    /* b117：壁纸只算一次，之后每帧只把本次重画的矩形从缓存搬进画布。
+       原来每帧 100 多万像素都要重算一遍径向渐变，鼠标一动就整屏重算。 */
+    if (!g_wall) {
+        wall_paint();
+        return;
+    }
+    int key = ((g_theme * 8 + (g_grid_on ? 1 : 0)) * 4099) + W * 7 + H;
+    if (key != g_wall_key) {
+        unsigned *sv = cv;
+        int ax0 = gcx0, ay0 = gcy0, ax1 = gcx1, ay1 = gcy1;
+        cv = g_wall;
+        gcx0 = 0;
+        gcy0 = 0;
+        gcx1 = W;
+        gcy1 = H;
+        wall_paint();
+        cv = sv;
+        gcx0 = ax0;
+        gcy0 = ay0;
+        gcx1 = ax1;
+        gcy1 = ay1;
+        g_wall_key = key;
+    }
+    int x0 = gcx0 < 0 ? 0 : gcx0, x1 = gcx1 > W ? W : gcx1;
+    int y0 = gcy0 < 0 ? 0 : gcy0, y1 = gcy1 > H ? H : gcy1;
+    if (x1 <= x0 || y1 <= y0) {
+        return;
+    }
+    for (int y = y0; y < y1; y++) {
+        memcpy(cv + (unsigned long)y * W + x0, g_wall + (unsigned long)y * W + x0,
+               (size_t)(x1 - x0) * 4);
+    }
+}
+
+static void wall_paint(void) {
     int gx = (W * 26) / 100, gy = H / 2;
     int th = (g_theme >= 0 && g_theme < THEME_N) ? g_theme : 0;
     const unsigned near_c = theme_near[th], mid_c = theme_mid[th], far_c = theme_far[th];
@@ -3564,7 +3611,7 @@ static void paint_card(int bx, int by, int cw, int ch, int th) {
                 continue;
             }
             int px = bx + q, py = by + r;
-            if (px < 0 || px >= W || py < 0 || py >= H) {
+            if (px < gcx0 || px >= gcx1 || py < gcy0 || py >= gcy1) {
                 continue;
             }
             cv[(unsigned long)py * W + px] = c;
@@ -4730,7 +4777,7 @@ static int g_cur_pale = -1;     /* -1 未定 / 1 浅色版 / 0 深色版 */
 
 /* 取背景亮度，0..255 */
 static int cur_lum(int x, int y) {
-    if (x < 0 || y < 0 || x >= W || y >= H) {
+    if (x < gcx0 || y < gcy0 || x >= gcx1 || y >= gcy1) {
         return 24;
     }
     unsigned p = cv[(unsigned long)y * W + x];
@@ -5201,39 +5248,48 @@ static void draw_cursor(void) {
 /* ---------------- 整屏 ---------------- */
 
 static void blit(void) {
-    /* b116：把逻辑画布搬上物理屏。
-       100% 就是整行 memcpy；开了缩放才走最近邻放大，列索引先算一遍，内层只查表。 */
+    /* b117：只搬本帧重画的那一块，不再整屏放大。 */
+    int px0 = (gcx0 * PW) / W, px1 = (gcx1 * PW) / W;
+    int py0 = (gcy0 * PH) / H, py1 = (gcy1 * PH) / H;
+    if (px0 < 0) { px0 = 0; }
+    if (py0 < 0) { py0 = 0; }
+    if (px1 > PW) { px1 = PW; }
+    if (py1 > PH) { py1 = PH; }
+    if (px1 <= px0 || py1 <= py0) {
+        return;
+    }
+    int x0 = gcx0 < 0 ? 0 : gcx0, x1 = gcx1 > W ? W : gcx1;
     if (PSC == 100 || W == PW) {
-        for (int y = 0; y < PH; y++) {
-            int sy = y < H ? y : H - 1;
-            unsigned char *d = (unsigned char *)base + (unsigned long)y * PT * 4;
-            unsigned char *s = (unsigned char *)(cv + (unsigned long)sy * W);
-            memcpy(d, s, (size_t)(W < PW ? W : PW) * 4);
+        if (x1 <= x0) {
+            return;
+        }
+        for (int y = py0; y < py1; y++) {
+            int sy = (y * H) / PH;
+            unsigned char *d = (unsigned char *)base + (unsigned long)y * PT * 4 + (size_t)x0 * 4;
+            unsigned char *s = (unsigned char *)(cv + (unsigned long)sy * W + x0);
+            memcpy(d, s, (size_t)(x1 - x0) * 4);
         }
     } else {
         static int col[4096];
-        int cwid = PW < 4096 ? PW : 4096;
-        for (int x = 0; x < cwid; x++) {
-            int sx = (x * W) / PW;
-            if (sx >= W) {
-                sx = W - 1;
-            }
-            col[x] = sx;
+        int cwid = px1 - px0;
+        for (int i = 0; i < cwid; i++) {
+            int sx = ((px0 + i) * W) / PW;
+            if (sx >= W) { sx = W - 1; }
+            if (sx < 0) { sx = 0; }
+            col[i] = sx;
         }
-        for (int y = 0; y < PH; y++) {
+        for (int y = py0; y < py1; y++) {
             int sy = (y * H) / PH;
-            if (sy >= H) {
-                sy = H - 1;
-            }
+            if (sy >= H) { sy = H - 1; }
             unsigned *sp = cv + (unsigned long)sy * W;
             unsigned *dp = (unsigned *)((unsigned char *)base + (unsigned long)y * PT * 4);
-            for (int x = 0; x < cwid; x++) {
-                dp[x] = sp[col[x]];
+            for (int i = 0; i < cwid; i++) {
+                dp[px0 + i] = sp[col[i]];
             }
         }
     }
     if (g_hw) {
-        sys_disp_flush(0, 0, PW, PH);
+        sys_disp_flush(px0, py0, px1 - px0, py1 - py0);
     }
 }
 
@@ -5493,6 +5549,16 @@ static void handle_click(int x, int y) {
         for (int i = 0; i < DOCK_N; i++) {
             int bx = dock_btn_x(i);
             if (x >= bx && x < bx + DOCK_S()) {
+                /* b117：双击打开。第一下已经把窗口开出来了，第二下 400ms 内
+                   直接吞掉，不然会把刚开的窗口又切成最小化。 */
+                unsigned long long t = sys_clock();
+                if (g_dock_i == i && t - g_dock_t < 400000000ull) {
+                    g_dock_t = 0;
+                    g_dock_press = i;
+                    return;
+                }
+                g_dock_i = i;
+                g_dock_t = t;
                 g_dock_press = i;
                 if (i == 0) {
                     if (wins[WIN_TERM].shown && !wins[WIN_TERM].min && focused_win() == WIN_TERM) {
@@ -5756,6 +5822,11 @@ int main(void) {
         H = 400;
     }
     printf("[dsk] scr %dx%d pt=%d of=%d sc=%d logical %dx%d\n", PW, PH, PT, OF, PSC, W, H);
+    g_wall = (unsigned *)sys_mmap((unsigned long)(PW * PH * 4 + 4096), 3);
+    gcx0 = 0;
+    gcy0 = 0;
+    gcx1 = W;
+    gcy1 = H;
 
     for (int i = 0; i < NWIN; i++) {
         wins[i].shown = 0;
@@ -5907,6 +5978,11 @@ int main(void) {
                 changed = 1;
             }
         }
+
+        /* b117：本轮默认只动光标。只要键盘、应用输出、点击、拖动、悬停、时钟
+           任何一样变了，就退成全屏重画，绝不漏画。 */
+        int only_cursor = 1;
+        int ox0 = cx, oy0 = cy;
 
         /* 终端的输出（终端里 run 起来的程序） */
         if (ttyfd >= 0) {
@@ -6151,6 +6227,9 @@ int main(void) {
         /* 鼠标：一批事件里可能有"按下"又有"抬起"。
            以前只看最后一条，重绘慢的那一下就把整次点击吞了——
            双击、点按钮偶发失灵就是这么来的。现在逐条看边沿。 */
+        if (changed || dirty) {
+            only_cursor = 0;
+        }
         int press_edge = 0, right_edge = 0;
         int epx = cx, epy = cy;
         if (mfd >= 0) {
@@ -6243,6 +6322,9 @@ int main(void) {
                 changed = 1;
             }
         }
+        if (press_edge || right_edge) {
+            only_cursor = 0;
+        }
         if (g_drag && (cbtn & 1)) {
             struct win *w = &wins[g_drag - 1];
             w->x = cx - drag_dx;
@@ -6293,6 +6375,9 @@ int main(void) {
             g_drag = 0;
             g_rsz = 0;
         }
+        if (g_drag || g_rsz) {
+            only_cursor = 0;
+        }
         prev_btn = cbtn;
 
         int hov_core = g_core_hover, hov_dock = g_dock_hover, hov_ctx = g_ctx_hover;
@@ -6301,6 +6386,7 @@ int main(void) {
         if (hov_core != g_core_hover || hov_dock != g_dock_hover || hov_ctx != g_ctx_hover ||
             hov_hot != g_core_hot || hov_pw != g_power_hover) {
             changed = 1;
+            only_cursor = 0;
         }
 
         /* 时间走字 */
@@ -6309,6 +6395,7 @@ int main(void) {
             last_clock = now;
             g_clock = (unsigned)now;
             changed = 1; /* 时钟走一格就得重画，不然顶栏时间停在开机那一刻 */
+            only_cursor = 0;
         }
 
         /* 盘探测比桌面启动慢的时候，配置会在开机后几百毫秒才读得到。
@@ -6325,11 +6412,37 @@ int main(void) {
                         layout_term();
                     }
                     changed = 1;
+                    only_cursor = 0;
                 }
             }
         }
 
         if (changed || dirty) {
+            if (only_cursor) {
+                /* 只把光标旧位置和新位置两小块重画一遍 */
+                int x0 = ox0 < cx ? ox0 : cx;
+                int y0 = oy0 < cy ? oy0 : cy;
+                int x1 = (ox0 > cx ? ox0 : cx) + 34;
+                int y1 = (oy0 > cy ? oy0 : cy) + 38;
+                if (x0 < 0) { x0 = 0; }
+                if (y0 < 0) { y0 = 0; }
+                if (x1 > W) { x1 = W; }
+                if (y1 > H) { y1 = H; }
+                if (x1 > x0 && y1 > y0) {
+                    gcx0 = x0;
+                    gcy0 = y0;
+                    gcx1 = x1;
+                    gcy1 = y1;
+                } else {
+                    only_cursor = 0;
+                }
+            }
+            if (!only_cursor) {
+                gcx0 = 0;
+                gcy0 = 0;
+                gcx1 = W;
+                gcy1 = H;
+            }
             render();
             dirty = 0;
         }

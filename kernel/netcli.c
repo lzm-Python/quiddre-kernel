@@ -187,6 +187,38 @@ int net_service_send(const uint8_t *frame, int len) {
     return net_call(QK_NET_SEND, frame, (unsigned)len, 0, 0);
 }
 
+/* b52：ARP / DHCP / DNS / PING 四件事跟着协议层一起进 netd，
+ * 内核只留请求与答复，不再维护 ARP 表、DHCP 事务号、DNS 事务号。 */
+int net_service_arp(const unsigned char ip[4], unsigned char mac[6]) {
+    int rc = net_call(QK_NET_ARP, ip, 4, mac, 6);
+    return rc == 6 ? 0 : -1;
+}
+
+int net_service_dhcp(struct qk_netipinfo *out) {
+    int rc = net_call(QK_NET_DHCP, 0, 0, (uint8_t *)out, (int)sizeof(*out));
+    return rc == (int)sizeof(*out) ? 0 : -1;
+}
+
+int net_service_dns(const char *name, unsigned char ip[4]) {
+    unsigned len = 0;
+    while (name[len]) len++;
+    if (len == 0 || len > 127) {
+        return -2;
+    }
+    int rc = net_call(QK_NET_DNS, (const uint8_t *)name, len, ip, 4);
+    return rc == 4 ? 0 : -1;
+}
+
+int net_service_ping(const unsigned char ip[4], int seq) {
+    uint8_t body[6];
+    for (int i = 0; i < 4; i++) {
+        body[i] = ip[i];
+    }
+    body[4] = (uint8_t)(seq >> 8);
+    body[5] = (uint8_t)seq;
+    return net_call(QK_NET_PING, body, 6, 0, 0) == 0 ? 1 : 0;
+}
+
 /* 返回帧长；0 = 这一轮没帧；负数 = 出错 */
 int net_service_recv(uint8_t *out, int max) {
     return net_call(QK_NET_RECV, 0, 0, out, max);

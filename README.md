@@ -464,6 +464,17 @@ APIC/IOAPIC 接管中断（8259 退回备用）、内核堆自旋锁、dmesg 环
 - 验证：DHCP/ping/DNS/HTTP 714 字节/TLS 1301 全套通过，`rx=70 tx=36`，无超时。
 详见 `docs/QK-0.2-第三十四批.md`。
 
+## 第三十五批：ARP/UDP/DHCP/DNS 搬进 netd.qe
+
+- `include/qknet.h` 加 `QK_NET_ARP/DHCP/DNS/PING` 与 `qk_netipinfo`（16 字节）。
+- netd 里长出完整 IP 层：ARP 表、IPv4 头、UDP、DHCP 客户端、DNS 解析、ICMP echo，
+  等包用自带的 `rx_once()`，超时用 `sys_sleep`。
+- 内核只剩四个服务原语；`net_dhcp()` 抄四元组，`net_resolve/net_ping` 转发，
+  `net_ip_send()` 仍拼 IP 头但下一跳 MAC 问 netd 要。
+- 坑：DHCP 答复忘填 `rep.len`，netd 明明 ack 了、内核却报失败。
+- 验证：DHCP/ping/DNS/HTTP 714 字节/TLS 1301 全通，`rx=48 tx=25`。
+详见 `docs/QK-0.2-第三十五批.md`。
+
 ## 版权
 
 © 2026 Quiddre (LZM). All Rights Reserved. 30 年不闭源。

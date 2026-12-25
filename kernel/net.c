@@ -1,5 +1,6 @@
 #include "k.h"
 #include "io.h"
+#include "../include/qknet.h"
 
 /* 第二十一批：网络栈第一段。
  *
@@ -406,6 +407,14 @@ int net_ip_send(const uint8_t dip[4], uint8_t proto, const void *pl, int n) {
     if (g_state != 1) {
         return -1;
     }
+    if (g_nic == 3) {
+        /* ARP 表在 netd 那边，这里问一次 MAC 就走；IP 头仍由内核拼，
+         * 因为 TCP 的重传、窗口、定时都在内核，包头没必要过一趟管道。 */
+        if (net_service_arp(hop, mac) != 0) {
+            return -1;
+        }
+        return ip_send(mac, dip, proto, pl, n);
+    }
     if (!arp_lookup(hop, mac)) {
         arp_send(1, hop, hop);
         uint64_t t0 = timer_ticks();
@@ -494,6 +503,10 @@ int net_ping(const uint8_t ip[4], int seq, uint32_t timeout_ms) {
     uint8_t mac[6];
     if (g_state != 1) {
         return 0;
+    }
+    if (g_nic == 3) {
+        (void)timeout_ms;
+        return net_service_ping(ip, seq);
     }
     if (!arp_lookup(ip, mac)) {
         arp_send(1, ip, ip);
@@ -606,6 +619,25 @@ static void dhcp_in(const uint8_t *p, int n) {
 
 int net_dhcp(uint32_t timeout_ms) {
     static const uint8_t zero[4] = {0, 0, 0, 0};
+    /* b52：DHCP 客户端本人搬进 netd 了（地址、掩码、网关、DNS 都归它管），
+     * 内核这边只把结果抄回来，g_state 之外不再有自己的租约状态。 */
+    if (g_nic == 3) {
+        struct qk_netipinfo info;
+        if (net_service_dhcp(&info) != 0) {
+            kprintf("[net] dhcp (netd) failed\n");
+            return 0;
+        }
+        for (int i = 0; i < 4; i++) {
+            g_ip[i] = info.ip[i];
+            g_mask[i] = info.mask[i];
+            g_gw[i] = info.gw[i];
+            g_dns[i] = info.dns[i];
+        }
+        kprintf("[net] dhcp (netd) %u.%u.%u.%u/%u.%u.%u.%u gw %u.%u.%u.%u dns %u.%u.%u.%u\n",
+                g_ip[0], g_ip[1], g_ip[2], g_ip[3], g_mask[0], g_mask[1], g_mask[2], g_mask[3],
+                g_gw[0], g_gw[1], g_gw[2], g_gw[3], g_dns[0], g_dns[1], g_dns[2], g_dns[3]);
+        return 1;
+    }
     static const uint8_t bcast_ip[4] = {255, 255, 255, 255};
     static const uint8_t bcast_mac[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
     uint8_t pkt[300];
@@ -794,6 +826,10 @@ int net_resolve(const char *name, uint8_t ip[4], uint32_t timeout_ms) {
     uint8_t mac[6];
     if (g_state != 1) {
         return 0;
+    }
+    if (g_nic == 3) {
+        (void)timeout_ms;
+        return net_service_dns(name, ip) == 0;
     }
     if (!arp_lookup(g_dns, mac)) {
         arp_send(1, g_dns, g_dns);
