@@ -1100,6 +1100,10 @@ void syscall_dispatch(struct regs *r) {
         r->rax = base;
         return;
     }
+    case 63: { /* uptime_ms()：开机以来的毫秒数（b53，给 ring3 自己算超时） */
+        r->rax = timer_ticks();
+        return;
+    }
     case 58: { /* mouse_info()：bit0 = 滚轮可用（IntelliMouse 四字节包） */
         r->rax = (uint64_t)(mouse_wheel() ? 1 : 0);
         return;

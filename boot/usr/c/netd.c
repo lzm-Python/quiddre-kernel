@@ -104,6 +104,23 @@ static void put(const char *s) {
     sys_write(1, s, (size_t)n);
 }
 
+static void put_dec(unsigned long v) {
+    char buf[12];
+    int n = 0;
+    if (v == 0) {
+        sys_write(1, "0", 1);
+        return;
+    }
+    while (v && n < 12) {
+        buf[n++] = (char)('0' + (v % 10));
+        v /= 10;
+    }
+    while (n > 0) {
+        n--;
+        sys_write(1, &buf[n], 1);
+    }
+}
+
 static void put_hex(unsigned int v, int digits) {
     const char *h = "0123456789abcdef";
     for (int i = digits - 1; i >= 0; i--) {
@@ -468,14 +485,24 @@ static const unsigned char *next_hop(const unsigned char *dip) {
     return dip;
 }
 
-/* 等 ARP：private 的轮询循环，timeout_ms 用 sys_sleep 折算 */
+/* b53：进程内定时器。以前"等多久"是按轮次估的（500 轮 × sleep 2ms），
+ * 轮次与实际毫秒并不等价，机器快慢一变超时就跟着漂。现在问内核要开机毫秒数，
+ * 所有超时按真正的时间算。 */
+static unsigned long now_ms(void) { return sys_uptime(); }
+
+static int ms_left(unsigned long since, int total_ms) {
+    unsigned long el = now_ms() - since;
+    return el < (unsigned long)total_ms ? (int)((unsigned long)total_ms - el) : 0;
+}
+
 static int rx_once(void);
-static int arp_wait(const unsigned char *ip, unsigned char mac[6], int loops) {
+static int arp_wait(const unsigned char *ip, unsigned char mac[6], int timeout_ms) {
     if (arp_lookup(ip, mac)) {
         return 1;
     }
     arp_send(1, ip, ip);
-    for (int i = 0; i < loops; i++) {
+    unsigned long t0 = now_ms();
+    while (ms_left(t0, timeout_ms) > 0) {
         rx_once();
         if (arp_lookup(ip, mac)) {
             return 1;
@@ -616,16 +643,15 @@ static int netd_dhcp(void) {
     mzero(g_dhcp_rtr, 4);
     mzero(g_dhcp_dns, 4);
 
+    unsigned long dhcp_t0 = now_ms();
     g_dhcp_phase = 0;
-    for (int round = 0; round < 4 && g_dhcp_phase == 0; round++) {
+    while (g_dhcp_phase == 0 && ms_left(dhcp_t0, 6000) > 0) {
         int l = dhcp_build(pkt, 1, 0);
         udp_send(bcast_mac, bcast_ip, 68, 67, pkt, l);
-        for (int k = 0; k < 250; k++) {
+        unsigned long r0 = now_ms();
+        while (g_dhcp_phase == 0 && ms_left(r0, 1000) > 0) {
             rx_once();
-            if (g_dhcp_phase != 0) {
-                break;
-            }
-            sys_sleep(4);
+            sys_sleep(2);
         }
         if (g_dhcp_phase == 0) {
             put("[netd] dhcp: no offer, resend\n");
@@ -640,20 +666,21 @@ static int netd_dhcp(void) {
         put_hex(g_dhcp_yi[i], 2);
         if (i < 3) put(".");
     }
-    put("\n");
+    put(" (");
+    put_dec(now_ms() - dhcp_t0);
+    put(" ms)\n");
 
     if (g_dhcp_phase == 1) {
+        unsigned long req_t0 = now_ms();
         g_dhcp_phase = 0;
-        for (int round = 0; round < 4 && g_dhcp_phase != 2; round++) {
+        while (g_dhcp_phase != 2 && ms_left(req_t0, 6000) > 0) {
             int l = dhcp_build(pkt, 3, g_dhcp_yi);
             udp_send(bcast_mac, bcast_ip, 68, 67, pkt, l);
             g_dhcp_phase = 0;
-            for (int k = 0; k < 250; k++) {
+            unsigned long r0 = now_ms();
+            while (g_dhcp_phase != 2 && ms_left(r0, 1000) > 0) {
                 rx_once();
-                if (g_dhcp_phase == 2) {
-                    break;
-                }
-                sys_sleep(4);
+                sys_sleep(2);
             }
         }
         if (g_dhcp_phase != 2) {
@@ -761,7 +788,7 @@ static int dns_build(unsigned char *p, int max, const char *name) {
 static int netd_dns(const char *name, unsigned char ip[4]) {
     unsigned char pkt[512];
     unsigned char mac[6];
-    if (!arp_wait(next_hop(g_dns), mac, 500)) {
+    if (!arp_wait(next_hop(g_dns), mac, 1000)) {
         put("[netd] dns: no arp for server\n");
         return 0;
     }
@@ -775,13 +802,14 @@ static int netd_dns(const char *name, unsigned char ip[4]) {
     for (int attempt = 0; attempt < 2; attempt++) {
         g_dns_id = id;
         udp_send(mac, g_dns, (unsigned short)(40000 + (id & 0x3FF)), 53, pkt, l);
-        for (int k = 0; k < 500; k++) {
+        unsigned long t0 = now_ms();
+        while (ms_left(t0, 3000) > 0) {
             rx_once();
             if (g_dns_done) {
                 mcopy(ip, g_dns_a, 4);
                 return 1;
             }
-            sys_sleep(4);
+            sys_sleep(2);
         }
     }
     return 0;
@@ -836,10 +864,10 @@ static int rx_once(void) {
     return 1;
 }
 
-static int icmp_ping(const unsigned char ip[4], int seq, int loops) {
+static int icmp_ping(const unsigned char ip[4], int seq, int timeout_ms) {
     unsigned char pkt[40];
     unsigned char mac[6];
-    if (!arp_wait(next_hop(ip), mac, 500)) {
+    if (!arp_wait(next_hop(ip), mac, 1000)) {
         return 0;
     }
     mzero(pkt, sizeof(pkt));
@@ -853,7 +881,8 @@ static int icmp_ping(const unsigned char ip[4], int seq, int loops) {
     if (ip_send(mac, ip, 1, pkt, 40) < 0) {
         return 0;
     }
-    for (int k = 0; k < loops; k++) {
+    unsigned long t0 = now_ms();
+    while (ms_left(t0, timeout_ms) > 0) {
         rx_once();
         if (g_ping_got) return 1;
         sys_sleep(2);
@@ -941,7 +970,7 @@ int main(void) {
             if (q.len != 4 || !read_body(ip, 4)) {
                 rep.status = -2;
             } else {
-                rep.status = arp_wait(ip, mac, 500) ? 0 : -1;
+                rep.status = arp_wait(ip, mac, 1000) ? 0 : -1;
                 if (rep.status == 0) {
                     mcopy(frame, mac, 6);
                     rep.len = 6;
@@ -983,7 +1012,7 @@ int main(void) {
                 rep.status = -2;
             } else {
                 mcopy(ip, body, 4);
-                rep.status = icmp_ping(ip, (int)rd16(body + 4), 1000) ? 0 : -1;
+                rep.status = icmp_ping(ip, (int)rd16(body + 4), 2000) ? 0 : -1;
             }
         } else {
             rep.status = -2;

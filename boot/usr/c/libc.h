@@ -21,6 +21,7 @@ long sys_register(const char *name, int fd);
 long sys_connect(const char *name);
 long sys_set_nonblock(int fd, int on);
 void sys_sleep(int ms);
+unsigned long sys_uptime(void);
 long sys_surface(int w, int h);
 long sys_screen_map(void *info);
 long sys_screen_release(void);

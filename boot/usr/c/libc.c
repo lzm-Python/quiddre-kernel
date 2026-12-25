@@ -48,6 +48,7 @@ long sys_register(const char *name, int fd) { return sc6(11, (long)name, fd, 0);
 long sys_connect(const char *name) { return sc6(12, (long)name, 0, 0); }
 long sys_set_nonblock(int fd, int on) { return sc6(13, fd, on, 0); }
 void sys_sleep(int ms) { sc6(14, ms, 0, 0); }
+unsigned long sys_uptime(void) { return (unsigned long)sc6(63, 0, 0, 0); }
 long sys_https(const char *url, void *buf, int cap) { return sc6(46, (long)url, (long)buf, (long)cap); }
 long sys_surface(int w, int h) { return sc6(15, w, h, 0); }
 long sys_screen_map(void *info) { return sc6(16, (long)info, 0, 0); }

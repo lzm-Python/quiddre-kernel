@@ -56,8 +56,8 @@ static unsigned *cv;
 static int gcx0, gcy0, gcx1, gcy1;
 static unsigned *g_wall;   /* 壁纸缓存：主题不变就只算一次 */
 static int g_wall_key = -1;
-static int g_dock_i = -1;             /* 上次点中的 Dock 图标 */
-static unsigned long long g_dock_t;   /* 上次点它的时刻（ns） */
+static int g_fresh_i = -1;            /* 刚被点开的 Dock 图标 */
+static unsigned long long g_fresh_t;  /* 打开时刻（ns） */
 static int cx, cy;
 static int cbtn, prev_btn;
 static unsigned long g_admin;
@@ -4462,6 +4462,8 @@ static void set_click(struct win *w, int x, int y) {
 }
 
 static void open_set(void) {
+    g_fresh_i = 3;
+    g_fresh_t = sys_clock();
     struct win *w = &wins[WIN_SET];
     w->shown = 1;
     w->min = 0;
@@ -5339,6 +5341,8 @@ static void render(void) {
 /* ---------------- 交互 ---------------- */
 
 static void open_term(void) {
+    g_fresh_i = 0;
+    g_fresh_t = sys_clock();
     wins[WIN_TERM].shown = 1;
     wins[WIN_TERM].min = 0;
     raise_win(WIN_TERM);
@@ -5346,6 +5350,8 @@ static void open_term(void) {
 }
 
 static void open_files(void) {
+    g_fresh_i = 1;
+    g_fresh_t = sys_clock();
     struct win *w = &wins[WIN_FILES];
     w->shown = 1;
     w->min = 0;
@@ -5549,16 +5555,14 @@ static void handle_click(int x, int y) {
         for (int i = 0; i < DOCK_N; i++) {
             int bx = dock_btn_x(i);
             if (x >= bx && x < bx + DOCK_S()) {
-                /* b117：双击打开。第一下已经把窗口开出来了，第二下 400ms 内
-                   直接吞掉，不然会把刚开的窗口又切成最小化。 */
+                /* b117：双击打开。第一下已经把窗口开出来了，1.6 秒内的第二下
+                   一律吞掉，不然会把刚开的窗口又切成最小化。 */
                 unsigned long long t = sys_clock();
-                if (g_dock_i == i && t - g_dock_t < 400000000ull) {
-                    g_dock_t = 0;
+                if (g_fresh_i == i && t - g_fresh_t < 1600000000ull) {
+                    g_fresh_i = -1;
                     g_dock_press = i;
                     return;
                 }
-                g_dock_i = i;
-                g_dock_t = t;
                 g_dock_press = i;
                 if (i == 0) {
                     if (wins[WIN_TERM].shown && !wins[WIN_TERM].min && focused_win() == WIN_TERM) {
@@ -5582,6 +5586,8 @@ static void handle_click(int x, int y) {
                         }
                     } else {
                         app_launch(WIN_APP1, "qbrowser.qe", "Quiddre 浏览器");
+                        g_fresh_i = 2;
+                        g_fresh_t = sys_clock();
                     }
                 } else if (i == 3) {
                     if (wins[WIN_SET].shown && !wins[WIN_SET].min && focused_win() == WIN_SET) {
