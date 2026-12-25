@@ -67,7 +67,15 @@ TCP/TLS 仍留在内核：它们依赖内核定时器做重传与超时，netd �
 - `[net] rx=48 tx=25`，无 `no arp`、无超时、无 PAGE FAULT
 - 挂盘跑历史/书签照旧，浏览器取页路径未变
 
-## 七、留下的账
+## 七、一次没能复现的 double fault
+
+正式 ISO 第一次冷启动时，在 `[elf] netd: 3 segs, 10 pages` 之后、
+`task … queued` 之前打过一次 `EXCEPTION 8: double fault`（rip 在
+`0xffffffff8002a407`、`cr2 = -8`、`rsp = 0`）。此后同一块 ISO 连跑五次全部正常，
+`/tmp/qk-b52.iso` 也连跑三次正常。目前记为"冷启动一次性异常"，不作结论；
+下次若再撞上，从 `sched_spawn_user` 里 `task_prime()` 那段与 `g_stacks[i]` 查起。
+
+## 八、留下的账
 
 - TCP/TLS 还在内核，`ip_send` 也在内核——等"进程内定时器"才有下文。
 - 内核那份 ARP/DHCP/DNS 死代码（fallback）与本批新代码有重复，下批决定去留。
