@@ -40,6 +40,9 @@ struct task {
     char args[64]; /* spawn_image 传进来的一行参数 */
     int uid;         /* b19：0 = 系统身份，1000 = 普通用户 */
     int shared_space;/* b19：线程，地址空间是别人的，退出不许销毁 */
+    /* b121：每个任务自己的 SSE/x87 现场（fxsave64 要 512 字节、16 字节对齐）。
+     * 没有这块，两个 ring3 程序同时算浮点会互相把 xmm 寄存器踩掉。 */
+    uint8_t fxs[512] __attribute__((aligned(16)));
 };
 
 static struct task g_tasks[MAX_TASKS];
@@ -106,6 +109,13 @@ uint64_t sched_idle_ticks(void) {
 static void task_prime(struct task *t) {
     struct regs *r = (struct regs *)(t->kstack_top - sizeof(struct regs));
     uint8_t *p = (uint8_t *)r;
+    /* SSE/x87 现场先写成默认值：FCW=0x037F、MXCSR=0x1F80（异常都屏蔽、四舍五入到最近），
+     * 否则第一次 fxrstor 会装进一堆 0，ring3 一碰到 NaN/除零就吃异常。 */
+    for (unsigned i = 0; i < sizeof(t->fxs); i++) {
+        t->fxs[i] = 0;
+    }
+    *(uint16_t *)&t->fxs[0] = 0x037F;
+    *(uint32_t *)&t->fxs[24] = 0x1F80;
     for (unsigned i = 0; i < sizeof(struct regs); i++) {
         p[i] = 0;
     }
@@ -321,6 +331,7 @@ void sched_switch_from(struct regs *r) {
     }
     struct task *cur = &g_tasks[g_current];
     cur->rsp = (uint64_t)r; /* 无论睡眠还是让出，这一帧才是下次该回到的地方 */
+    __asm__ volatile("fxsave64 %0" : "=m"(cur->fxs) : : "memory");
 
     uint64_t now = timer_ticks();
     int next = -1;
@@ -356,6 +367,7 @@ void sched_switch_from(struct regs *r) {
     }
 
     struct task *nxt = &g_tasks[next];
+    __asm__ volatile("fxrstor64 %0" : : "m"(nxt->fxs) : "memory");
     nxt->slice = SLICE_TICKS;
     g_current = next;
     g_switches++;
