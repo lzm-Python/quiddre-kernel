@@ -6572,6 +6572,9 @@ int main(void) {
                         fnam[fcur++] = ch;
                         fnam[fcur] = 0;
                     }
+                    /* b122：这个分支一直是 continue 走的，漏了 changed，
+                       在文件管理器里改名打不出字来（屏幕等别的事件才刷） */
+                    changed = 1;
                     continue;
                 }
                 if (focused_win() == WIN_EDIT) {
@@ -6646,6 +6649,8 @@ int main(void) {
                         ed_cur = ed_len;
                         ed_dirty = 1;
                     }
+                    /* b122：同上，编辑器里打字以前根本不触发重画 */
+                    changed = 1;
                     continue;
                 }
                 if (ch == 0x18) {
