@@ -145,11 +145,27 @@ static void enable_smap(void) {
     kprintf("[vmm] smap on\n");
 }
 
+/* 用户态要跑浮点：B.L. 的数字只有一种——双精度。
+ * 不打开 FPU/SSE，ring3 的第一条 SSE 指令就是 #UD。 */
+static void enable_sse(void) {
+    uint64_t cr0, cr4;
+    __asm__ volatile("mov %%cr0, %0" : "=r"(cr0));
+    cr0 &= ~((1ull << 2) | (1ull << 3));   /* EM=0 TS=0 */
+    cr0 |= (1ull << 1) | (1ull << 5);      /* MP=1 NE=1 */
+    __asm__ volatile("mov %0, %%cr0" : : "r"(cr0));
+    __asm__ volatile("mov %%cr4, %0" : "=r"(cr4));
+    cr4 |= (1ull << 9) | (1ull << 10);     /* OSFXSR, OSXMMEXCPT */
+    __asm__ volatile("mov %0, %%cr4" : : "r"(cr4));
+    __asm__ volatile("fninit");
+    kprintf("[vmm] sse/fpu on, ring3 可以跑浮点\n");
+}
+
 void vmm_init(void) {
     g_hhdm = hhdm_offset();
     enable_nx();
     enable_smep();
     enable_smap();
+    enable_sse();
     enable_pat_wc();
 
     /* everything RAM, plus the framebuffer which lives up in MMIO space */
