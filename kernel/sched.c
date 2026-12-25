@@ -448,6 +448,22 @@ void sched_sleep_from(struct regs *r, uint64_t ms) {
     sched_switch_from(r);
 }
 
+/* 内核上下文里带超时地等一个通道（b55：等 netd 投帧通知）。
+ * 和 sched_block_timed_from 的区别只是不走系统调用返回路径，
+ * 直接 sched_yield——和 sched_sleep 一个路子。 */
+void sched_block_timed(uint64_t chan, uint64_t ms) {
+    if (g_current < 0) {
+        return;
+    }
+    struct task *cur = &g_tasks[g_current];
+    cur->chan = chan;
+    cur->timed = 1;
+    cur->timed_out = 0;
+    cur->wake = timer_ticks() + (ms ? ms : 1);
+    cur->state = T_BLOCKED;
+    sched_yield();
+}
+
 /* 唤醒所有阻塞在这个通道上的任务，返回叫醒几个 */
 int sched_wake(uint64_t chan) {
     int n = 0;

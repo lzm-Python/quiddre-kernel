@@ -846,6 +846,7 @@ static void ring_push(const unsigned char *f, int n) {
     __asm__ volatile("" ::: "memory");
     g_ring->tail = tail + 1;
     g_ring->to_kernel++;
+    sys_net_wake();   /* b55：谁睡在这条通道上就把它叫起来收帧 */
 }
 
 /* ---------- 收包分发 ---------- */

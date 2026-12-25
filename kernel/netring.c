@@ -73,5 +73,20 @@ int netring_pop(uint8_t *out, int max) {
     return (int)len;
 }
 
+/* 环里还有没有帧（b55：决定要不要睡） */
+int netring_have(void) {
+    return g_ready && g_hdr->head != g_hdr->tail;
+}
+
+/* 等待通道：netd 每投一帧叫一次，内核就睡在这上面 */
+uint64_t netring_chan(void) { return (uint64_t)(uintptr_t)&g_ready; }
+
+/* b55 统计：net_wait 睡下去的次数 / 被 netd 叫醒的次数 */
+static unsigned g_slept, g_woken;
+void netring_note_sleep(void) { g_slept++; }
+void netring_note_wake(int n) { if (n > 0) g_woken += (unsigned)n; }
+unsigned netring_slept(void) { return g_slept; }
+unsigned netring_woken(void) { return g_woken; }
+
 unsigned netring_pushed(void) { return g_ready ? g_hdr->to_kernel : 0; }
 unsigned netring_dropped(void) { return g_ready ? g_hdr->dropped : 0; }

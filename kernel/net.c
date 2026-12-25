@@ -357,6 +357,20 @@ void net_pump(void) {
     g_pump_busy = 0;
 }
 
+/* b55：等帧。先抽干，环里已经又有东西就立刻回；
+ * 环空才睡在环的等待通道上，netd 每投一帧叫一次。
+ * netd 不在（老 e1000/rtl8139 直连）时退回定时睡。 */
+void net_wait(uint64_t ms) {
+    net_pump();
+    if (netring_ready() && !netring_have()) {
+        netring_note_sleep();
+        sched_block_timed(netring_chan(), ms ? ms : 1);
+        net_pump();
+    } else if (!netring_ready()) {
+        sched_sleep(ms ? ms : 1);
+    }
+}
+
 /* ---------- IPv4 / UDP 发送 ---------- */
 static int ip_send_from(const uint8_t sip[4], const uint8_t dm[6], const uint8_t dip[4],
                         uint8_t proto, const void *payload, int n) {
@@ -422,7 +436,7 @@ int net_ip_send(const uint8_t dip[4], uint8_t proto, const void *pl, int n) {
             if (arp_lookup(hop, mac)) {
                 break;
             }
-            sched_sleep(2);
+            net_wait(20);
         }
         if (!arp_lookup(hop, mac)) {
             return -1;
@@ -515,7 +529,7 @@ int net_ping(const uint8_t ip[4], int seq, uint32_t timeout_ms) {
             if (arp_lookup(ip, mac)) {
                 break;
             }
-            sched_sleep(2);
+            net_wait(20);
         }
     }
     return icmp_ping(ip, seq, timeout_ms);
@@ -656,12 +670,12 @@ int net_dhcp(uint32_t timeout_ms) {
     while (timer_ticks() - t0 < timeout_ms && g_dhcp_phase == 0) {
         int l = dhcp_build(pkt, 1, 0);
         udp_send_from(zero, bcast_mac, bcast_ip, 68, 67, pkt, l);
-        for (int k = 0; k < 250; k++) { /* 每次等 1 秒再重发 */
+        for (int k = 0; k < 100; k++) { /* 每次等 1 秒再重发 */
             net_pump();
             if (g_dhcp_phase != 0) {
                 break;
             }
-            sched_sleep(4);
+            net_wait(10);
         }
         if (g_dhcp_phase == 0) {
             kprintf("[net] dhcp: no offer, resend\n");
@@ -684,12 +698,12 @@ int net_dhcp(uint32_t timeout_ms) {
         int l = dhcp_build(pkt, 3, g_dhcp_yi);
         udp_send_from(zero, bcast_mac, bcast_ip, 68, 67, pkt, l);
         g_dhcp_phase = 0;
-        for (int k = 0; k < 250; k++) {
+        for (int k = 0; k < 100; k++) {
             net_pump();
             if (g_dhcp_phase == 2) {
                 break;
             }
-            sched_sleep(4);
+            net_wait(10);
         }
     }
     if (g_dhcp_phase != 2) {
@@ -838,7 +852,7 @@ int net_resolve(const char *name, uint8_t ip[4], uint32_t timeout_ms) {
             if (arp_lookup(g_dns, mac)) {
                 break;
             }
-            sched_sleep(2);
+            net_wait(20);
         }
         if (!arp_lookup(g_dns, mac)) {
             kprintf("[net] dns: no arp for server\n");
@@ -862,7 +876,7 @@ int net_resolve(const char *name, uint8_t ip[4], uint32_t timeout_ms) {
                 mc(ip, g_dns_a, 4);
                 return 1;
             }
-            sched_sleep(2);
+            net_wait(20);
         }
     }
     return 0;
@@ -1139,6 +1153,8 @@ void net_task(void) {
     tcp_selftest();
     tls_selftest();
     kprintf("[net] rx=%u tx=%u\n", (unsigned)g_rx_frames, (unsigned)g_tx_frames);
-    kprintf("[net] ring: pushed=%u dropped=%u\n", netring_pushed(), netring_dropped());
+    kprintf("[net] ring: pushed=%u dropped=%u slept=%u woken=%u at %llu ms\n",
+            netring_pushed(), netring_dropped(), netring_slept(), netring_woken(),
+            (unsigned long long)timer_ticks());
     sched_exit();
 }

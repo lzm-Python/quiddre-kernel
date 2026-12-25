@@ -1107,6 +1107,12 @@ void syscall_dispatch(struct regs *r) {
         r->rax = va ? va : (uint64_t)-1;
         return;
     }
+    case 65: { /* net_wake()：netd 投完一帧叫内核起来收（b55） */
+        int n = sched_wake(netring_chan());
+        netring_note_wake(n);
+        r->rax = (uint64_t)n;
+        return;
+    }
     case 63: { /* uptime_ms()：开机以来的毫秒数（b53，给 ring3 自己算超时） */
         r->rax = timer_ticks();
         return;

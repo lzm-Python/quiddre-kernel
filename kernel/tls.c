@@ -751,7 +751,7 @@ int tls_https_get(const char *host, const char *path, char *out, int cap) {
         if ((int)(timer_ticks() - t0) >= 20000) {
             return -2; /* 等不到锁：宁可报错，也不要两条连接踩一块状态 */
         }
-        sched_sleep(5);
+        net_wait(20);
     }
     g_fetch_lock = 1;
     int r = tls_https_get_locked(host, path, out, cap);

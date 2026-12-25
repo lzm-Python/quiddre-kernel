@@ -495,6 +495,17 @@ APIC/IOAPIC 接管中断（8259 退回备用）、内核堆自旋锁、dmesg 环
 - 验证：`rx == pushed == 23`、`dropped=0`、HTTP 714 字节、TLS 通过。
 详见 `docs/QK-0.2-第三十七批.md`。
 
+## 第三十八批：内核睡在帧上
+
+- `sched_block_timed(chan, ms)`：内核上下文里带超时阻塞，可被 `sched_wake` 提前叫醒。
+- `netring_have()` / `netring_chan()`；65 号系统调用 `net_wake()`，netd 每投一帧叫一次。
+- 全部等待点（ARP/ping/DNS/DHCP、TCP 四处、TLS 一处）换成 `net_wait(ms)`：
+  先抽干环，环空才睡，醒来再抽。超时放宽到 20 ms，只当保险丝。
+- 实测一次取页的等待次数 836 → 107~241，`woken` 证明被帧叫醒的路径真的走到。
+- 顺带发现旧账：b54 自身就有约 1/6 的偶发 `connect timeout`（基线 5/6，b55 也是 5/6），
+  与唤醒通道无关，已记录待查。
+详见 `docs/QK-0.2-第三十八批.md`。
+
 ## 版权
 
 © 2026 Quiddre (LZM). All Rights Reserved. 30 年不闭源。

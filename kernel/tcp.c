@@ -259,7 +259,7 @@ int tcp_connect(const uint8_t ip[4], uint16_t port, uint32_t timeout_ms) {
             if (!c->used) {
                 return -1;
             }
-            sched_sleep(2);
+            net_wait(20);
         }
     }
     kprintf("[tcp] connect timeout\n");
@@ -294,7 +294,7 @@ int tcp_send(int idx, const void *buf, int len) {
                     ok = 1;
                     break;
                 }
-                sched_sleep(2);
+                net_wait(20);
             }
             if (!ok) {
                 c->snd_nxt = seq; /* 退回重发同一段 */
@@ -323,7 +323,7 @@ int tcp_recv(int idx, void *buf, int cap, uint32_t timeout_ms) {
             return -1;
         }
         net_pump();
-        sched_sleep(2);
+        net_wait(20);
     }
     int n = c->rx_len < cap ? c->rx_len : cap;
     mc(buf, c->rx, n);
@@ -354,7 +354,7 @@ int tcp_close(int idx) {
             if (!c->used) {
                 return 0;
             }
-            sched_sleep(2);
+            net_wait(20);
         }
         c->snd_nxt = seq;
     }
