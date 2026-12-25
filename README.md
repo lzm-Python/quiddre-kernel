@@ -523,6 +523,13 @@ APIC/IOAPIC 接管中断（8259 退回备用）、内核堆自旋锁、dmesg 环
 
 代码以 MIT 许可证开源，见 `LICENSE`。
 
+## 第四十一批（b58）：死等加期限 + 证书有效期接 RTC + 启动竞态
+
+netd 的所有等待改挂网络环（`read_body_t` 500 ms 期限，半截帧回 `-2` 不硬发）；
+x509 新增证书有效期校验（UTCTime / GeneralizedTime 解析 + `rtc_read` 取今天，RTC 不可信则放行）；
+文件服务启动失败的真凶查清是内核的 fd 3/4 被 fsd 自己的管道抢走，改成内核 hold→安置 fd→`sched_go` 放行，
+`self=8` 六连一致。正式 ISO 23605248 字节，三次冒烟全过。详见 `docs/QK-0.2-第四十一批.md`。
+
 ## 第四十批（b57）：网卡中断
 
 e1000 中断挂进内核（`kernel/netirq.c`，IRQ 11，读 ICR 清中断再 `sched_wake`），

@@ -264,7 +264,7 @@ int fs_service_start(const void *ramdisk, uint64_t ramdisk_len) {
     pipe_add_reader(g_rep);
 
     uint64_t pml4 = 0;
-    int t = elf_load_blob("fsd", (const uint8_t *)_binary_fsd_qe_start, blob_len, &pml4);
+    int t = elf_load_blob_hold("fsd", (const uint8_t *)_binary_fsd_qe_start, blob_len, &pml4, 1);
     if (t < 0) {
         kprintf("[fs] cannot load fsd.qe\n");
         return -1;
@@ -296,12 +296,23 @@ int fs_service_start(const void *ramdisk, uint64_t ramdisk_len) {
     kfile_give_pipe_at(g_rep, 1, t, 4);
     kprintf("[fs] fsd.qe running as task %d, window %lu KiB\n",
             t, (unsigned long)(FS_WIN_BYTES / 1024));
+    sched_go(t); /* fd 3/4 已经安置好，现在才让 fsd 跑 */
 
     g_ready = 1;
     struct qk_fsrep rep;
-    g_wait_ms = 12000;
-    int rc = fs_call2(QK_FS_INFO, 0, ramdisk_len ? 1u : 0u, (uint32_t)ramdisk_len, 0, 0, &rep);
-    g_wait_ms = 4000;
+    /* b58：没插盘的时候 fsd 的 PIO 探测能磨好几秒，主机一忙就顶到期限外。
+     * 失败不代表服务死了，只是这一问没赶上 —— 重问几次再下结论。 */
+    int rc = -4;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        g_wait_ms = 12000;
+        rc = fs_call2(QK_FS_INFO, 0, ramdisk_len ? 1u : 0u, (uint32_t)ramdisk_len, 0, 0, &rep);
+        g_wait_ms = 4000;
+        if (rc >= 0) {
+            break;
+        }
+        kprintf("[fs] no answer yet (rc %d), retry %d\n", rc, attempt + 1);
+        sched_sleep(100);
+    }
     if (rc < 0) {
         kprintf("[fs] fsd did not answer (rc %d)\n", rc);
         g_ready = 0;

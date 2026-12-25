@@ -173,6 +173,24 @@ int sched_set_cr3(int i, uint64_t cr3) {
     return 0;
 }
 
+void sched_go(int i) {
+    if (i < 0 || i >= MAX_TASKS) {
+        return;
+    }
+    struct task *t = &g_tasks[i];
+    if (t->state == T_BLOCKED) {
+        t->chan = 0;
+        t->timed = 0;
+        t->state = T_RUNNABLE;
+        t->slice = SLICE_TICKS;
+    }
+}
+
+int sched_spawn_user(const char *name, uint64_t user_entry, uint64_t user_stack,
+                     uint64_t cr3) {
+    return sched_spawn_user_hold(name, user_entry, user_stack, cr3, 0);
+}
+
 int sched_uid(int i) {
     if (i < 0 || i >= MAX_TASKS) {
         return -1;
@@ -266,8 +284,12 @@ uint64_t sched_cr3(int i) {
     return g_tasks[i].cr3;
 }
 
-int sched_spawn_user(const char *name, uint64_t user_entry, uint64_t user_stack,
-                     uint64_t cr3) {
+/* hold=1：建好但不放行，等调用方把该给的 fd 都安置好再 sched_go。
+ * 用户态程序一被放行就去建自己的管道，fd 3/4 被它先抢了的话，
+ * 内核的请求/答复管道只能退到别的号上，程序按 fd 4 写答复就全丢
+ * —— b58 的 fsd/netd 启动竞态就是这么来的。 */
+int sched_spawn_user_hold(const char *name, uint64_t user_entry, uint64_t user_stack,
+                          uint64_t cr3, int hold) {
     int slot = -1;
     for (int i = 0; i < MAX_TASKS; i++) {
         if (g_tasks[i].state == T_FREE) {
@@ -318,7 +340,9 @@ int sched_spawn_user(const char *name, uint64_t user_entry, uint64_t user_stack,
         t->name[k] = 0;
         task_prime(t);
         ((struct regs *)(t->rsp))->rsp = user_stack;
-        t->state = T_RUNNABLE;
+        if (!hold) {
+            t->state = T_RUNNABLE;
+        }
         return i;
     }
     return -1;

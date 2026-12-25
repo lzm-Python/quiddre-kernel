@@ -41,7 +41,8 @@ static void page_zero_phys(uint64_t phys) {
 }
 
 /* 从一块已经在内存里的镜像装载：给内嵌的 fsd.qe 和普通程序共用 */
-int elf_load_blob(const char *name, const uint8_t *blob, uint64_t size, uint64_t *pml4_out) {
+int elf_load_blob_hold(const char *name, const uint8_t *blob, uint64_t size,
+                       uint64_t *pml4_out, int hold) {
     uint8_t *img = (uint8_t *)blob;
     uint64_t fsize = size;
     if (fsize < sizeof(struct elf64_ehdr)) {
@@ -142,7 +143,7 @@ int elf_load_blob(const char *name, const uint8_t *blob, uint64_t size, uint64_t
     }
 
     (void)USER_STACK_TOP;
-    int t = sched_spawn_user(task, h->entry, stack_top, pml4);
+    int t = sched_spawn_user_hold(task, h->entry, stack_top, pml4, hold);
     if (t < 0) {
         kprintf("[elf] no free task slot\n");
         return -1;
@@ -155,6 +156,10 @@ int elf_load_blob(const char *name, const uint8_t *blob, uint64_t size, uint64_t
 }
 
 /* 按名字从内嵌表里装：内核不再有文件系统，也没有"按名读盘"这条路 */
+int elf_load_blob(const char *name, const uint8_t *blob, uint64_t size, uint64_t *pml4_out) {
+    return elf_load_blob_hold(name, blob, size, pml4_out, 0);
+}
+
 int elf_run(const char *name) {
     uint64_t len = 0;
     const struct kblob *b = kblob_find(name, &len);

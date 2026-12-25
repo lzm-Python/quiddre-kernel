@@ -66,6 +66,9 @@ void sched_boot(void);
 int sched_spawn(const char *name, void (*entry)(void));
 int sched_spawn_user(const char *name, uint64_t user_entry, uint64_t user_stack,
                      uint64_t cr3);
+int sched_spawn_user_hold(const char *name, uint64_t user_entry, uint64_t user_stack,
+                          uint64_t cr3, int hold);
+void sched_go(int i);
 int sched_set_cr3(int i, uint64_t cr3);
 uint64_t sched_cr3(int i);
 void sched_tick(struct regs *r);
@@ -552,6 +555,7 @@ struct ahci_share {
 /* elf.c */
 int elf_run(const char *name);
 int elf_load_blob(const char *name, const uint8_t *blob, uint64_t size, uint64_t *pml4_out);
+int elf_load_blob_hold(const char *name, const uint8_t *blob, uint64_t size, uint64_t *pml4_out, int hold);
 int elf_run_image(const char *name, const uint8_t *img, uint64_t len);
 
 /* blobtab.c（生成）：内嵌程序的名字表，内核唯一的"程序从哪来" */

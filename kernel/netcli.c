@@ -182,7 +182,7 @@ int net_service_start(void) {
     pipe_add_reader(g_rep);
 
     uint64_t pml4 = 0;
-    int t = elf_load_blob("netd", (const uint8_t *)_binary_netd_qe_start, blob_len, &pml4);
+    int t = elf_load_blob_hold("netd", (const uint8_t *)_binary_netd_qe_start, blob_len, &pml4, 1);
     if (t < 0) {
         kprintf("[netc] cannot load netd.qe\n");
         return -1;
@@ -190,6 +190,7 @@ int net_service_start(void) {
     kfile_give_pipe_at(g_req, 0, t, 3);   /* fd 3 读请求 */
     kfile_set_nonblock_task(t, 3, 1);     /* 交接完就锁死非阻塞，别让 netd 抢在前面设 */
     kfile_give_pipe_at(g_rep, 1, t, 4);   /* fd 4 写答复 */
+    sched_go(t);        /* fd 3/4 安置好了，放 netd 去跑 */
     netirq_install();   /* b57：网卡中断挂上，netd 不用空转 */
     kprintf("[netc] netd.qe running as task %d\n", t);
 
