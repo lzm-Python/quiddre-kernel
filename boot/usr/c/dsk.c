@@ -12,6 +12,7 @@
 #include "libc.h"
 #include "font8x16.h"
 #include "cjk16.h"
+#include "cirank.h"
 #include "pinyin.h"
 #include "ci.h"
 
@@ -336,6 +337,65 @@ static int utf8_enc(unsigned int cp, char *o) {
     return 3;
 }
 
+/* 单字常用度：二分查 cjk_cp，拿到 cirank 里的排名；查不到就给个很大的值 */
+static unsigned short rank_of(unsigned short cp) {
+    int lo = 0, hi = CJK_N - 1;
+    while (lo <= hi) {
+        int m = (lo + hi) / 2;
+        unsigned int v = cjk_cp[m];
+        if (v == cp) {
+            return m < CIRANK_N ? cirank[m] : 0xFFFFu;
+        }
+        if (v < cp) {
+            lo = m + 1;
+        } else {
+            hi = m - 1;
+        }
+    }
+    return 0xFFFFu;
+}
+
+/* 模糊音折叠：zh/ch/sh 去 h，后鼻音 ng 收成 n，l 并入 n。
+   只在精确一个结果都没有时才启用，所以打准的人完全不受影响。 */
+static void fold_syl(const char *s, char *o) {
+    int n = 0;
+    if (s[0] == 'z' && s[1] == 'h') {
+        o[n++] = 'z';
+        s += 2;
+    } else if (s[0] == 'c' && s[1] == 'h') {
+        o[n++] = 'c';
+        s += 2;
+    } else if (s[0] == 's' && s[1] == 'h') {
+        o[n++] = 's';
+        s += 2;
+    } else {
+        o[n++] = *s ? *s++ : 0;
+    }
+    while (*s) {
+        if (s[0] == 'n' && s[1] == 'g' && s[2] == 0) {
+            o[n++] = 'n';
+            break;
+        }
+        o[n++] = (s[0] == 'l') ? 'n' : s[0];
+        s++;
+    }
+    o[n] = 0;
+}
+
+static void pcd_push(const unsigned short *cps, int n) {
+    if (pcn >= 64 || n <= 0) {
+        return;
+    }
+    for (int g = 0; g < n && g < 8; g++) {
+        pcd[pcn][g] = cps[g];
+    }
+    for (int g = n; g < 8; g++) {
+        pcd[pcn][g] = 0;
+    }
+    pcdn[pcn] = (unsigned char)n;
+    pcn++;
+}
+
 static int syl_len(const char *s) {
     int n = 0;
     while (s[n]) n++;
@@ -417,6 +477,65 @@ static void py_lookup(void) {
             }
         }
     }
+    /* 1.7) 模糊音兜底：精确一个都没命中时，折叠后再找一遍。
+       输入 zong 想出"中"、输入 shi 想出"是"（si 口音）、输入 nin 想出"您" 都走这条。 */
+    if (pcn < 9) {
+        unsigned short ss[8];
+        int ns = split_syl(ss, 8);
+        if (ns >= 1 && ns <= 4) {
+            char fb[8][10];
+            int tot = 0;
+            for (int g = 0; g < ns; g++) {
+                fold_syl(py_pool[ss[g]], fb[g]);
+                tot += syl_len(py_pool[ss[g]]);
+            }
+            if (tot == plen) {
+                for (int i = 0; i < CI_N && pcn < 64; i++) {
+                    if ((int)ci_ent[i].n != ns) {
+                        continue;
+                    }
+                    int ok = 1;
+                    for (int g = 0; g < ns; g++) {
+                        char wb[10];
+                        fold_syl(ci_pool[ci_ent[i].s[g]], wb);
+                        int k = 0;
+                        while (fb[g][k] && fb[g][k] == wb[k]) {
+                            k++;
+                        }
+                        if (fb[g][k] || wb[k]) {
+                            ok = 0;
+                            break;
+                        }
+                    }
+                    if (ok) {
+                        pcd_push(&ci_ent[i].cp[0], ns);
+                    }
+                }
+                if (ns == 1) {
+                    for (int s = 0; s < PY_SYL && pcn < 64; s++) {
+                        char wb[10];
+                        fold_syl(py_pool[s], wb);
+                        int k = 0;
+                        while (fb[0][k] && fb[0][k] == wb[k]) {
+                            k++;
+                        }
+                        if (fb[0][k] || wb[k]) {
+                            continue;
+                        }
+                        for (int i = py_first[s]; i < py_first[s + 1] && pcn < 64; i++) {
+                            pcd[pcn][0] = py_ent[i].cp;
+                            for (int g = 1; g < 8; g++) {
+                                pcd[pcn][g] = 0;
+                            }
+                            pcdn[pcn] = 1;
+                            pcn++;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /* 2) 单字：精确匹配整块在前，再做前缀 */
     int exact = -1;
     for (int s = 0; s < PY_SYL; s++) {
@@ -433,6 +552,32 @@ static void py_lookup(void) {
             pcn++;
         }
     }
+    /* 单字段按常用度排：码位顺序会让人打 shi 第一条看到"尸"，
+       实际要的是"是"。词条已经在前面，这里只动 pcdn==1 的那一段。 */
+    {
+        int s0 = 0;
+        while (s0 < pcn && pcdn[s0] != 1) {
+            s0++;
+        }
+        for (int i = s0 + 1; i < pcn; i++) {
+            unsigned short cp = pcd[i][0];
+            unsigned short r = rank_of(cp);
+            int j = i - 1;
+            while (j >= s0 && rank_of(pcd[j][0]) > r) {
+                for (int g = 0; g < 8; g++) {
+                    pcd[j + 1][g] = pcd[j][g];
+                }
+                pcdn[j + 1] = pcdn[j];
+                j--;
+            }
+            for (int g = 0; g < 8; g++) {
+                pcd[j + 1][g] = 0;
+            }
+            pcd[j + 1][0] = cp;
+            pcdn[j + 1] = 1;
+        }
+    }
+
     for (int s = 0; s < PY_SYL && pcn < 64; s++) {
         if (s == exact) continue;
         const char *sy = py_pool[s];
@@ -447,6 +592,35 @@ static void py_lookup(void) {
         }
     }
     /* 3) 简拼：全拼一个都没命中时才补。zg -> 中国，wmy -> 我们俩 */
+    /* 1.6) 简拼：nh、zgw 这种纯首字母。只有输入串切不出音节时才走这里，
+       所以打全拼的人完全不受影响。 */
+    if (pcn == 0 && plen >= 1 && plen <= 8) {
+        for (int i = 0; i < CI_N && pcn < 64; i++) {
+            if ((int)ci_ent[i].n != plen) {
+                continue;
+            }
+            int ok = 1;
+            for (int g = 0; g < ci_ent[i].n; g++) {
+                const char *sy = ci_pool[ci_ent[i].s[g]];
+                if (sy[0] != pbuf[g]) {
+                    ok = 0;
+                    break;
+                }
+            }
+            if (!ok) {
+                continue;
+            }
+            for (int g = 0; g < ci_ent[i].n; g++) {
+                pcd[pcn][g] = ci_ent[i].cp[g];
+            }
+            for (int g = ci_ent[i].n; g < 8; g++) {
+                pcd[pcn][g] = 0;
+            }
+            pcdn[pcn] = ci_ent[i].n;
+            pcn++;
+        }
+    }
+
     if (pcn == 0 && plen >= 2 && plen <= 4) {
         for (int i = 0; i < CI_N && pcn < 64; i++) {
             int n = ci_ent[i].n;

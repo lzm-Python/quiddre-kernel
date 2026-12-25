@@ -901,6 +901,21 @@ static int rx_once(void) {
     if (n <= 0) {
         return 0;
     }
+    if (n >= 34 && rd16(buf + 12) == 0x0800 && buf[14 + 9] == 6) {
+        unsigned short dp = (unsigned short)((buf[34] << 8) | buf[35]);
+        put("[netd] rx tcp dport=");
+        put_dec(dp);
+        put(" fl=");
+        put_dec(buf[14 + 20 + 13]);
+        put("\n");
+    }
+    if (n >= 34 && rd16(buf + 12) == 0x0800) {
+        put("[netd] rx proto=");
+        put_dec(buf[14 + 9]);
+        put(" len=");
+        put_dec(n);
+        put("\n");
+    }
     frame_in(buf, n);
     return 1;
 }
@@ -957,7 +972,9 @@ int main(void) {
     /* fd 3 = 读请求、fd 4 = 写答复（内核建管道时定死的） */
     /* fd 3 必须是"没有请求就立刻返回 0"，否则 sys_read 会一直睡在管道上，
      * 空闲时收不到任何帧——b54 第一版就栽在这（只推出 2 帧、TCP 握手全超时）。 */
-    sys_set_nonblock(3, 1);
+    put("[netd] set_nonblock(3,1) -> ");
+    put_dec(sys_set_nonblock(3, 1));
+    put("\n");
 
     if (ring_attach()) {
         put("[netd] 网络环挂上了：");
@@ -970,6 +987,14 @@ int main(void) {
 
     unsigned char frame[QK_NET_MAX];
     for (;;) {
+        static unsigned long top_n;
+        if ((++top_n % 5) == 1) {
+            put("[netd] top n=");
+            put_dec((int)top_n);
+            put(" ms=");
+            put_dec(now_ms());
+            put("\n");
+        }
         struct qk_netreq q;
         int got = 0;
         while (got < (int)sizeof(q)) {
@@ -983,6 +1008,20 @@ int main(void) {
                     }
                 }
                 sys_sleep(1);
+                static unsigned long idle_n;
+                if ((++idle_n % 10) == 1) {
+                    put("[netd] idle n=");
+                    put_dec((int)idle_n);
+                    put(" ms=");
+                    put_dec(now_ms());
+                    put(" rdh=");
+                    put_dec((int)reg_rd(0x2810));
+                    put(" rdt=");
+                    put_dec((int)reg_rd(0x2818));
+                    put(" cur=");
+                    put_dec(g_rx_cur);
+                    put("\n");
+                }
                 continue;
             }
             got += (int)n;
@@ -1004,6 +1043,9 @@ int main(void) {
                 gotf += (int)n;
             }
             rep.status = tx_frame(frame, (int)q.len);
+            put("[netd] tx op=send st=");
+            put_dec(rep.status);
+            put("\n");
         } else if (q.op == QK_NET_RECV) {
             int n = rx_frame(frame, QK_NET_MAX);
             if (n > 0) {

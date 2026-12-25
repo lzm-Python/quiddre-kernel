@@ -362,6 +362,9 @@ void net_pump(void) {
  * netd 不在（老 e1000/rtl8139 直连）时退回定时睡。 */
 void net_wait(uint64_t ms) {
     net_pump();
+    if (g_pump_busy) {
+        kprintf("[netdbg] pump busy held\n");
+    }
     if (netring_ready() && !netring_have()) {
         netring_note_sleep();
         sched_block_timed(netring_chan(), ms ? ms : 1);
