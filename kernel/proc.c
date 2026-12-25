@@ -670,13 +670,14 @@ void syscall_dispatch(struct regs *r) {
         r->rax = (uint64_t)n;
         return;
     }
-    case 28: { /* time(&rtc)：从 CMOS 拿真实时间 */
+    case 28: { /* time(&rtc)：从 CMOS 拿真实时间，按东八区换算成本地时间 */
         struct rtc_time t;
         if (!rtc_read(&t)) {
             r->rax = (uint64_t)(int64_t)-1;
             return;
         }
         int v[7];
+        rtc_local(&t);
         v[0] = t.year; v[1] = t.mon; v[2] = t.day;
         v[3] = t.hour; v[4] = t.min; v[5] = t.sec; v[6] = t.wday;
         uint64_t pml4 = sched_cr3((int)sched_current());
@@ -1098,6 +1099,12 @@ void syscall_dispatch(struct regs *r) {
             user_mem_out(r->rsi, &phys, 8);
         }
         r->rax = base;
+        return;
+    }
+    case 64: { /* net_ring()：把网络环映射进调用者，返回用户地址（b54） */
+        uint64_t pml4 = sched_cr3(sched_current());
+        uint64_t va = netring_map_user(pml4);
+        r->rax = va ? va : (uint64_t)-1;
         return;
     }
     case 63: { /* uptime_ms()：开机以来的毫秒数（b53，给 ring3 自己算超时） */

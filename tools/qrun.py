@@ -72,7 +72,8 @@ def main():
     p = subprocess.Popen(
         ["qemu-system-x86_64", "-L", "/home/user/local/root/usr/share/qemu", "-nic", a.nic] + qargs + ["-cpu", a.cpu, "-m", "256M",
          "-serial", "file:%s" % a.log, "-display", "none",
-         "-monitor", "unix:%s,server,nowait" % MON, "-no-reboot"],
+         "-monitor", "unix:%s,server,nowait" % MON, "-no-reboot",
+         "-rtc", "base=utc,clock=host"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
     time.sleep(a.wait)
 

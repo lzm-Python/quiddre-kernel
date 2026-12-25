@@ -52,3 +52,41 @@ int rtc_read(struct rtc_time *t) {
     t->wday = wday;
     return 1;
 }
+
+
+/* CMOS 里存的是 UTC，界面上要显示本地时间：东八区，整 8 小时进位。
+   跨日、跨月、跨年、星期都要跟着走，不然界面上会出现 25 点这种时间。 */
+static int mon_days(int year, int mon) {
+    static const int d[13] = {0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (mon < 1 || mon > 12) {
+        return 31;
+    }
+    if (mon == 2) {
+        int leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+        return leap ? 29 : 28;
+    }
+    return d[mon];
+}
+
+#define RTC_TZ_HOURS 8
+
+void rtc_local(struct rtc_time *t) {
+    if (!t) {
+        return;
+    }
+    int hh = t->hour + RTC_TZ_HOURS;
+    while (hh >= 24) {
+        hh -= 24;
+        t->day++;
+        t->wday = (t->wday + 1) % 7;
+        if (t->day > mon_days(t->year, t->mon)) {
+            t->day = 1;
+            t->mon++;
+            if (t->mon > 12) {
+                t->mon = 1;
+                t->year++;
+            }
+        }
+    }
+    t->hour = hh;
+}

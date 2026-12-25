@@ -11,6 +11,7 @@
 #include "k.h"
 #include "io.h"
 #include "../include/qknet.h"
+#include "../include/qknetring.h"
 
 extern char _binary_netd_qe_start[];
 extern char _binary_netd_qe_end[];
@@ -140,6 +141,8 @@ int net_service_start(void) {
         kprintf("[netc] no embedded netd.qe\n");
         return -1;
     }
+    netring_setup();   /* b54：先建环，netd 起来之后自己来挂 */
+
     g_req = pipe_create();
     pipe_add_writer(g_req);
     pipe_add_reader(g_req);
@@ -219,8 +222,16 @@ int net_service_ping(const unsigned char ip[4], int seq) {
     return net_call(QK_NET_PING, body, 6, 0, 0) == 0 ? 1 : 0;
 }
 
-/* 返回帧长；0 = 这一轮没帧；负数 = 出错 */
+/* 返回帧长；0 = 这一轮没帧；负数 = 出错
+ * b54：优先从共享环拿（netd 主动推），环空再退回老的"问一次"路径。 */
 int net_service_recv(uint8_t *out, int max) {
+    if (netring_ready()) {
+        int n = netring_pop(out, max);
+        if (n > 0) {
+            return n;
+        }
+        return 0;
+    }
     return net_call(QK_NET_RECV, 0, 0, out, max);
 }
 

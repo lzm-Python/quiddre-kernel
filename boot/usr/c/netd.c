@@ -14,6 +14,7 @@
 
 #include "libc.h"
 #include "qknet.h"
+#include "qknetring.h"
 
 /* ---------- 寄存器 ---------- */
 #define R_CTRL    0x0000
@@ -815,6 +816,38 @@ static int netd_dns(const char *name, unsigned char ip[4]) {
     return 0;
 }
 
+/* ---------- 网络环：把该给内核的帧推到共享页 ---------- */
+static struct qk_ring_hdr *g_ring;
+static unsigned char *g_ring_slots;
+
+static int ring_attach(void) {
+    long va = 0;
+    __asm__ volatile("int $0x80" : "=a"(va) : "a"(64L));
+    if (va <= 0) {
+        return 0;
+    }
+    g_ring = (struct qk_ring_hdr *)va;
+    g_ring_slots = (unsigned char *)(va + QK_RING_HDR_PG);
+    return 1;
+}
+
+static void ring_push(const unsigned char *f, int n) {
+    if (!g_ring || n <= 0 || n > QK_RING_FRAME) {
+        return;
+    }
+    unsigned int tail = g_ring->tail;
+    if (tail - g_ring->head >= g_ring->cap) {
+        g_ring->dropped++;
+        return;
+    }
+    unsigned char *slot = g_ring_slots + (unsigned long)(tail % QK_RING_SLOTS) * QK_RING_SLOT;
+    *(unsigned int *)slot = (unsigned int)n;
+    mcopy(slot + 4, f, n);
+    __asm__ volatile("" ::: "memory");
+    g_ring->tail = tail + 1;
+    g_ring->to_kernel++;
+}
+
 /* ---------- 收包分发 ---------- */
 static void ip_in(const unsigned char *p, int n) {
     if (n < 20) return;
@@ -849,9 +882,16 @@ static void frame_in(const unsigned char *f, int n) {
     unsigned short et = rd16(f + 12);
     if (et == 0x0806) {
         arp_in(f + 14, n - 14);
-    } else if (et == 0x0800) {
-        ip_in(f + 14, n - 14);
+        return;
     }
+    if (et != 0x0800 || n < 34) return;
+    unsigned char proto = f[14 + 9];
+    if (proto == 6) {
+        /* TCP 归内核：TCP 状态机还在 ring0，这里只负责把帧送到它手里 */
+        ring_push(f, n);
+        return;
+    }
+    ip_in(f + 14, n - 14);
 }
 
 static int rx_once(void) {
@@ -914,6 +954,13 @@ int main(void) {
     }
 
     /* fd 3 = 读请求、fd 4 = 写答复（内核建管道时定死的） */
+    if (ring_attach()) {
+        put("[netd] 网络环挂上了：");
+        put_dec(g_ring->cap);
+        put(" 个槽，收到 TCP 帧直接投给内核\n");
+    } else {
+        put("[netd] 没挂上网络环，退回一问一答取帧\n");
+    }
     put("[netd] 服务已就绪：fd3 收请求 / fd4 回答复\n");
 
     unsigned char frame[QK_NET_MAX];
@@ -923,6 +970,13 @@ int main(void) {
         while (got < (int)sizeof(q)) {
             long n = sys_read(3, (unsigned char *)&q + got, sizeof(q) - got);
             if (n <= 0) {
+                /* b54：内核不再每帧来问一次，空闲时得自己收——
+                 * 收到的 TCP 帧投进共享环，由内核那边取走。 */
+                for (int k = 0; k < 16; k++) {
+                    if (!rx_once()) {
+                        break;
+                    }
+                }
                 sys_sleep(1);
                 continue;
             }
