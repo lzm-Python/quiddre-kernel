@@ -475,6 +475,14 @@ APIC/IOAPIC 接管中断（8259 退回备用）、内核堆自旋锁、dmesg 环
 - 验证：DHCP/ping/DNS/HTTP 714 字节/TLS 1301 全通，`rx=48 tx=25`。
 详见 `docs/QK-0.2-第三十五批.md`。
 
+## 第三十六批：进程内定时器（uptime_ms）
+
+- 新增 63 号系统调用 `uptime_ms()`，libc 里 `sys_uptime()`，返回开机毫秒数。
+- netd 的超时从"数轮次"改成真毫秒：ARP 1s、DHCP 总 6s（每秒重发）、DNS 每次 3s、ping 2s。
+- 日志带上时间：`[netd] dhcp ack … (1971 ms)`、`起来了…（开机 16 ms）`。
+- 这是把 TCP 搬进 netd 的前置条件：RTO 必须踩真时间，不能靠轮次估。
+详见 `docs/QK-0.2-第三十六批.md`。
+
 ## 版权
 
 © 2026 Quiddre (LZM). All Rights Reserved. 30 年不闭源。

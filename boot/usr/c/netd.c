@@ -905,7 +905,9 @@ static int read_body(unsigned char *dst, int n) {
 }
 
 int main(void) {
-    put("[netd] 起来了，这次真的接管网卡\n");
+    put("[netd] 起来了，这次真的接管网卡（开机 ");
+    put_dec(now_ms());
+    put(" ms）\n");
     if (!nic_up()) {
         put("[netd] 初始化失败，停机\n");
         return 1;
