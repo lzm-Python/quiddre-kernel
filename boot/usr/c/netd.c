@@ -991,15 +991,13 @@ int main(void) {
     for (;;) {
         struct qk_netreq q;
         int got = 0;
-        /* b57：每轮先看网卡，不管有没有请求要处理。
-         * 只把收帧放在"空闲分支"里的话，一旦内核连着来请求，
-         * 这一轮就永远走不到空闲，网卡里的帧跟着压死（b57 第一版就栽在这）。 */
-        net_pump(16);
         while (got < (int)sizeof(q)) {
             long n = sys_read(3, (unsigned char *)&q + got, sizeof(q) - got);
             if (n <= 0) {
+                /* 空闲把网卡里的帧全收下来投进环 */
+                net_pump(16);
                 /* b57：不再空转。睡在环的通道上，网卡中断一到内核就把
-                 * 本进程叫醒；8 ms 只是保险丝。 */
+                 * 本进程叫醒；内核来请求时也会叫；8 ms 只是保险丝。 */
                 if (g_ring) {
                     g_ring->from_service++;
                 }
@@ -1016,23 +1014,13 @@ int main(void) {
                 q.len = QK_NET_MAX;
             }
             int gotf = 0;
-            unsigned long t0 = now_ms();
             while (gotf < (int)q.len) {
                 long n = sys_read(3, frame + gotf, (int)q.len - gotf);
                 if (n <= 0) {
-                    if (now_ms() - t0 > 200) {
-                        break; /* 请求体没跟上：丢掉，别把整个收帧循环拖死 */
-                    }
-                    net_pump(4);
-                    sys_net_ring_wait(2);
+                    sys_sleep(1);
                     continue;
                 }
                 gotf += (int)n;
-            }
-            if (gotf < (int)q.len) {
-                rep.status = -5;
-                sys_write(4, &rep, sizeof(rep));
-                continue;
             }
             rep.status = tx_frame(frame, (int)q.len);
 

@@ -98,6 +98,21 @@ int kfile_set_nonblock(int fd, int on) {
     return 0;
 }
 
+/* 给"别的任务"的某个 fd 设非阻塞。b57 的坑：netd 自己 set_nonblock(3,1)
+ * 可能跑在内核把请求管道交过去之前，交接时新条目 nonblock 又归零，
+ * 于是那次 set 白设了，netd 空读就睡死在管道上、再也不看网卡。 */
+int kfile_set_nonblock_task(int tid, int fd, int on) {
+    if (tid < 0 || tid >= FD_TASKS) {
+        return -1;
+    }
+    int i = fd - FD_BASE;
+    if (i < 0 || i >= MAX_FD || !g_fd[tid][i].used) {
+        return -1;
+    }
+    g_fd[tid][i].nonblock = on ? 1 : 0;
+    return 0;
+}
+
 int kfile_nonblock(int fd) {
     struct kfile *f = at(fd);
     return f ? f->nonblock : 0;

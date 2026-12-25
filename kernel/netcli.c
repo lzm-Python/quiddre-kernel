@@ -131,6 +131,9 @@ static int net_call_locked(unsigned op, const uint8_t *in, unsigned len, uint8_t
             __asm__ volatile("sti; hlt" : : : "memory");
         }
     }
+    /* b57：请求已经整份躺进管道了，把可能正睡在环通道上的 netd 拍醒。
+     * 不叫的话它要等保险丝到点才看见请求，一次取页就白搭几十毫秒。 */
+    sched_wake(netring_chan());
     struct qk_netrep rep;
     if (net_wait(&rep) != 0) {
         return -3;
@@ -185,6 +188,7 @@ int net_service_start(void) {
         return -1;
     }
     kfile_give_pipe_at(g_req, 0, t, 3);   /* fd 3 读请求 */
+    kfile_set_nonblock_task(t, 3, 1);     /* 交接完就锁死非阻塞，别让 netd 抢在前面设 */
     kfile_give_pipe_at(g_rep, 1, t, 4);   /* fd 4 写答复 */
     netirq_install();   /* b57：网卡中断挂上，netd 不用空转 */
     kprintf("[netc] netd.qe running as task %d\n", t);

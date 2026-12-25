@@ -303,6 +303,7 @@ int kfile_write(int fd, const void *src, uint32_t len);
 int kfile_attach_pipe(struct pipe *p, int writing);
 int kfile_kind(int fd);
 int kfile_set_nonblock(int fd, int on);
+int kfile_set_nonblock_task(int tid, int fd, int on);
 int kfile_nonblock(int fd);
 struct pipe *kfile_pipe(int fd);
 void kfile_close_all(int tid);

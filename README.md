@@ -522,3 +522,11 @@ APIC/IOAPIC 接管中断（8259 退回备用）、内核堆自旋锁、dmesg 环
 © 2026 Quiddre (LZM). All Rights Reserved. 30 年不闭源。
 
 代码以 MIT 许可证开源，见 `LICENSE`。
+
+## 第四十批（b57）：网卡中断
+
+e1000 中断挂进内核（`kernel/netirq.c`，IRQ 11，读 ICR 清中断再 `sched_wake`），
+netd 空闲不再空转，改睡在环通道上（66 号 `net_ring_wait(ms)`，8 ms 保险丝）。
+顺手修掉三个真 bug：用户任务带着 cr3=0 被调度（0x1000000 取指缺页）、
+netd 的 `set_nonblock(3,1)` 被管道交接抹掉（`kfile_set_nonblock_task`）、
+只在空闲分支收帧会饿死。`polls` 从 3.4 万~24 万降到 500~1300。详见 `docs/QK-0.2-第四十批.md`。
