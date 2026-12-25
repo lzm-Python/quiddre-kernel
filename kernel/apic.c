@@ -61,7 +61,7 @@ void apic_eoi(void) {
     }
 }
 
-int apic_route_irq(int irq) {
+int apic_route_irq_mask(int irq, int masked) {
     if (!g_on || irq < 0 || irq > 15) {
         return -1;
     }
@@ -69,9 +69,11 @@ int apic_route_irq(int irq) {
     if (gsi < 0 || gsi > 23) {
         return -1;
     }
-    ioapic_route(gsi, 32 + irq, 0);
+    ioapic_route(gsi, 32 + irq, masked);
     return 0;
 }
+
+int apic_route_irq(int irq) { return apic_route_irq_mask(irq, 0); }
 
 int apic_init(void) {
     struct acpi_madt mi;

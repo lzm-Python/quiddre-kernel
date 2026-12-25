@@ -376,6 +376,31 @@ void usb_task(void);
 int devs_count(void);
 void pci_cfg_write(uint8_t bus, uint8_t slot, uint8_t func, uint8_t off, uint32_t v);
 int pci_find_nic(struct pci_dev *out);
+
+/* QK 0.3 / b123：设备所有权。内核只枚举、只发牌、只投中断，驱动去 ring3 */
+void devow_init(void);
+int devow_count(void);
+unsigned devow_irq_events(void);
+unsigned devow_claims(void);
+int devow_enum(char *b, int max);      /* 一行一个设备的机器可读表 */
+int devow_find(int idx);
+int devow_claim(int task, int idx);
+int devow_owner(int idx);
+void devow_release_task(int task);
+int devow_map_ok(int task, uint64_t phys, uint64_t len);
+int devow_map_gate(int task, uint64_t phys, uint64_t len);
+int devow_release(int task, int idx);
+int devow_irq_open(int task, int idx);
+int devow_irq_ack(int task, int idx);
+
+/* QK 0.3：ABI 表（编号一旦发出去就不再改，只往末尾追加） */
+int abi_dump(char *b, int max);
+int abi_count(void);
+
+/* 中断线的屏蔽/放开：驱动在 ring3 ack 之后才放开，电平触发不打成一团 */
+void irq_mask(int irq);
+void irq_unmask(int irq);
+int apic_route_irq_mask(int irq, int masked);
 int pci_find_rtl(struct pci_dev *out);
 int rtl8139_probe(struct pci_dev *d);
 int rtl8139_init(struct pci_dev *d);
@@ -502,6 +527,7 @@ extern const int g_root_testenv_len;
 int x509_leaf_key(const uint8_t *der, int len, struct x509_key *k);
 int x509_sig_check(const struct x509_key *k, int alg, const uint8_t *msg, int mlen, const uint8_t *sig,
                    int siglen);
+void x509_time_selftest(void);
 int x509_verify(const uint8_t **ders, const int *lens, int count, const char *host, char *why,
                 int whycap, char *cn_out, int cncap);
 

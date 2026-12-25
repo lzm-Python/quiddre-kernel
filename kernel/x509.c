@@ -112,6 +112,8 @@ struct cert {
     int rsa_n_len;
     const uint8_t *rsa_e;
     int rsa_e_len;
+    int64_t nb_key; /* 有效期起：YYYYMMDDHHMMSS 打包，0 表示没解出来 */
+    int64_t na_key;
     const uint8_t *sig;
     int sig_len;
     const uint8_t *san;
@@ -294,6 +296,69 @@ static void parse_exts(struct cert *c, const uint8_t *v, int len) {
     }
 }
 
+/* 20260101000000 这种整数，方便直接比大小 */
+static int64_t time_key(const uint8_t *p, int n) {
+    if (n < 11) {
+        return 0;
+    }
+    int year, off;
+    if (p[0] == 0x18 || n >= 15) { /* GeneralizedTime: YYYYMMDDHHMMSSZ */
+        if (n < 15) {
+            return 0;
+        }
+        year = (p[0] - '0') * 1000 + (p[1] - '0') * 100 + (p[2] - '0') * 10 + (p[3] - '0');
+        off = 4;
+    } else { /* UTCTime: YYMMDDHHMMSSZ，50~99 算 19xx，其余 20xx */
+        int yy = (p[0] - '0') * 10 + (p[1] - '0');
+        year = (yy >= 50) ? 1900 + yy : 2000 + yy;
+        off = 2;
+    }
+    int64_t key = (int64_t)year;
+    for (int i = 0; i < 5; i++) {
+        int d1 = p[off + i * 2], d2 = p[off + i * 2 + 1];
+        if (d1 < '0' || d1 > '9' || d2 < '0' || d2 > '9') {
+            return 0;
+        }
+        key = key * 100 + (d1 - '0') * 10 + (d2 - '0');
+    }
+    return key; /* YYYYMMDDHHMMSS */
+}
+
+/* 现在几点，按同样的打包法。RTC 读不出靠谱年份就返回 0（不判死刑） */
+static int64_t now_key(void) {
+    struct rtc_time t;
+    if (!rtc_read(&t)) {
+        return 0;
+    }
+    if (t.year < 2020 || t.year > 2100 || t.mon < 1 || t.mon > 12) {
+        return 0;
+    }
+    return ((int64_t)t.year * 100 + t.mon) * 100000000LL + (int64_t)t.day * 1000000LL +
+           (int64_t)t.hour * 10000LL + (int64_t)t.min * 100LL + t.sec;
+}
+
+/* 开机自检：两个日期串必须解成预期整数，回归时一眼能看见 */
+void x509_time_selftest(void) {
+    int64_t a = time_key((const uint8_t *)"260101000000Z", 13);
+    int64_t b = time_key((const uint8_t *)"19990101000000Z", 15);
+    kprintf("[x509] time parse selftest: utc=%u gen=%u %s\n",
+            (unsigned)(a / 1000000LL), (unsigned)(b / 1000000LL),
+            (a == 20260101000000LL && b == 19990101000000LL) ? "ok" : "FAIL");
+}
+
+static int cert_time_ok(const struct cert *c, int64_t now) {
+    if (!now) {
+        return 1; /* 时钟不可信时放行，交给上层决定 */
+    }
+    if (c->nb_key && now < c->nb_key) {
+        return 0;
+    }
+    if (c->na_key && now > c->na_key) {
+        return 0;
+    }
+    return 1;
+}
+
 static int cert_parse(const uint8_t *der, int len, struct cert *c) {
     for (int i = 0; i < (int)sizeof(*c); i++) {
         ((uint8_t *)c)[i] = 0;
@@ -369,9 +434,20 @@ static int cert_parse(const uint8_t *der, int len, struct cert *c) {
     c->issuer = tbs + before;
     c->issuer_len = t.i - before;
 
-    /* validity */
+    /* validity：两个时间（UTCTime 0x17 / GeneralizedTime 0x18） */
     if (!d_next(&t, &tt, &tv, &tl) || tt != 0x30) {
         return 0;
+    }
+    {
+        struct dcur v = {tv, tl, 0};
+        int vt, vl;
+        const uint8_t *vv;
+        if (d_next(&v, &vt, &vv, &vl)) {
+            c->nb_key = time_key(vv, vl);
+        }
+        if (d_next(&v, &vt, &vv, &vl)) {
+            c->na_key = time_key(vv, vl);
+        }
     }
     /* subject */
     before = t.i;
@@ -583,6 +659,33 @@ int x509_verify(const uint8_t **ders, const int *lens, int count, const char *ho
     if (!san_matches(&leaf, host)) {
         msg2(why, whycap, "hostname mismatch for ", host);
         return 0;
+    }
+    {
+        int64_t now = now_key();
+        struct rtc_time rt;
+        if (rtc_read(&rt)) {
+            kprintf("[x509] validity: today %u-%02u-%02u, cert %u-%02u-%02u .. %u-%02u-%02u\n",
+                    (unsigned)rt.year, (unsigned)rt.mon, (unsigned)rt.day,
+                    (unsigned)(leaf.nb_key / 10000000000LL % 10000),
+                    (unsigned)(leaf.nb_key / 100000000LL % 100),
+                    (unsigned)(leaf.nb_key / 1000000LL % 100),
+                    (unsigned)(leaf.na_key / 10000000000LL % 10000),
+                    (unsigned)(leaf.na_key / 100000000LL % 100),
+                    (unsigned)(leaf.na_key / 1000000LL % 100));
+        } else {
+            kprintf("[x509] validity: rtc unreadable, window not enforced\n");
+        }
+        if (!cert_time_ok(&leaf, now)) {
+            msg2(why, whycap, "cert out of validity window for ", host);
+            return 0;
+        }
+        for (int i = 1; i < count; i++) {
+            struct cert mid;
+            if (cert_parse(ders[i], lens[i], &mid) && !cert_time_ok(&mid, now)) {
+                msg_depth(why, whycap, "chain cert out of validity window at depth ", i);
+                return 0;
+            }
+        }
     }
     for (int i = 0; i + 1 < count; i++) {
         struct cert a, b;

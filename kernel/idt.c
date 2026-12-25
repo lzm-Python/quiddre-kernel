@@ -107,6 +107,37 @@ void irq_register(int irq, void (*fn)(struct regs *)) {
     }
 }
 
+void irq_mask(int irq) {
+    if (irq < 0 || irq > 15) {
+        return;
+    }
+    if (apic_on()) {
+        apic_route_irq_mask(irq, 1);
+        return;
+    }
+    if (irq < 8) {
+        outb(0x21, inb(0x21) | (uint8_t)(1 << irq));
+    } else {
+        outb(0xA1, inb(0xA1) | (uint8_t)(1 << (irq - 8)));
+    }
+}
+
+void irq_unmask(int irq) {
+    if (irq < 0 || irq > 15) {
+        return;
+    }
+    if (apic_on()) {
+        apic_route_irq_mask(irq, 0);
+        return;
+    }
+    if (irq < 8) {
+        outb(0x21, inb(0x21) & (uint8_t)~(1 << irq));
+    } else {
+        outb(0xA1, inb(0xA1) & (uint8_t)~(1 << (irq - 8)));
+        outb(0x21, inb(0x21) & (uint8_t)~(1 << 2));
+    }
+}
+
 /* without IST a fault inside a fault handler triple-faults and reboots the box.
  * with IST1 the CPU always has a sane stack, so we can actually talk about it. */
 static void double_fault(struct regs *r) {

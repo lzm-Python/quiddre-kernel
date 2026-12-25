@@ -121,6 +121,15 @@ long sys_fs_key(void) {
 
 long sys_pci_nic(void *out) { return sc6(61, (long)out, 0, 0); }
 
+/* QK 0.3：设备所有权。驱动在 ring3 认领设备、拿中断事件口、自己 ack */
+long sys_dev_enum(void *buf, long max) { return sc6(67, (long)buf, max, 0); }
+long sys_dev_claim(long idx) { return sc6(68, idx, 0, 0); }
+long sys_dev_irq_open(long idx) { return sc6(69, idx, 0, 0); }
+long sys_dev_irq_ack(long idx) { return sc6(70, idx, 0, 0); }
+long sys_dev_release(long idx) { return sc6(71, idx, 0, 0); }
+long sys_abi_info(void *buf, long max) { return sc6(72, (long)buf, max, 0); }
+long sys_mmio_map(unsigned long phys, long len) { return sc6(57, (long)phys, len, 0); }
+
 void *sys_dma_alloc(int pages, unsigned long *phys) {
     long r = sc6(62, pages, (long)phys, 0);
     return (void *)r;

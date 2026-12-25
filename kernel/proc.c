@@ -126,6 +126,7 @@ void proc_run_user(int probe_priv) {
  * 退出和被杀都交给 sched_exit，换栈离开，不会回到任何内核调用点。 */
 void proc_kill(const char *why) {
     kprintf("\n[user] killed: %s\n", why);
+    devow_release_task(sched_current()); /* 崩掉的驱动把设备放回去，别占着 */
     kfile_close_all(sched_current());
     if (sched_on()) {
         sched_exit();
@@ -136,6 +137,7 @@ void proc_kill(const char *why) {
 
 void proc_exit(int code) {
     kprintf("[user] %s exit(%d)\n", sched_name(sched_current()), code);
+    devow_release_task(sched_current()); /* 驱动进程走了，设备回到自由池 */
     kfile_close_all(sched_current()); /* 句柄、管道引用都在这里还掉 */
     sched_exit_code_set(code);
     if (sched_on()) {
@@ -1207,6 +1209,50 @@ void syscall_dispatch(struct regs *r) {
         r->rax = 0;
         return;
     }
+    case 67: { /* dev_enum(uva,max)：一行一个 PCI 设备，给 ring3 驱动的枚举用 */
+        char *b = (char *)kmalloc(1400);
+        if (!b) {
+            r->rax = (uint64_t)-1;
+            return;
+        }
+        int n = devow_enum(b, 1400);
+        if (user_mem_out(r->rdi, b, (uint32_t)n) != 0) {
+            n = -1;
+        }
+        kfree(b);
+        r->rax = (uint64_t)(int64_t)n;
+        return;
+    }
+    case 68: { /* dev_claim(idx)：认领一个设备，成功 0；别人拿着 -2 */
+        r->rax = (uint64_t)(int64_t)devow_claim(sched_current(), (int)r->rdi);
+        return;
+    }
+    case 69: { /* dev_irq_open(idx)：开中断事件口，返回只读 fd */
+        r->rax = (uint64_t)(int64_t)devow_irq_open(sched_current(), (int)r->rdi);
+        return;
+    }
+    case 70: { /* dev_irq_ack(idx)：处理完了，放开这条中断线 */
+        r->rax = (uint64_t)(int64_t)devow_irq_ack(sched_current(), (int)r->rdi);
+        return;
+    }
+    case 71: { /* dev_release(idx)：交还设备（卸载驱动 / 热拔） */
+        r->rax = (uint64_t)(int64_t)devow_release(sched_current(), (int)r->rdi);
+        return;
+    }
+    case 72: { /* abi_info(uva,max)：把冻结的 syscall 表抄给用户 */
+        char *b = (char *)kmalloc(1024);
+        if (!b) {
+            r->rax = (uint64_t)-1;
+            return;
+        }
+        int n = abi_dump(b, 1024);
+        if (user_mem_out(r->rdi, b, (uint32_t)n) != 0) {
+            n = -1;
+        }
+        kfree(b);
+        r->rax = (uint64_t)(int64_t)n;
+        return;
+    }
     case 57: { /* mmio_map(phys,len)：把设备寄存器窗映射进调用者地址空间 */
         uint64_t pml4 = sched_cr3(sched_current());
         uint64_t phys = r->rdi;
@@ -1220,6 +1266,24 @@ void syscall_dispatch(struct regs *r) {
         slot = (slot + 1) % 32;
         uint64_t start = phys & ~0xFFFull;
         int pages = (int)((phys - start + len + 4095) / 4096);
+        /* QK 0.3：寄存器窗只交给设备的属主。别人拿着就是 -13，
+           没人认领的窗口先放行打一行提醒（老驱动还没迁完，收紧放 b124）。 */
+        {
+            int tk = sched_current();
+            int gate = devow_map_gate(tk, start, (uint64_t)pages * 4096);
+            if (gate < 0 && gate != -2) {
+                kprintf("[devow] task %d 想映射别人手里的窗口 %p，拒绝\n", tk, (void *)start);
+                r->rax = (uint64_t)-13;
+                return;
+            }
+            if (gate == -2) {
+                static int warned;
+                if (warned++ < 4) {
+                    kprintf("[devow] 旧路子：task %d 映射了没人认领的窗口 %p（该驱动还没 claim）\n",
+                            tk, (void *)start);
+                }
+            }
+        }
         for (int i = 0; i < pages; i++) {
             vmm_map_user_flags(pml4, base + (uint64_t)i * 4096, start + (uint64_t)i * 4096,
                                VMM_UP_RW | VMM_UP_NX | VMM_UP_PCD);

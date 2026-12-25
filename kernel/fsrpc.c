@@ -84,6 +84,11 @@ static int rx_take(struct qk_fsrep *out) {
 }
 
 /* 内核上下文里的"等待"：开中断 hlt，让定时器和 fsd 都能跑 */
+/* b58：开机那次 INFO 要等 fsd 扫完磁盘，没盘时 PIO 探测能磨到 4 s 以上，
+ * 4 s 的通用期限会把整个文件服务判死（书签/历史跟着全部落不了盘）。
+ * 默认 4 s，开机 INFO 期间临时放宽到 12 s。 */
+static int g_wait_ms = 4000;
+
 static int fs_wait(struct qk_fsrep *rep) {
     uint64_t start = timer_ticks();
     for (;;) {
@@ -95,7 +100,7 @@ static int fs_wait(struct qk_fsrep *rep) {
             g_rx_len += (uint32_t)n;
             continue;
         }
-        if (timer_ticks() - start > 4000) {
+        if ((int)(timer_ticks() - start) > g_wait_ms) {
             kprintf("[fs] service timeout\n");
             return -1;
         }
@@ -294,7 +299,9 @@ int fs_service_start(const void *ramdisk, uint64_t ramdisk_len) {
 
     g_ready = 1;
     struct qk_fsrep rep;
+    g_wait_ms = 12000;
     int rc = fs_call2(QK_FS_INFO, 0, ramdisk_len ? 1u : 0u, (uint32_t)ramdisk_len, 0, 0, &rep);
+    g_wait_ms = 4000;
     if (rc < 0) {
         kprintf("[fs] fsd did not answer (rc %d)\n", rc);
         g_ready = 0;

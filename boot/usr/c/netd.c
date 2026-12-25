@@ -135,6 +135,68 @@ static void spin_delay(void) {
     }
 }
 
+/* ---------- 设备所有权（QK 0.3） ---------- */
+/* 从 dev_enum 那一行一行的表里，按 bus/slot/func 找到设备号 */
+static int dev_find(unsigned char bus, unsigned char slot, unsigned char func) {
+    static char b[1200];
+    long n = sys_dev_enum(b, (long)sizeof(b) - 1);
+    if (n <= 0) {
+        return -1;
+    }
+    b[n] = 0;
+    int i = 0;
+    while (i < n) {
+        /* 每行：idx bb ss ff vend dev cls sub prg rev irq owner bar0..bar5 */
+        int idx = 0, bb = 0, ss = 0, ff = 0;
+        int f = 0;
+        while (b[i] && b[i] != '\n') {
+            int v = 0;
+            int neg = 0;
+            if (b[i] == '-') {
+                neg = 1;
+                i++;
+            }
+            while (b[i] && b[i] != ' ' && b[i] != '\n') {
+                if (f == 0) {
+                    /* 第一列是十进制设备号 */
+                    if (b[i] >= '0' && b[i] <= '9') {
+                        v = v * 10 + (b[i] - '0');
+                    }
+                } else if (b[i] >= '0' && b[i] <= '9') {
+                    v = v * 16 + (b[i] - '0');
+                } else if (b[i] >= 'a' && b[i] <= 'f') {
+                    v = v * 16 + (b[i] - 'a' + 10);
+                }
+                i++;
+            }
+            if (neg) {
+                v = -v;
+            }
+            if (f == 0) {
+                idx = v;
+            } else if (f == 1) {
+                bb = v;
+            } else if (f == 2) {
+                ss = v;
+            } else if (f == 3) {
+                ff = v;
+            }
+            f++;
+            if (b[i] == ' ') {
+                i++;
+            }
+        }
+        if (b[i] == '\n') {
+            i++;
+        }
+        /* 十进制 idx 之后全是十六进制，第一列得单独按十进制读 */
+        if (bb == bus && ss == slot && ff == func) {
+            return idx;
+        }
+    }
+    return -1;
+}
+
 /* ---------- 初始化 ---------- */
 static int nic_up(void) {
     struct pci_dev_u d;
@@ -149,8 +211,21 @@ static int nic_up(void) {
     }
     bar0 &= ~0xFul;
 
-    long va = 0;
-    __asm__ volatile("int $0x80" : "=a"(va) : "a"(57L), "D"(bar0), "S"(0x20000L));
+    /* QK 0.3：先认领，再映射。认领过以后这块窗口只属于 netd，
+       别的进程想映射同一个窗口会被内核直接拒掉（-13）。 */
+    int idx = dev_find(d.bus, d.slot, d.func);
+    if (idx >= 0) {
+        long rc = sys_dev_claim(idx);
+        if (rc != 0) {
+            put("[netd] 网卡认领失败\n");
+            return 0;
+        }
+        put("[netd] 认领网卡 #");
+        put_hex((unsigned)idx, 1);
+        put("\n");
+    }
+
+    long va = sys_mmio_map(bar0, 0x20000);
     if (va < 0) {
         put("[netd] mmio_map 失败\n");
         return 0;
@@ -513,7 +588,7 @@ static int arp_wait(const unsigned char *ip, unsigned char mac[6], int timeout_m
         if (arp_lookup(ip, mac)) {
             return 1;
         }
-        sys_sleep(2);
+        sys_net_ring_wait(2);
     }
     return arp_lookup(ip, mac);
 }
@@ -657,7 +732,7 @@ static int netd_dhcp(void) {
         unsigned long r0 = now_ms();
         while (g_dhcp_phase == 0 && ms_left(r0, 1000) > 0) {
             rx_once();
-            sys_sleep(2);
+            sys_net_ring_wait(2);
         }
         if (g_dhcp_phase == 0) {
             put("[netd] dhcp: no offer, resend\n");
@@ -686,7 +761,7 @@ static int netd_dhcp(void) {
             unsigned long r0 = now_ms();
             while (g_dhcp_phase != 2 && ms_left(r0, 1000) > 0) {
                 rx_once();
-                sys_sleep(2);
+                sys_net_ring_wait(2);
             }
         }
         if (g_dhcp_phase != 2) {
@@ -815,7 +890,7 @@ static int netd_dns(const char *name, unsigned char ip[4]) {
                 mcopy(ip, g_dns_a, 4);
                 return 1;
             }
-            sys_sleep(2);
+            sys_net_ring_wait(2);
         }
     }
     return 0;
@@ -945,24 +1020,30 @@ static int icmp_ping(const unsigned char ip[4], int seq, int timeout_ms) {
     while (ms_left(t0, timeout_ms) > 0) {
         rx_once();
         if (g_ping_got) return 1;
-        sys_sleep(2);
+        sys_net_ring_wait(2);
     }
     return 0;
 }
 
-/* 从 fd3 把请求体读满；读不到返回 0 */
-static int read_body(unsigned char *dst, int n) {
+/* 把请求体读满；b58 起带期限：读不到就认输，别让整个 netd 睡死在这条管道上 */
+static int read_body_t(unsigned char *dst, int n, int timeout_ms) {
     int got = 0;
+    unsigned long t0 = now_ms();
     while (got < n) {
         long r = sys_read(3, dst + got, n - got);
         if (r <= 0) {
-            sys_sleep(1);
+            if ((int)(now_ms() - t0) >= timeout_ms) {
+                return 0;
+            }
+            sys_net_ring_wait(2);
             continue;
         }
         got += (int)r;
     }
     return 1;
 }
+
+static int read_body(unsigned char *dst, int n) { return read_body_t(dst, n, 500); }
 
 int main(void) {
     put("[netd] 起来了，这次真的接管网卡（开机 ");
@@ -1013,16 +1094,11 @@ int main(void) {
             if (q.len > QK_NET_MAX) {
                 q.len = QK_NET_MAX;
             }
-            int gotf = 0;
-            while (gotf < (int)q.len) {
-                long n = sys_read(3, frame + gotf, (int)q.len - gotf);
-                if (n <= 0) {
-                    sys_sleep(1);
-                    continue;
-                }
-                gotf += (int)n;
+            if (!read_body_t(frame, (int)q.len, 500)) {
+                rep.status = -2; /* 体没跟上，别硬发半截帧 */
+            } else {
+                rep.status = tx_frame(frame, (int)q.len);
             }
-            rep.status = tx_frame(frame, (int)q.len);
 
         } else if (q.op == QK_NET_RECV) {
             int n = rx_frame(frame, QK_NET_MAX);
