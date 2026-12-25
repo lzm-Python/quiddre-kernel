@@ -404,6 +404,7 @@ void netring_note_sleep(void);
 void netring_note_wake(int n);
 unsigned netring_slept(void);
 unsigned netring_woken(void);
+unsigned netring_polls(void);
 int net_service_arp(const unsigned char ip[4], unsigned char mac[6]);
 int net_service_dhcp(struct qk_netipinfo *out);
 int net_service_dns(const char *name, unsigned char ip[4]);

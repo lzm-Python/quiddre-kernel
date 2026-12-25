@@ -257,13 +257,6 @@ void syscall_dispatch(struct regs *r) {
         }
         int is_pipe = kfile_kind(fd) == 1;
         int got = kfile_read(fd, tmp, (uint32_t)len);
-        if (is_pipe && got == 0 && fd == 3) {
-            static int nbprint;
-            if (nbprint < 6) {
-                nbprint++;
-                kprintf("[kdbg] empty read fd3, nonblock=%d\n", kfile_nonblock(fd));
-            }
-        }
         if (is_pipe && got == 0) {
             if (kfile_nonblock(fd)) {
                 kfree(tmp);

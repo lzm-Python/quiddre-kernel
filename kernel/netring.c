@@ -85,6 +85,8 @@ uint64_t netring_chan(void) { return (uint64_t)(uintptr_t)&g_ready; }
 static unsigned g_slept, g_woken;
 void netring_note_sleep(void) { g_slept++; }
 void netring_note_wake(int n) { if (n > 0) g_woken += (unsigned)n; }
+unsigned netring_polls(void) { return g_ready ? g_hdr->from_service : 0; }
+
 unsigned netring_slept(void) { return g_slept; }
 unsigned netring_woken(void) { return g_woken; }
 

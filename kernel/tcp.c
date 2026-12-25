@@ -157,9 +157,6 @@ void tcp_input(const uint8_t *src, const uint8_t *p, int n) {
     }
     struct tcp_conn *c = find_conn(src, sport, dport);
     if (!c) {
-        kprintf("[tcpdbg] no conn %u.%u.%u.%u:%u -> :%u fl=%02x seq=%08x ack=%08x\n",
-                src[0], src[1], src[2], src[3], (unsigned)sport, (unsigned)dport,
-                flags, (unsigned)seq, (unsigned)ack);
         return;
     }
     if (flags & TCP_RST) {
@@ -172,8 +169,6 @@ void tcp_input(const uint8_t *src, const uint8_t *p, int n) {
     int dlen = n - off;
 
     if (flags & TCP_SYN) {
-        kprintf("[tcpdbg] syn-ack port=%u st=%d fl=%02x ack=%08x snd_nxt=%08x\n",
-                (unsigned)c->lport, c->state, flags, (unsigned)ack, (unsigned)c->snd_nxt);
         if (c->state == TS_SYN_SENT && (flags & TCP_ACK) && ack == c->snd_nxt) {
             c->rcv_nxt = seq + 1;
             c->snd_una = ack;
@@ -252,7 +247,6 @@ int tcp_connect(const uint8_t ip[4], uint16_t port, uint32_t timeout_ms) {
 
     int slot = (int)(c - g_tcp);
     for (int attempt = 0; attempt < 4; attempt++) {
-        kprintf("[tcpdbg] syn#%d lport=%u iss=%08x\n", attempt, (unsigned)c->lport, (unsigned)c->iss);
         seg_send(c, TCP_SYN, c->iss, 0, 0, 0);
         uint64_t t0 = timer_ticks();
         while (timer_ticks() - t0 < timeout_ms / 4) {

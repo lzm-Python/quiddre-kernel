@@ -74,7 +74,28 @@ static int net_wait(struct qk_netrep *rep) {
     }
 }
 
-static int net_call(unsigned op, const uint8_t *in, unsigned len, uint8_t *out, int omax) {
+/* b56：netd 只有一条请求管道和一条答复管道，谁都能往里写。
+ * 开机时 net_task 在跑 DHCP，浏览器同时在取首页——两条请求交错，
+ * 答复就会串台：A 拿到 B 的答复，B 永远等不到，答复管道越堆越满，
+ * netd 最后阻塞在写答复上，整个网络服务停摆（表现为 netd 一整天
+ * 不进空闲、pushed 只有 2 帧、所有 connect timeout）。
+ * 所以这里加一把内核锁，同一时刻只允许一个任务跟 netd 说话。 */
+static volatile int g_net_lock;
+
+static void net_lock(void) {
+    uint64_t t0 = timer_ticks();
+    while (g_net_lock) {
+        if (timer_ticks() - t0 > 10000) {
+            break; /* 保险丝：万一有人拿了锁再没放，别把整个网络卡死 */
+        }
+        sched_sleep(1);
+    }
+    g_net_lock = 1;
+}
+
+static void net_unlock(void) { g_net_lock = 0; }
+
+static int net_call_locked(unsigned op, const uint8_t *in, unsigned len, uint8_t *out, int omax) {
     if (!g_ready) {
         return -1;
     }
@@ -133,6 +154,13 @@ static int net_call(unsigned op, const uint8_t *in, unsigned len, uint8_t *out, 
         }
     }
     return (int)rep.len;
+}
+
+static int net_call(unsigned op, const uint8_t *in, unsigned len, uint8_t *out, int omax) {
+    net_lock();
+    int rc = net_call_locked(op, in, len, out, omax);
+    net_unlock();
+    return rc;
 }
 
 int net_service_start(void) {
