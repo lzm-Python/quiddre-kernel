@@ -251,7 +251,9 @@ static struct fsrep g_last;
 
 static char lbuf[2048];
 static char fbuf[2048];
-static char g_img[65536];
+/* b122：512 KB。原来 64 KB，超了是静默截断——B.L. 的 .qe 一过 64000 字节
+ * 就跑到一半崩，还查不出原因。内核那边 spawn_image 允许到 4 MB，卡的是这里。 */
+static char g_img[512 * 1024];
 
 static int fs_svc(void) {
     if (g_frq >= 0) {
@@ -539,6 +541,9 @@ static void cmd_run(const char *rest) {
         if (n > 0) {
             total = (int)n;
         }
+    }
+    if (total == (int)sizeof(g_img)) {
+        outln("run: 程序顶到 512 KB 上限，超出部分被截断");
     }
     if (total <= 0) {
         outln("run: cannot read image");
