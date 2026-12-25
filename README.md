@@ -483,6 +483,18 @@ APIC/IOAPIC 接管中断（8259 退回备用）、内核堆自旋锁、dmesg 环
 - 这是把 TCP 搬进 netd 的前置条件：RTO 必须踩真时间，不能靠轮次估。
 详见 `docs/QK-0.2-第三十六批.md`。
 
+## 第三十七批：网络环，netd 主动投帧
+
+- 新增 `include/qknetring.h`：18 页共享内存，32 槽（每槽 4+2048 字节），
+  单生产者/单消费者，满了丢新帧并计 `dropped`。
+- 64 号系统调用 `net_ring()` 把环映射到 `0x26000000`；netd 启动时挂上。
+- netd 的 `frame_in` 只把 TCP 帧推进环，ARP/ICMP/UDP 仍自己处理；
+  内核 `net_service_recv()` 先弹环，环空再退回老 `QK_NET_RECV`。
+- 坑一：管道空读会 `block_retry` 挂起任务，netd 一直睡在 fd 3 上、根本不读网卡
+  → 补 `sys_set_nonblock(3, 1)`；坑二：`net_pump` 与 `net_recv_frame` 把收帧计数加了两遍。
+- 验证：`rx == pushed == 23`、`dropped=0`、HTTP 714 字节、TLS 通过。
+详见 `docs/QK-0.2-第三十七批.md`。
+
 ## 版权
 
 © 2026 Quiddre (LZM). All Rights Reserved. 30 年不闭源。

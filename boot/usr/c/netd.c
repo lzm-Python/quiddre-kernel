@@ -954,6 +954,10 @@ int main(void) {
     }
 
     /* fd 3 = 读请求、fd 4 = 写答复（内核建管道时定死的） */
+    /* fd 3 必须是"没有请求就立刻返回 0"，否则 sys_read 会一直睡在管道上，
+     * 空闲时收不到任何帧——b54 第一版就栽在这（只推出 2 帧、TCP 握手全超时）。 */
+    sys_set_nonblock(3, 1);
+
     if (ring_attach()) {
         put("[netd] 网络环挂上了：");
         put_dec(g_ring->cap);

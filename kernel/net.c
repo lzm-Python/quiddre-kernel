@@ -352,8 +352,7 @@ void net_pump(void) {
     uint8_t buf[FRAME_MAX];
     int n;
     while ((n = net_recv_frame(buf, FRAME_MAX)) > 0) {
-        g_rx_frames++;
-        net_dispatch(buf, n);
+        net_dispatch(buf, n);   /* 计数在 net_recv_frame 里加，这里不再重复 */
     }
     g_pump_busy = 0;
 }
@@ -1140,5 +1139,6 @@ void net_task(void) {
     tcp_selftest();
     tls_selftest();
     kprintf("[net] rx=%u tx=%u\n", (unsigned)g_rx_frames, (unsigned)g_tx_frames);
+    kprintf("[net] ring: pushed=%u dropped=%u\n", netring_pushed(), netring_dropped());
     sched_exit();
 }
