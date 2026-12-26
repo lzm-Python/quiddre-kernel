@@ -868,10 +868,20 @@ static int dns_build(unsigned char *p, int max, const char *name) {
     return i;
 }
 
+static int g_dns_trace = 0; /* 排障开关：看 DNS 分项（arp / 第几次应答）就把这里改 1 */
+
 static int netd_dns(const char *name, unsigned char ip[4]) {
     unsigned char pkt[512];
     unsigned char mac[6];
-    if (!arp_wait(next_hop(g_dns), mac, 1000)) {
+    unsigned long ta = now_ms();
+    int ok_arp = arp_wait(next_hop(g_dns), mac, 1000);
+    if (g_dns_trace) {
+        put("[netd] dns: arp ");
+        put_dec((int)(now_ms() - ta));
+        put(" ms ");
+        put(ok_arp ? "ok\n" : "failed\n");
+    }
+    if (!ok_arp) {
         put("[netd] dns: no arp for server\n");
         return 0;
     }
@@ -889,6 +899,13 @@ static int netd_dns(const char *name, unsigned char ip[4]) {
         while (ms_left(t0, 3000) > 0) {
             rx_once();
             if (g_dns_done) {
+                if (g_dns_trace) {
+                    put("[netd] dns: 第 ");
+                    put_dec(attempt + 1);
+                    put(" 次应答 ");
+                    put_dec((int)(now_ms() - t0));
+                    put(" ms\n");
+                }
                 mcopy(ip, g_dns_a, 4);
                 return 1;
             }

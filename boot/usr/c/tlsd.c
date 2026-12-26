@@ -176,6 +176,20 @@ static int svc_serve(void) {
         static char zh[96];
         int zn = -1;
         unsigned long t0 = 0, dt = 0;
+        /* b62：先单独把域名解析量一次，再量取页。混在一起看的话，
+         * 分不清是 DNS 慢还是握手慢。 */
+        {
+            unsigned char dip[4] = {0, 0, 0, 0};
+            unsigned long d0 = sys_uptime();
+            int dok = net_resolve("example.com", dip, 4000);
+            unsigned long dd = sys_uptime() - d0;
+            if (dok) {
+                kprintf("[tlsd] 自证解析：example.com = %u.%u.%u.%u，%lu ms\n",
+                        dip[0], dip[1], dip[2], dip[3], dd);
+            } else {
+                kprintf("[tlsd] 自证解析失败，%lu ms\n", dd);
+            }
+        }
         /* b62：一次不成就退避再试。开机那几秒 DNS/ARP 都可能还没热，
          * 一次就判死会把「暂时没准备好」写成「这条路不通」。 */
         for (int attempt = 1; attempt <= 3; attempt++) {
@@ -200,6 +214,11 @@ static int svc_serve(void) {
         }
         if (zn <= 0) {
             kprintf("[tlsd] 开机自证三次都没成（服务照常开着，等客户端来问）\n");
+        }
+        {
+            extern int g_rpc_count;
+            extern unsigned long g_rpc_ms;
+            kprintf("[tlsd] 自证里走 74 号的请求 %d 次，合计 %lu ms\n", g_rpc_count, g_rpc_ms);
         }
     }
 

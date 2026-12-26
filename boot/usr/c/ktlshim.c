@@ -154,14 +154,21 @@ long sys_net_call(void *req);
 
 static struct qk_netcall g_nc;
 
+int g_rpc_count;
+unsigned long g_rpc_ms;
+
 static int nc_do(unsigned op, const void *in, unsigned len, void *out, int omax, int ms) {
+    unsigned long t0 = sys_uptime();
     g_nc.op = op;
     g_nc.in_uva = (uint64_t)(uintptr_t)in;
     g_nc.len = len;
     g_nc.out_uva = (uint64_t)(uintptr_t)out;
     g_nc.omax = (uint64_t)(omax > 0 ? omax : 0);
     g_nc.ms = (uint64_t)(ms > 0 ? ms : 0);
-    return (int)sys_net_call(&g_nc);
+    int rc = (int)sys_net_call(&g_nc);
+    g_rpc_count++;
+    g_rpc_ms += sys_uptime() - t0;
+    return rc;
 }
 
 int net_resolve(const char *name, uint8_t ip[4], uint32_t timeout_ms) {
