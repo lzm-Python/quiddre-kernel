@@ -231,9 +231,7 @@ int tcp_user_bridge(unsigned op, const unsigned char *in, unsigned len,
         name[len] = 0;
         unsigned char ip[4] = {0, 0, 0, 0};
         uint32_t to = timeout_ms > 0 ? (uint32_t)timeout_ms : 4000u;
-        int rok = net_resolve(name, ip, to);
-        kprintf("[tcp] 本地 DNS %s -> %d (%u.%u.%u.%u)\n", name, rok, ip[0], ip[1], ip[2], ip[3]);
-        if (rok != 0) {
+        if (net_resolve(name, ip, to) == 0) {  /* net_resolve 约定：1 成功、0 失败 */
             return -1;
         }
         if (omax < 4) {

@@ -884,9 +884,6 @@ static int net_resolve_locked(const char *name, uint8_t ip[4], uint32_t timeout_
             }
             net_wait(20);
         }
-        if (attempt == 0) {
-            kprintf("[net] dns: 第 1 次没回音（id %u）\n", (unsigned)id);
-        }
     }
     return 0;
 }

@@ -177,7 +177,14 @@ static int svc_serve(void) {
         int zn = tls_https_get("example.com", "/", zh, (int)sizeof(zh) - 1);
         if (zn > 0) {
             zh[zn] = 0;
-            kprintf("[tlsd] 开机自证：example.com 取回 %d 字节，首行 %.20s\n", zn, zh);
+            char line[24];
+            int ln = 0;
+            while (ln < 20 && zh[ln] && zh[ln] != '\n' && zh[ln] != '\r') {
+                line[ln] = zh[ln];
+                ln++;
+            }
+            line[ln] = 0;
+            kprintf("[tlsd] 开机自证：example.com 取回 %d 字节，首行「%s」\n", zn, line);
         } else {
             kprintf("[tlsd] 开机自证失败 rc=%d（服务照常开着，等客户端来问）\n", zn);
         }

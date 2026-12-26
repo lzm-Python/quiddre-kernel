@@ -523,6 +523,15 @@ APIC/IOAPIC 接管中断（8259 退回备用）、内核堆自旋锁、dmesg 环
 
 代码以 MIT 许可证开源，见 `LICENSE`。
 
+## 第四十四批（b61）：tlsd 开机自证
+
+tlsd 服务态起身先自己取一次 `https://example.com/`，把「没人问就不知道通不通」堵上
+（b60 之前那几条 https 日志其实是内核 TLS 自检打的，自检撤出开机流程后退化机器彻底哑了）。
+自证一跑就炸出三个真问题：tlsd 被挂在「链路 up」那一刻拉起来（DHCP 还没完成，`g_ip` 是 0.0.0.0）、
+74 号只接 TCP 让 ring3 的 DNS 掉进 default 回 -95、`net_resolve` 的「1 成功」约定被判反。
+另给 DNS 加重入锁（`net_task` 自检与 tlsd 自证会互吃答案）。清掉全部 .o 整编一次后
+ISO 23627776 字节，顺带把上一批那 278 KiB 体积差查清是增量构建没重编 blob。详见 `docs/QK-0.2-第四十四批.md`。
+
 ## 第四十三批（b60）：DMA 能还了，网卡交回内核也不用白等
 
 `dma_alloc` 的 32 个槽位从硬轮转变记账制，新增 77 号 `dma_free(va,pages)` 配套 `pmm_free_contig`。
