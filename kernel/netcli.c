@@ -55,6 +55,8 @@ static int rx_take(struct qk_netrep *out) {
 }
 
 /* 内核上下文里的等待：开中断 hlt，让 netd 与定时器都能跑 */
+static int g_wait_cap = 4000;
+
 static int net_wait(struct qk_netrep *rep) {
     uint64_t start = timer_ticks();
     for (;;) {
@@ -66,7 +68,7 @@ static int net_wait(struct qk_netrep *rep) {
             g_rx_len += (uint32_t)n;
             continue;
         }
-        if (timer_ticks() - start > 4000) {
+        if (timer_ticks() - start > (uint64_t)g_wait_cap) {
             kprintf("[netc] netd timeout\n");
             return -1;
         }
@@ -157,6 +159,21 @@ static int net_call_locked(unsigned op, const uint8_t *in, unsigned len, uint8_t
         }
     }
     return (int)rep.len;
+}
+
+/* b59：TCP 搬进 netd 之后，一次取页里最长的等待是"等对端回数据"，
+ * 4 s 的固定上限会被合法的长响应顶破（慢站点 + 停等发送）。
+ * 这条入口让调用方自己报一个上限，其余路径仍是 4 s。 */
+int net_call_ms(unsigned op, const uint8_t *in, unsigned len, uint8_t *out, int omax, int ms) {
+    net_lock();
+    int saved = g_wait_cap;
+    if (ms > 0) {
+        g_wait_cap = ms;
+    }
+    int rc = net_call_locked(op, in, len, out, omax);
+    g_wait_cap = saved;
+    net_unlock();
+    return rc;
 }
 
 static int net_call(unsigned op, const uint8_t *in, unsigned len, uint8_t *out, int omax) {

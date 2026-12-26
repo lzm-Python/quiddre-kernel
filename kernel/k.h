@@ -5,8 +5,8 @@
 #include <stddef.h>
 #include <stdarg.h>
 
-#define QK_VERSION "0.2"
-#define QK_CODENAME "Basis"
+#define QK_VERSION "0.3"
+#define QK_CODENAME "Foundation"
 
 /* 第十七批新增：能力 / 时钟 / 电源 / 总线 */
 void cap_init(void);
@@ -92,6 +92,7 @@ void sched_exit(void) __attribute__((noreturn));
 void sched_exit_code_set(int code);
 int sched_parent(int i);
 int sched_exit_code(int i);
+struct regs *sched_frame(int i);
 int sched_reap(int i);
 uint64_t sched_wait_chan(void);
 int sched_set_prio(int i, int p);
@@ -246,6 +247,7 @@ void proc_exit(int code) __attribute__((noreturn));
 void proc_kill(const char *why) __attribute__((noreturn));
 void syscall_dispatch(struct regs *r);
 int proc_spawn_user(const char *name, int slot);
+int proc_fork(struct regs *r);
 extern void proc_enter(uint64_t rip, uint64_t rsp, uint64_t rflags); /* 会回来，别标 noreturn */
 extern void proc_leave(void);
 
@@ -310,6 +312,7 @@ int kfile_set_nonblock_task(int tid, int fd, int on);
 int kfile_nonblock(int fd);
 struct pipe *kfile_pipe(int fd);
 void kfile_close_all(int tid);
+int kfile_inherit_all(int from_tid, int to_tid);
 int kfile_send(int pipe_fd, int fd);
 int kfile_recv(int pipe_fd);
 int kfile_inherit(int fd, int to_tid);
@@ -396,8 +399,19 @@ int devow_release(int task, int idx);
 int devow_irq_open(int task, int idx);
 int devow_irq_ack(int task, int idx);
 
+/* QK 0.3 第三刀：写时复制 + fork */
+int cow_init(void);
+uint64_t cow_fork_space(uint64_t parent_pml4);
+int cow_break_virt(uint64_t pml4, uint64_t virt);
+int cow_private_before_write(uint64_t pml4, uint64_t virt);
+int cow_release_page(uint64_t phys);
+uint64_t cow_shares(void);
+uint64_t cow_breaks(void);
+uint64_t cow_copies(void);
+
 /* QK 0.3：ABI 表（编号一旦发出去就不再改，只往末尾追加） */
 int abi_dump(char *b, int max);
+void abi_boot_report(void);
 int abi_count(void);
 
 /* 中断线的屏蔽/放开：驱动在 ring3 ack 之后才放开，电平触发不打成一团 */

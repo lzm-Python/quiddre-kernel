@@ -15,6 +15,7 @@
 #include "libc.h"
 #include "qknet.h"
 #include "qknetring.h"
+#include "qktcp.h"
 
 /* ---------- 寄存器 ---------- */
 #define R_CTRL    0x0000
@@ -84,6 +85,7 @@ struct pci_dev_u {
 static unsigned char *g_mmio;
 static unsigned char g_mac[6];
 static int g_link;
+static int g_dbg;
 static struct rx_desc *g_rxd;
 static struct tx_desc *g_txd;
 static unsigned char *g_rxbuf;
@@ -911,22 +913,37 @@ static int ring_attach(void) {
     return 1;
 }
 
-static void ring_push(const unsigned char *f, int n) {
-    if (!g_ring || n <= 0 || n > QK_RING_FRAME) {
-        return;
+/* ---------- b59：TCP 状态机的三样宿主能力 ---------- */
+static int net_pump(int n);
+static int tcp_ip_send(const unsigned char dip[4], unsigned char proto,
+                       const void *payload, int len) {
+    unsigned char mac[6];
+    const unsigned char *nh = next_hop(dip);
+    if (!arp_lookup(nh, mac) && !arp_wait(nh, mac, 300)) {
+        return -1;
     }
-    unsigned int tail = g_ring->tail;
-    if (tail - g_ring->head >= g_ring->cap) {
-        g_ring->dropped++;
-        return;
-    }
-    unsigned char *slot = g_ring_slots + (unsigned long)(tail % QK_RING_SLOTS) * QK_RING_SLOT;
-    *(unsigned int *)slot = (unsigned int)n;
-    mcopy(slot + 4, f, n);
-    __asm__ volatile("" ::: "memory");
-    g_ring->tail = tail + 1;
-    g_ring->to_kernel++;
-    sys_net_wake();   /* b55：谁睡在这条通道上就把它叫起来收帧 */
+    return ip_send(mac, dip, proto, payload, len);
+}
+
+static void tcp_get_ip(unsigned char ip[4]) { mcopy(ip, g_ip, 4); }
+static unsigned long long tcp_now(void) { return now_ms(); }
+
+/* 边收帧边等：TCP 段现在直接进状态机，所以"等"= 把网卡里的帧全收一遍再睡 */
+static void tcp_wait(int ms) {
+    net_pump(16);
+    sys_net_ring_wait(ms);
+}
+
+static void tcp_log(const char *s) { put(s); }
+
+static void tcp_start(void) {
+    struct qktcp_ops ops;
+    ops.ip_send = tcp_ip_send;
+    ops.get_ip = tcp_get_ip;
+    ops.now_ms = tcp_now;
+    ops.wait_ms = tcp_wait;
+    ops.log = tcp_log;
+    qktcp_init(&ops);
 }
 
 /* ---------- 收包分发 ---------- */
@@ -968,8 +985,13 @@ static void frame_in(const unsigned char *f, int n) {
     if (et != 0x0800 || n < 34) return;
     unsigned char proto = f[14 + 9];
     if (proto == 6) {
-        /* TCP 归内核：TCP 状态机还在 ring0，这里只负责把帧送到它手里 */
-        ring_push(f, n);
+        /* b59：TCP 状态机就在本进程里，段直接进状态机，不再往环里投 */
+        int ihl = (f[14] & 0xF) * 4;
+        int tot = rd16(f + 14 + 2);
+        if (ihl < 20 || tot < ihl || tot > n - 14) {
+            tot = n - 14;
+        }
+        qktcp_input(f + 14 + 12, f + 14 + ihl, tot - ihl);
         return;
     }
     ip_in(f + 14, n - 14);
@@ -1062,10 +1084,12 @@ int main(void) {
     if (ring_attach()) {
         put("[netd] 网络环挂上了：");
         put_dec(g_ring->cap);
-        put(" 个槽，收到 TCP 帧直接投给内核\n");
+        put(" 个槽（TCP 段不再进环，环只当唤醒通道用）\n");
     } else {
         put("[netd] 没挂上网络环，退回一问一答取帧\n");
     }
+    tcp_start();
+    put("[netd] TCP 状态机已在 ring3 跑起来（b59）\n");
     put("[netd] 服务已就绪：fd3 收请求 / fd4 回答复\n");
 
     unsigned char frame[QK_NET_MAX];
@@ -1170,6 +1194,88 @@ int main(void) {
             } else {
                 mcopy(ip, body, 4);
                 rep.status = icmp_ping(ip, (int)rd16(body + 4), 2000) ? 0 : -1;
+            }
+        } else if (q.op == QK_NET_TCP_OPEN) {
+            /* 体入 {ip[4], port[2]} → 体出 conn[4] */
+            unsigned char body[8];
+            unsigned char ip[4];
+            if (q.len != 8 || !read_body(body, 8)) {
+                rep.status = -2;
+            } else {
+                mcopy(ip, body, 4);
+                unsigned short port = rd16(body + 4);
+                /* 上限按内核侧报的 4 s 给留量：connect 自己每轮等了 timeout/4 */
+                int conn = qktcp_connect(ip, port, 4000);
+                if (conn < 0) {
+                    rep.status = -1;
+                } else {
+                    frame[0] = (unsigned char)conn;
+                    frame[1] = 0;
+                    frame[2] = 0;
+                    frame[3] = 0;
+                    rep.len = 4;
+                }
+            }
+        } else if (q.op == QK_NET_TCP_SEND) {
+            /* 体入 conn[4] + 负载 */
+            unsigned char body[4 + 1600];
+            if (q.len < 5 || q.len > 4 + QK_TCP_MSS || !read_body(body, (int)q.len)) {
+                rep.status = -2;
+            } else {
+                int conn = (int)body[0];
+                int n = qktcp_send(conn, body + 4, (int)q.len - 4);
+                rep.status = (n == (int)q.len - 4) ? 0 : -1;
+                if (g_dbg < 30) {
+                    g_dbg++;
+                    put("[tcpd] send conn=");
+                    put_dec(conn);
+                    put(" len=");
+                    put_dec((unsigned)(q.len - 4));
+                    put(" rc=");
+                    put_dec((unsigned)n);
+                    put("\n");
+                }
+            }
+        } else if (q.op == QK_NET_TCP_RECV) {
+            /* 体入 {conn[4], timeout_ms[4]} → 体出数据 */
+            unsigned char body[8];
+            static unsigned char tbuf[QK_TCP_SEG_MAX];
+            if (q.len != 8 || !read_body(body, 8)) {
+                rep.status = -2;
+            } else {
+                int conn = (int)body[0];
+                unsigned int to = rd32(body + 4);
+                int n = qktcp_recv(conn, tbuf, QK_TCP_SEG_MAX, (int)to);
+                if (g_dbg < 30) {
+                    g_dbg++;
+                    put("[tcpd] recv conn=");
+                    put_dec(conn);
+                    put(" to=");
+                    put_dec(to);
+                    put(" rc=");
+                    put_dec((unsigned)n);
+                    put("\n");
+                }
+                if (n == QK_TCP_TIMEOUT) {
+                    rep.status = -9;
+                } else if (n < 0) {
+                    rep.status = -1;
+                } else {
+                    rep.status = 0;
+                    rep.len = (unsigned)n;
+                    sys_write(4, &rep, sizeof(rep));
+                    if (n > 0) {
+                        sys_write(4, tbuf, n);
+                    }
+                    continue;
+                }
+            }
+        } else if (q.op == QK_NET_TCP_CLOSE) {
+            unsigned char body[4];
+            if (q.len != 4 || !read_body(body, 4)) {
+                rep.status = -2;
+            } else {
+                rep.status = qktcp_close((int)body[0]) == 0 ? 0 : -1;
             }
         } else {
             rep.status = -2;

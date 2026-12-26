@@ -48,7 +48,11 @@ enum {
     QK_NET_ARP  = 4,   /* 体入 ip[4]，体出 mac[6] */
     QK_NET_DHCP = 5,   /* 无体入，体出 qk_netipinfo */
     QK_NET_DNS  = 6,   /* 体入域名串，体出 ip[4] */
-    QK_NET_PING = 7    /* 体入 {ip[4], seq[2]}，status 0 = 有回包 */
+    QK_NET_PING = 7,   /* 体入 {ip[4], seq[2]}，status 0 = 有回包 */
+    QK_NET_TCP_OPEN = 8,  /* 体入 {ip[4], port[2], 2 保留}，体出 conn[4] */
+    QK_NET_TCP_SEND = 9,  /* 体入 conn[4] + 负载，status 0 = 整段发完 */
+    QK_NET_TCP_RECV = 10, /* 体入 {conn[4], timeout_ms[4]}，体出数据；-9 = 超时，len 0 = 对端关了 */
+    QK_NET_TCP_CLOSE = 11 /* 体入 conn[4] */
 };
 
 _Static_assert(sizeof(struct qk_netreq) == 8, "qk_netreq 必须是 8 字节");

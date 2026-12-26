@@ -246,6 +246,39 @@ int kfile_inherit(int fd, int to_tid) {
 
 /* 任务退出时把自己的句柄全关掉：管道引用计数、写缓冲都得还回去，
  * 不然读端永远等不到 EOF，堆也漏。 */
+/* QK 0.3：fork 的句柄继承。管道两端把引用计数加上——父子各持一份，
+ * 谁先关谁减一，最后一份关掉才真拆。普通文件不开双份：写模式的堆缓冲
+ * 一拷就是双重释放，子进程要用就自己 open 一次。 */
+int kfile_inherit_all(int from_tid, int to_tid) {
+    if (from_tid < 0 || from_tid >= FD_TASKS || to_tid < 0 || to_tid >= FD_TASKS ||
+        from_tid == to_tid) {
+        return -1;
+    }
+    int n = 0;
+    for (int i = 0; i < MAX_FD; i++) {
+        struct kfile *s = &g_fd[from_tid][i];
+        struct kfile *d = &g_fd[to_tid][i];
+        d->used = 0;
+        d->p = 0;
+        d->buf = 0;
+        d->len = d->cap = d->pos = 0;
+        if (!s->used) {
+            continue;
+        }
+        if (s->kind == FK_PIPE_R || s->kind == FK_PIPE_W) {
+            *d = *s;
+            d->buf = 0;
+            if (s->kind == FK_PIPE_R) {
+                pipe_add_reader(s->p);
+            } else {
+                pipe_add_writer(s->p);
+            }
+            n++;
+        }
+    }
+    return n;
+}
+
 void kfile_close_all(int tid) {
     if (tid < 0 || tid >= FD_TASKS) {
         return;

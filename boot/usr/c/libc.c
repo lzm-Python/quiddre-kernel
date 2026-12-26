@@ -128,6 +128,7 @@ long sys_dev_irq_open(long idx) { return sc6(69, idx, 0, 0); }
 long sys_dev_irq_ack(long idx) { return sc6(70, idx, 0, 0); }
 long sys_dev_release(long idx) { return sc6(71, idx, 0, 0); }
 long sys_abi_info(void *buf, long max) { return sc6(72, (long)buf, max, 0); }
+long sys_fork(void) { return sc6(73, 0, 0, 0); }
 long sys_mmio_map(unsigned long phys, long len) { return sc6(57, (long)phys, len, 0); }
 
 void *sys_dma_alloc(int pages, unsigned long *phys) {

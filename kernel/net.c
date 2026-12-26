@@ -925,9 +925,8 @@ static void ip_in(const uint8_t *p, int n) {
         icmp_in(src, p + ihl, tot - ihl);
     } else if (proto == 17) {
         udp_in(src, p + ihl, tot - ihl);
-    } else if (proto == 6) {
-        tcp_input(src, p + ihl, tot - ihl);
     }
+    /* proto 6（TCP）：b59 起 TCP 状态机在 netd 里，内核不再收 TCP 段 */
 }
 
 /* ---------- 初始化 ---------- */

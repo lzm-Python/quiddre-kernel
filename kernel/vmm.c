@@ -437,7 +437,10 @@ void vmm_destroy_space(uint64_t pml4_phys) {
                 for (int m = 0; m < 512; m++) {
                     uint64_t pte = pt[m];
                     if ((pte & PTE_P) && (pte & PTE_OWN)) {
-                        pmm_free_page(pte & PTE_ADDR);
+                        uint64_t ph = pte & PTE_ADDR;
+                        if (!cow_release_page(ph)) { /* 还有人看着就先别还 */
+                            pmm_free_page(ph);
+                        }
                     }
                 }
                 if (pde2 & PTE_OWN) {
@@ -521,6 +524,11 @@ int vmm_copy_to_user(uint64_t pml4_phys, uint64_t uva, const void *src, uint32_t
         if (chunk > len - done) {
             chunk = len - done;
         }
+        /* 共享页先拆开，不然内核这一写就写进了父进程那份 */
+        if (cow_private_before_write(pml4_phys, va) < 0) {
+            return -1;
+        }
+        pa = pml4_phys ? vmm_user_phys_at(pml4_phys, va) : vmm_user_phys(va);
         uint8_t *dst = (uint8_t *)(pa + g_hhdm);
         for (uint32_t i = 0; i < chunk; i++) {
             dst[i] = in[done + i];

@@ -57,6 +57,7 @@ void kmain_main(void) {
 
     kprintf("[boot] physical memory\n");
     pmm_init();
+    cow_init(); /* QK 0.3：CoW 的引用表，紧跟物理内存就位 */
     kprintf("[boot] gdt + tss\n");
     gdt_init();
     kprintf("[boot] idt + pic\n");

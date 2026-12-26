@@ -2115,8 +2115,8 @@ static void run_line(void) {
     if (same(tinput, "help") || same(tinput, "？") || same(tinput, "?")) {
         cmd_help();
     } else if (same(tinput, "ver")) {
-        term_out("Quiddre VEK OS 0.2  桌面版", mw);
-        term_out("内核 QK 0.2 (Basis)，界面跑在 ring 3", mw);
+        term_out("Quiddre VEK OS 0.3  桌面版", mw);
+        term_out("内核 QK 0.3 (Foundation)，界面跑在 ring 3", mw);
         term_out("字体：8x16 西文 + 16x16 GB2312 中文", mw);
     } else if (same(tinput, "ls")) {
         cmd_ls();
@@ -4577,7 +4577,7 @@ static void draw_setting(struct win *w) {
 
     /* 系统页 */
     int ly = set_top(w);
-    draw_text(x0, ly, "系统：Quiddre VEK OS 0.2", 0xA8BBD2u);
+    draw_text(x0, ly, "系统：Quiddre VEK OS 0.3", 0xA8BBD2u);
     draw_text(x0, ly + 22, "内核：QK 0.2 Basis（自研微内核）", 0xA8BBD2u);
     {
         char b[72];
@@ -4824,8 +4824,8 @@ static void draw_syswin(struct win *w) {
     struct { const char *k; char v[44]; unsigned c; } rows[12];
     int n = 0;
     int k;
-    const char *s1 = "Quiddre VEK OS 0.2";
-    const char *s2 = "QK 0.2 (Basis)";
+    const char *s1 = "Quiddre VEK OS 0.3";
+    const char *s2 = "QK 0.3 (Foundation)";
     const char *s3 = "ring 3 普通进程";
     const char *s4 = "GB2312 / 6878 字";
     rows[n].k = "系统";
@@ -6387,7 +6387,7 @@ int main(void) {
     }
     sys_console_off();
 
-    term_push("Quiddre VEK OS 0.2  ·  Quiddre Shell");
+    term_push("Quiddre VEK OS 0.3  ·  Quiddre Shell");
     term_push("内核 QK 0.2 (Basis)，这一层只是 ring 3 的一个普通进程");
     term_push("点中间的核心或底部 Dock 打开程序，右键桌面看菜单");
 

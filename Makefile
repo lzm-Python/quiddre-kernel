@@ -30,7 +30,7 @@ UCFLAGS := --target=x86_64-elf -std=gnu11 -ffreestanding \
            -Wall -Wextra -O2 -nostdlib -Iboot/usr/c -Iinclude
 UCDIR    := build/uc
 UC_OBJS  := $(UCDIR)/crt0.o $(UCDIR)/libc.o
-UC_PROGS := fsw ipc ipc-child kbtest block kbdsvc kbcli moused mousecli fsd paint hi wm fut thr kshell dsk demo qbrowser netd drvprobe
+UC_PROGS := fsw ipc ipc-child kbtest block kbdsvc kbcli moused mousecli fsd paint hi wm fut thr kshell dsk demo qbrowser netd drvprobe cowtest
 # b115：程序必须跟着头文件一起重编。之前只盯 .c，改了字库/接口的头文件后
 # 老二进制一直留在包里，历史调试打印就是这么混进真机镜像的。
 UC_HDRS  := $(wildcard boot/usr/c/*.h)
@@ -53,6 +53,15 @@ $(UCDIR)/libc.o: boot/usr/c/libc.c boot/usr/c/libc.h
 $(UCDIR)/%.o: boot/usr/c/%.c boot/usr/c/libc.h $(UC_HDRS)
 	@mkdir -p $(UCDIR)
 	$(CC) $(UCFLAGS) -c -o $@ $<
+
+# b59：netd 跟内核共用一份 TCP 状态机（kernel/qktcp.c），用用户态口径再编一份
+$(UCDIR)/qktcp.o: kernel/qktcp.c include/qktcp.h
+	@mkdir -p $(UCDIR)
+	$(CC) $(UCFLAGS) -c -o $@ $<
+
+$(UCDIR)/netd.qe: $(UCDIR)/netd.o $(UCDIR)/qktcp.o $(UC_OBJS) boot/usr/usr.ld
+	$(LD) -T boot/usr/usr.ld -nostdlib -static -z max-page-size=0x1000 -m elf_x86_64 \
+		-o $@ $(UC_OBJS) $(UCDIR)/qktcp.o $(UCDIR)/netd.o
 
 $(UCDIR)/%.qe: $(UCDIR)/%.o $(UC_OBJS) boot/usr/usr.ld
 	$(LD) -T boot/usr/usr.ld -nostdlib -static -z max-page-size=0x1000 -m elf_x86_64 \

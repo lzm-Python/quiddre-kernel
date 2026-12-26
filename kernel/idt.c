@@ -168,6 +168,12 @@ void isr_dispatch(struct regs *r) {
          * err bit0=1 说明页存在但权限不对，那才是真犯规。 */
         uint64_t cr2 = read_cr2();
         uint64_t page = cr2 & ~0xFFFull;
+        /* QK 0.3：写到一个共享页上——先复制一页再让它写，这就是 CoW */
+        if ((r->err & 1) && (r->err & 2)) {
+            if (cow_break_virt(read_cr3(), page) == 0) {
+                return;
+            }
+        }
         int want_stack = ((page < USER_DEMO_STACK_TOP && page + USER_STACK_BAND >= USER_DEMO_STACK_TOP) ||
                           (page < USER_ELF_STACK_TOP && page + USER_STACK_BAND >= USER_ELF_STACK_TOP));
         int want_heap = (page >= USER_HEAP_BASE && page < USER_HEAP_END);

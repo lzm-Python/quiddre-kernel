@@ -191,6 +191,14 @@ int sched_spawn_user(const char *name, uint64_t user_entry, uint64_t user_stack,
     return sched_spawn_user_hold(name, user_entry, user_stack, cr3, 0);
 }
 
+/* QK 0.3：fork 要往子任务的现场里塞一份和父进程一样的寄存器 */
+struct regs *sched_frame(int i) {
+    if (i < 0 || i >= MAX_TASKS) {
+        return 0;
+    }
+    return (struct regs *)g_tasks[i].rsp;
+}
+
 int sched_uid(int i) {
     if (i < 0 || i >= MAX_TASKS) {
         return -1;

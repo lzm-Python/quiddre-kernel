@@ -147,6 +147,42 @@ void proc_exit(int code) {
     proc_leave();
 }
 
+/* QK 0.3：fork。内存不整页复制，只把页表重建一份、叶子页共享后打 COW；
+ * 子进程从同一个返回点出来，拿到 0，父进程拿到子任务号。 */
+int proc_fork(struct regs *r) {
+    int me = sched_current();
+    if (me < 0) {
+        return -1;
+    }
+    uint64_t child_space = cow_fork_space(read_cr3());
+    if (!child_space) {
+        return -2;
+    }
+    int slot = sched_spawn_user_hold("forked", r->rip, r->rsp, child_space, 1);
+    if (slot < 0) {
+        vmm_destroy_space(child_space);
+        return -3;
+    }
+    struct regs *cr = sched_frame(slot);
+    if (!cr) {
+        vmm_destroy_space(child_space);
+        return -4;
+    }
+    uint8_t *d = (uint8_t *)cr;
+    const uint8_t *s = (const uint8_t *)r;
+    for (unsigned i = 0; i < sizeof(struct regs); i++) {
+        d[i] = s[i];
+    }
+    cr->rax = 0; /* 子进程里 fork 返回 0 */
+
+    sched_set_uid(slot, sched_uid(me));
+    int nfd = kfile_inherit_all(me, slot);
+    sched_go(slot);
+    kprintf("[fork] %d -> %d，页表共享 %lu 页，管道句柄 %d 个\n",
+            me, slot, (unsigned long)cow_shares(), nfd);
+    return slot;
+}
+
 /* 调度模式下的用户任务：每个 slot 一个 4 MiB 的地址窗口
  *   代码 = base, 消息 = base+0x800, 栈 = base+0x3ff000, rsp 从 base+0x400000 往下 */
 int proc_spawn_user(const char *name, int slot) {
@@ -1209,6 +1245,11 @@ void syscall_dispatch(struct regs *r) {
         r->rax = 0;
         return;
     }
+    case 73: { /* fork()：复制地址空间（CoW），子进程从同一个点返回 0 */
+        int child = proc_fork(r);
+        r->rax = child < 0 ? (uint64_t)(int64_t)child : (uint64_t)(unsigned)child;
+        return;
+    }
     case 67: { /* dev_enum(uva,max)：一行一个 PCI 设备，给 ring3 驱动的枚举用 */
         char *b = (char *)kmalloc(1400);
         if (!b) {
@@ -1277,11 +1318,12 @@ void syscall_dispatch(struct regs *r) {
                 return;
             }
             if (gate == -2) {
-                static int warned;
-                if (warned++ < 4) {
-                    kprintf("[devow] 旧路子：task %d 映射了没人认领的窗口 %p（该驱动还没 claim）\n",
-                            tk, (void *)start);
-                }
+                /* b124：没人认领的窗口也不放了。驱动必须走"认领 -> 映射"这条路，
+                   谁也不能顺手把整个设备的寄存器窗摸走。 */
+                kprintf("[devow] task %d 想映射没人认领的窗口 %p，拒绝（先 claim）\n",
+                        tk, (void *)start);
+                r->rax = (uint64_t)-13;
+                return;
             }
         }
         for (int i = 0; i < pages; i++) {
