@@ -330,6 +330,42 @@ uint64_t vmm_user_phys(uint64_t virt) {
     return (e & PTE_ADDR) | (virt & 0xFFF);
 }
 
+/* QK 0.3：把某个用户地址的叶子 PTE 原样交出来（只认 P|U 都有的页）。
+ * uva_check 靠它判断"存在不可写"和"带 CoW 标记可写"，页面翻译以外
+ * 不再需要别的地方自己翻页表。 */
+int vmm_user_pte(uint64_t pml4_phys, uint64_t uva, uint64_t *out) {
+    if (out) {
+        *out = 0;
+    }
+    if (!pml4_phys) {
+        pml4_phys = read_cr3();
+    }
+    uint64_t *pml4 = at(pml4_phys);
+    uint64_t e = pml4[(uva >> 39) & 511];
+    if ((e & PTE_P) == 0 || (e & PTE_PS)) {
+        return -1;
+    }
+    uint64_t *pdpt = at(e & PTE_ADDR);
+    e = pdpt[(uva >> 30) & 511];
+    if ((e & PTE_P) == 0 || (e & PTE_PS)) {
+        return -1;
+    }
+    uint64_t *pd = at(e & PTE_ADDR);
+    e = pd[(uva >> 21) & 511];
+    if ((e & PTE_P) == 0 || (e & PTE_PS)) {
+        return -1;
+    }
+    uint64_t *pt = at(e & PTE_ADDR);
+    e = pt[(uva >> 12) & 511];
+    if ((e & PTE_P) == 0 || (e & PTE_U) == 0) {
+        return -1;
+    }
+    if (out) {
+        *out = e;
+    }
+    return 0;
+}
+
 int vmm_mapped(uint64_t virt) {
     uint64_t *pml4 = at(g_pml4_phys);
     uint64_t e = pml4[(virt >> 39) & 511];
@@ -490,6 +526,10 @@ uint64_t vmm_user_phys_at(uint64_t pml4_phys, uint64_t virt) {
 
 /* 把一段用户内存当成内核可读的指针：一次一页，够 syscall 拷参数用 */
 int vmm_copy_from_user(uint64_t pml4_phys, void *dst, uint64_t uva, uint32_t len) {
+    /* 先过统一校验：存在性、内核半边、回绕、逐页 U 位 */
+    if (uva_check(pml4_phys, uva, len, 0) < 0) {
+        return -1;
+    }
     uint8_t *out = (uint8_t *)dst;
     uint32_t done = 0;
     while (done < len) {
@@ -512,6 +552,10 @@ int vmm_copy_from_user(uint64_t pml4_phys, void *dst, uint64_t uva, uint32_t len
 }
 
 int vmm_copy_to_user(uint64_t pml4_phys, uint64_t uva, const void *src, uint32_t len) {
+    /* 写方向要连 W 位一起查：只读页当输出缓冲是犯规，以前这里照写 */
+    if (uva_check(pml4_phys, uva, len, 1) < 0) {
+        return -1;
+    }
     const uint8_t *in = (const uint8_t *)src;
     uint32_t done = 0;
     while (done < len) {

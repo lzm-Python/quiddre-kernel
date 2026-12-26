@@ -26,6 +26,7 @@ static int g_refn;
 static uint64_t g_shares;
 static uint64_t g_breaks;
 static uint64_t g_copies;
+static uint64_t g_skipped;
 
 static inline uint8_t *refp(uint64_t phys) {
     int i = (int)(phys >> 12);
@@ -193,10 +194,10 @@ static int share_level2(uint64_t psrc, uint64_t pdst) {
             s[i] = (pte & ~COW_PTE_W) | COW_PTE_COW;
             d[i] = s[i];
         } else {
-            /* 共享内存、MMIO 窗这些"别人的页"不继承：子进程想要自己去映射 */
-            uint64_t phys = pte & COW_ADDR;
-            d[i] = (pte & ~COW_PTE_W) | COW_PTE_COW;
-            (void)phys;
+            /* 共享内存、MMIO 窗、帧缓冲这些"别人的页"不继承：它们不是
+             * 拿 pmm 的页，没进引用表，照着打 COW 只会让子进程以为能拆，
+             * 拆出来的是别人还在用的那份。子进程要就自己去映射。 */
+            g_skipped++;
         }
     }
     return 0;

@@ -164,34 +164,11 @@ void isr_dispatch(struct regs *r) {
         return;
     }
     if (vec == 14 && r->cs == 0x2B) {
-        /* 用户态缺页：栈往下长、用户堆往上长，都按需补页；
-         * err bit0=1 说明页存在但权限不对，那才是真犯规。 */
+        /* 用户态缺页全部交给 mm_fault：写共享页 = CoW 拆页；栈带 / 堆带 /
+         * 匿名映射带上的空页 = 按需补页；其余都算犯规。规则只在 mm.c 一份。 */
         uint64_t cr2 = read_cr2();
-        uint64_t page = cr2 & ~0xFFFull;
-        /* QK 0.3：写到一个共享页上——先复制一页再让它写，这就是 CoW */
-        if ((r->err & 1) && (r->err & 2)) {
-            if (cow_break_virt(read_cr3(), page) == 0) {
-                return;
-            }
-        }
-        int want_stack = ((page < USER_DEMO_STACK_TOP && page + USER_STACK_BAND >= USER_DEMO_STACK_TOP) ||
-                          (page < USER_ELF_STACK_TOP && page + USER_STACK_BAND >= USER_ELF_STACK_TOP));
-        int want_heap = (page >= USER_HEAP_BASE && page < USER_HEAP_END);
-        if (!(r->err & 1) && (want_stack || want_heap)) {
-            uint64_t pml4 = read_cr3();
-            if (vmm_user_phys_at(pml4, page) == 0) {
-                uint64_t phys = pmm_alloc_page();
-                if (phys) {
-                    uint8_t *z = (uint8_t *)(phys + hhdm_offset());
-                    for (int i = 0; i < 4096; i++) {
-                        z[i] = 0;
-                    }
-                    vmm_map_user_flags(pml4, page, phys, VMM_UP_RW | VMM_UP_NX);
-                }
-            }
-            if (vmm_user_phys_at(pml4, page) != 0) {
-                return; /* 回去重跑这条指令 */
-            }
+        if (mm_fault(read_cr3(), cr2, r->err) == 0) {
+            return; /* 处理完了，回去重跑那条指令 */
         }
         kprintf("\n[user] PAGE FAULT at %p err=%p rip=%p\n",
                 (void *)cr2, (void *)r->err, (void *)r->rip);

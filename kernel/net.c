@@ -835,7 +835,12 @@ static int dns_build(uint8_t *p, int max, const char *name) {
     return i;
 }
 
-int net_resolve(const char *name, uint8_t ip[4], uint32_t timeout_ms) {
+/* b61：DNS 一次只跑一家人。内核 tcp_selftest 与 ring3 tlsd 的自证可能同时想查域名，
+ * 两边的查询 id 与 g_dns_done 是同一份全局，谁后进来就把前一个的答案吃掉——
+ * 现象是 "dns failed"，可 ping 网关明明是通的。这里排队，不重入。 */
+static volatile int g_dns_busy;
+
+static int net_resolve_locked(const char *name, uint8_t ip[4], uint32_t timeout_ms) {
     uint8_t pkt[512];
     uint8_t mac[6];
     if (g_state != 1) {
@@ -879,8 +884,24 @@ int net_resolve(const char *name, uint8_t ip[4], uint32_t timeout_ms) {
             }
             net_wait(20);
         }
+        if (attempt == 0) {
+            kprintf("[net] dns: 第 1 次没回音（id %u）\n", (unsigned)id);
+        }
     }
     return 0;
+}
+
+int net_resolve(const char *name, uint8_t ip[4], uint32_t timeout_ms) {
+    for (int spin = 0; g_dns_busy && spin < 400; spin++) {
+        net_wait(10);
+    }
+    if (g_dns_busy) {
+        return 0;
+    }
+    g_dns_busy = 1;
+    int ok = net_resolve_locked(name, ip, timeout_ms);
+    g_dns_busy = 0;
+    return ok;
 }
 
 /* ---------- UDP 入口 / IPv4 入口 ---------- */
@@ -955,7 +976,6 @@ int net_init(void) {
             g_state = 1;
             kprintf("[net] up (netd): mac %02x:%02x:%02x:%02x:%02x:%02x link=%d\n",
                     g_mac[0], g_mac[1], g_mac[2], g_mac[3], g_mac[4], g_mac[5], g_link);
-            tls_service_start(); /* QK 0.3：网通了才拉 tlsd，它开机就注册好服务 */
             return 1;
         }
         kprintf("[netc] netd 起来了但没答身份，退回内核自己的驱动\n");
@@ -972,7 +992,6 @@ int net_init(void) {
             g_link = 1;
             g_state = 1;
             tcp_local_init();
-            tls_service_start(); /* b60：兜底驱动这条路也要拉 tlsd，否则 https 永远是空的 */
             kprintf("[net] up (rtl8139): mac %02x:%02x:%02x:%02x:%02x:%02x\n",
                     g_mac[0], g_mac[1], g_mac[2], g_mac[3], g_mac[4], g_mac[5]);
             return 1;
@@ -982,7 +1001,6 @@ int net_init(void) {
     }
     g_nic = 1;
     tcp_local_init();
-    tls_service_start();
     uint32_t bar0 = g_pci.bar[0];
     if (bar0 & 1u) {
         kprintf("[net] BAR0 is IO space, driver only speaks MMIO\n");
@@ -1155,6 +1173,9 @@ void net_task(void) {
     } else {
         kprintf("[net] dns example.com failed\n");
     }
+    /* b61：tlsd 一定要等地址落地再拉。以前挂在「链路 up」那一刻，
+     * 它起身就去查 DNS，g_ip 还是 0.0.0.0，结果是 no arp / connect 0.0.0.0:443 失败。 */
+    tls_service_start();
     tcp_selftest();
     /* QK 0.3：TLS 自检搬去 tlsd 的自证态（run tlsd self）。
      * 内核这边不再持有 TLS 代码，也就不该再跑 TLS 自检。 */

@@ -134,6 +134,8 @@ long sys_fork(void) { return sc6(73, 0, 0, 0); }
 long sys_net_call(void *req) { return sc6(74, (long)req, 0, 0); }
 long sys_fd_stats(void *buf, long max) { return sc6(75, (long)buf, max, 0); }
 long sys_slab_stats(void *buf, long max) { return sc6(76, (long)buf, max, 0); }
+long sys_uva_stats(void *buf, long max) { return sc6(78, (long)buf, max, 0); }
+long sys_mm_info(void *buf, long max) { return sc6(79, (long)buf, max, 0); }
 long sys_mmio_map(unsigned long phys, long len) { return sc6(57, (long)phys, len, 0); }
 
 void *sys_dma_alloc(int pages, unsigned long *phys) {

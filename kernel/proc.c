@@ -129,6 +129,7 @@ void proc_kill(const char *why) {
     kprintf("\n[user] killed: %s\n", why);
     devow_release_task(sched_current()); /* 崩掉的驱动把设备放回去，别占着 */
     kfile_close_all(sched_current());
+    mm_drop(sched_current());            /* 区间表跟着任务一起清掉 */
     if (sched_on()) {
         sched_exit();
     }
@@ -140,6 +141,7 @@ void proc_exit(int code) {
     kprintf("[user] %s exit(%d)\n", sched_name(sched_current()), code);
     devow_release_task(sched_current()); /* 驱动进程走了，设备回到自由池 */
     kfile_close_all(sched_current()); /* 句柄、管道引用都在这里还掉 */
+    mm_drop(sched_current());
     sched_exit_code_set(code);
     if (sched_on()) {
         sched_exit();
@@ -236,6 +238,9 @@ int proc_spawn_user(const char *name, int slot) {
 /* 从当前任务的地址空间拷 len 字节到内核缓冲 */
 static int user_mem(uint64_t uva, void *dst, uint32_t len) {
     uint64_t cr3 = read_cr3();
+    if (uva_check(cr3, uva, len, 0) < 0) {
+        return -1;
+    }
     uint8_t *d = (uint8_t *)dst;
     for (uint32_t i = 0; i < len; i++) {
         uint64_t pa = vmm_user_phys_at(cr3, uva + i);
@@ -249,6 +254,9 @@ static int user_mem(uint64_t uva, void *dst, uint32_t len) {
 
 static int user_mem_out(uint64_t uva, const void *src, uint32_t len) {
     uint64_t cr3 = read_cr3();
+    if (uva_check(cr3, uva, len, 1) < 0) {
+        return -1;
+    }
     const uint8_t *s = (const uint8_t *)src;
     for (uint32_t i = 0; i < len; i++) {
         uint64_t pa = vmm_user_phys_at(cr3, uva + i);
@@ -1250,7 +1258,8 @@ void syscall_dispatch(struct regs *r) {
            但 ring3 的 tlsd 还指着这条路取页。TCP 由内核那份本地状态机接住，
            其余（ARP/DHCP/DNS/PING…）本来就是内核自己做的，直接放行。 */
         int rc = net_local_nic()
-                     ? tcp_user_bridge((unsigned)nc.op, inb, (unsigned)nc.len, outb, (int)nc.omax)
+                     ? tcp_user_bridge((unsigned)nc.op, inb, (unsigned)nc.len, outb, (int)nc.omax,
+                                     (int)(nc.ms > 60000 ? 60000 : nc.ms))
                      : net_call_ms((unsigned)nc.op, inb, (unsigned)nc.len, outb, (int)nc.omax,
                                    (int)(nc.ms > 60000 ? 60000 : nc.ms));
         if (rc >= 0 && outb && nc.omax) {
@@ -1364,6 +1373,41 @@ void syscall_dispatch(struct regs *r) {
             r->rax = (uint64_t)-14;
             return;
         }
+        r->rax = (uint64_t)n;
+        return;
+    }
+    case 78: { /* uva_stats(uva,max)：统一校验的账本（检查次数 / 拒绝 / 回绕） */
+        char b[160];
+        int n = uva_stats_str(b, (int)sizeof(b));
+        if (n <= 0) {
+            r->rax = (uint64_t)-1;
+            return;
+        }
+        if (user_mem_out(r->rdi, b, (uint32_t)n) != 0) {
+            r->rax = (uint64_t)-14;
+            return;
+        }
+        r->rax = (uint64_t)n;
+        return;
+    }
+    case 79: { /* mm_info(uva,max)：这个任务地址空间的区间表（mm 结构的对外面） */
+        char *b = (char *)kmalloc(1024);
+        if (!b) {
+            r->rax = (uint64_t)-1;
+            return;
+        }
+        int n = mm_info(b, 1024);
+        if (n <= 0) {
+            kfree(b);
+            r->rax = (uint64_t)-1;
+            return;
+        }
+        if (user_mem_out(r->rdi, b, (uint32_t)n) != 0) {
+            kfree(b);
+            r->rax = (uint64_t)-14;
+            return;
+        }
+        kfree(b);
         r->rax = (uint64_t)n;
         return;
     }

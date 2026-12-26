@@ -14,6 +14,8 @@
  */
 
 #include "k.h"
+
+extern void net_wait(uint64_t ms); /* net.c：抽干环再等一觉（netcli 里同名的是静态函数，不共用声明） */
 #include "io.h"
 #include "../include/qknet.h"
 #include "../include/qktcp.h"
@@ -165,14 +167,14 @@ int tcp_close(int idx) {
  * tlsd.qe 只认 QK_NET_TCP_* 那一套请求体，这里原样翻译成本地 qktcp，
  * 于是"网卡在 netd"和"网卡在内核"两种机器上，ring3 的取页代码一个字都不用改。 */
 int tcp_user_bridge(unsigned op, const unsigned char *in, unsigned len,
-                    unsigned char *out, int omax) {
+                    unsigned char *out, int omax, int timeout_ms) {
     switch (op) {
     case QK_NET_TCP_OPEN: {
         if (len < 8) {
             return -22;
         }
         uint16_t port = (uint16_t)((in[4] << 8) | in[5]);
-        int c = qktcp_connect(in, port, 4000);
+        int c = qktcp_connect(in, port, timeout_ms > 0 ? (uint32_t)timeout_ms : 4000u);
         if (c < 0) {
             return -1;
         }
@@ -215,6 +217,40 @@ int tcp_user_bridge(unsigned op, const unsigned char *in, unsigned len,
         }
         qktcp_close((int)in[0]);
         return 0;
+    }
+    /* b61：netd 不在的时候，DNS 也得有人接。tlsd 取页第一步就是查域名，
+     * 以前这一段一律 -95，退化机器上 TLS 连门都进不去。 */
+    case QK_NET_DNS: {
+        if (len < 1 || len > 255) {
+            return -22;
+        }
+        char name[256];
+        for (unsigned i = 0; i < len; i++) {
+            name[i] = (char)in[i];
+        }
+        name[len] = 0;
+        unsigned char ip[4] = {0, 0, 0, 0};
+        uint32_t to = timeout_ms > 0 ? (uint32_t)timeout_ms : 4000u;
+        int rok = net_resolve(name, ip, to);
+        kprintf("[tcp] 本地 DNS %s -> %d (%u.%u.%u.%u)\n", name, rok, ip[0], ip[1], ip[2], ip[3]);
+        if (rok != 0) {
+            return -1;
+        }
+        if (omax < 4) {
+            return -22;
+        }
+        for (int i = 0; i < 4; i++) {
+            out[i] = ip[i];
+        }
+        return 4;
+    }
+    case QK_NET_PING: {
+        if (len < 4) {
+            return -22;
+        }
+        int seq = len >= 6 ? (int)in[4] : 1;
+        uint32_t to = timeout_ms > 0 ? (uint32_t)timeout_ms : 2000u;
+        return net_ping(in, seq, to) == 0 ? 0 : -1;
     }
     default:
         return -95;

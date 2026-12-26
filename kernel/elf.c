@@ -151,6 +151,7 @@ int elf_load_blob_hold(const char *name, const uint8_t *blob, uint64_t size,
     if (pml4_out) {
         *pml4_out = pml4;
     }
+    mm_report(t);
     kprintf("[elf] task %d queued for %s, cr3 %p\n", t, name, (void *)pml4);
     return t;
 }

@@ -420,6 +420,26 @@ uint64_t cow_shares(void);
 uint64_t cow_breaks(void);
 uint64_t cow_copies(void);
 
+/* QK 0.3 第三刀（b127）：mm 区间表与缺页裁决（mm.c） */
+struct vma;
+struct mm;
+struct mm *mm_for(int tid);
+struct mm *mm_for_pml4(uint64_t pml4);
+int mm_refresh(struct mm *m);
+const struct vma *mm_find(struct mm *m, uint64_t va);
+int mm_fault(uint64_t pml4, uint64_t cr2, uint64_t err);
+void mm_drop(int tid);
+int mm_info(char *b, int max);
+void mm_boot_report(void);
+void mm_report(int tid);
+
+/* QK 0.3 第三刀（b127）：用户指针统一校验（uva.c） */
+int uva_check(uint64_t pml4, uint64_t uva, uint32_t len, int write);
+int uva_touch(uint64_t pml4, uint64_t uva, int write);
+int uva_stats_str(char *b, int max);
+int uva_selftest(void);
+int vmm_user_pte(uint64_t pml4_phys, uint64_t uva, uint64_t *out);
+
 /* QK 0.3：ABI 表（编号一旦发出去就不再改，只往末尾追加） */
 int abi_dump(char *b, int max);
 void abi_boot_report(void);
@@ -490,7 +510,7 @@ int net_ip_send(const uint8_t dip[4], uint8_t proto, const void *pl, int n);
 int net_local_nic(void);   /* b60：1/2 = 网卡在内核自带驱动手里，3 = 在 netd 手里 */
 void tcp_local_init(void);  /* b60：把内核自带这份 TCP 状态机打开（只在 fallback 下用） */
 int tcp_user_bridge(unsigned op, const unsigned char *in, unsigned len,
-                    unsigned char *out, int omax);  /* b60：74 号的本地落点 */
+                    unsigned char *out, int omax, int timeout_ms);  /* b60/b61：74 号的本地落点 */
 
 /* ---------- 第二十二批：TCP（tcp.c） ----------
  * 主动连接、停等发送、按序接收、超时重传。拥塞控制留白。 */

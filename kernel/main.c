@@ -104,6 +104,9 @@ void kmain_main(void) {
     /* b51：网络初始化挪到调度器起来之后——netd.qe 是个 ring3 进程，
      * 调度器还没跑的时候把它拉起来，它连第一行日志都发不出去。 */
     slab_selftest();
+    /* QK 0.3 第三刀：mm 区间表上线 + 用户指针统一校验自证 */
+    mm_boot_report();
+    uva_selftest();
     abi_boot_report();
 
     kprintf("[boot] interrupts on\n");
