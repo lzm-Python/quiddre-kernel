@@ -9,6 +9,7 @@
  */
 #include "qkfs.h"
 #include "libc.h"
+int tls_fetch(const char *url, char *out, int cap);
 
 /* b43：解压与 URL 拼接放在 qinflat.c，直接编进同一个编译单元——
  * QK 的 .qe 是 crt0+libc+一个 .o 链出来的，多一个 .o 就得改 Makefile 规则，
@@ -1385,7 +1386,12 @@ static int fetch_page(const char *url) {
     for (;;) {
         long got = 0;
         for (int attempt = 0; attempt < 3; attempt++) {
-            got = sys_https(cur, page, PAGE_MAX);
+            /* QK 0.3 第二刀：先问 tlsd 服务（TLS 在 ring3 跑）。
+             * 服务没起来 / 取失败了再退回内核 46 号，两条轨都留着。 */
+            got = tls_fetch(cur, page, PAGE_MAX);
+            if (got <= 0) {
+                got = sys_https(cur, page, PAGE_MAX);
+            }
             if (got > 0) {
                 n = (int)got;
                 if (split_response(n) == 0) {

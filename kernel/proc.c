@@ -268,6 +268,15 @@ static void block_retry(struct regs *r, uint64_t chan) {
     sched_block_from(r, chan); /* 进阻塞态，不在可运行集合里空转 */
 }
 
+/* b60：DMA 槽位记账表（32 槽 = 64 MiB 用户 VA 窗口，每槽 2 MiB） */
+struct dma_slot {
+    int used;
+    int pages;
+    uint64_t phys;
+    uint64_t va;
+};
+static struct dma_slot g_dma[32];
+
 void syscall_dispatch(struct regs *r) {
     switch (r->rax) {
     case 0: { /* read(fd, buf, len)：fd 0 是键盘，fd>=3 是文件或管道 */
@@ -968,113 +977,16 @@ void syscall_dispatch(struct regs *r) {
         r->rax = err < 0 ? (uint64_t)-14 : (uint64_t)got;
         return;
     }
-    case 46: { /* https(url, buf, cap)：内核代 ring3 取一页，返回字节数或负错误码
+    case 46: { /* https(url, buf, cap)：**已退役**
                *
-               * 网络栈还在内核里（第二十一到二十四批），下沉成 netd.qe 之前，
-               * 这是唯一一条给用户态取网页的路。tls.c 里那份握手中途会 sched_sleep，
-               * 所以在系统调用里阻塞是安全的（和 fs_read 等 RPC 的等待方式一致）。 */
-        uint64_t pml4 = sched_cr3(sched_current());
-        if (!pml4) {
-            r->rax = (uint64_t)-11;
-            return;
-        }
-        int cap = (int)r->rdx;
-        if (cap <= 0 || cap > 65536) {
-            r->rax = (uint64_t)-22;
-            return;
-        }
-        /* 网卡刚起来、DHCP 还没到手时先等一会儿，别让用户看到"域名不存在" */
-        if (net_wait_ready(4000) < 0) {
-            r->rax = (uint64_t)-11;
-            return;
-        }
-        /* 用户那串 URL 通常躺在栈顶附近，一口气抄 512 字节会越过栈顶撞守卫页，
-         * 所以分段抄、抄到 0 就收手。 */
-        char url[512];
-        int urllen = 0;
-        int err = 0;
-        while (urllen < (int)sizeof(url) - 1) {
-            int chunk = 32;
-            if (urllen + chunk > (int)sizeof(url) - 1) {
-                chunk = (int)sizeof(url) - 1 - urllen;
-            }
-            if (vmm_copy_from_user(pml4, url + urllen, r->rdi + (uint64_t)urllen, (uint32_t)chunk) < 0) {
-                if (urllen == 0) {
-                    r->rax = (uint64_t)-14;
-                    return;
-                }
-                break;
-            }
-            int end = -1;
-            for (int i = 0; i < chunk; i++) {
-                if (url[urllen + i] == 0) {
-                    end = i;
-                    break;
-                }
-            }
-            if (end >= 0) {
-                urllen += end;
-                break;
-            }
-            urllen += chunk;
-        }
-        url[urllen] = 0;
-        /* b43：https:// 与 http:// 都接。差别只在传输层，页面处理都在浏览器那边；
-         * 明文那一支会在浏览器界面上明确标出"未加密"。 */
-        const char *h = url;
-        int is_tls = 0;
-        if (h[0] == 'h' && h[1] == 't' && h[2] == 't' && h[3] == 'p' && h[4] == 's' && h[5] == ':' &&
-            h[6] == '/' && h[7] == '/') {
-            h += 8;
-            is_tls = 1;
-        } else if (h[0] == 'h' && h[1] == 't' && h[2] == 't' && h[3] == 'p' && h[4] == ':' &&
-                   h[5] == '/' && h[6] == '/') {
-            h += 7;
-        } else {
-            r->rax = (uint64_t)-1;
-            return;
-        }
-        char host[160];
-        char path[256];
-        int hn = 0, pn = 0;
-        while (h[hn] && h[hn] != '/' && hn < (int)sizeof(host) - 1) {
-            host[hn] = h[hn];
-            hn++;
-        }
-        host[hn] = 0;
-        if (!hn) {
-            r->rax = (uint64_t)-1;
-            return;
-        }
-        if (h[hn] == '/') {
-            while (h[hn + pn] && pn < (int)sizeof(path) - 1) {
-                path[pn] = h[hn + pn];
-                pn++;
-            }
-        } else {
-            path[pn++] = '/';
-        }
-        path[pn] = 0;
-        char *tmp = (char *)kmalloc((uint64_t)cap);
-        if (!tmp) {
-            r->rax = (uint64_t)-12;
-            return;
-        }
-        /* 网卡刚上线的头几百毫秒偶发丢包，重试一次比让用户看到"取页失败"体面 */
-        int got = is_tls ? tls_https_get(host, path, tmp, cap) : http_get(host, path, tmp, cap);
-        for (int attempt = 0; got <= 0 && attempt < 1; attempt++) {
-            kprintf("[fetch] retry %s://%s%s\n", is_tls ? "https" : "http", host, path);
-            sched_sleep(600);
-            got = is_tls ? tls_https_get(host, path, tmp, cap) : http_get(host, path, tmp, cap);
-        }
-        if (got <= 0) {
-            kfree(tmp);
-            r->rax = (uint64_t)-5;
-            return;
-        }
-        err = vmm_copy_to_user(pml4, r->rsi, tmp, (uint32_t)got);
-        kfree(tmp);
-        r->rax = err < 0 ? (uint64_t)-14 : (uint64_t)got;
+               * QK 0.3 第二刀：TLS 握手、证书链、记录层加解密全部搬进 tlsd.qe，
+               * 内核里不再有 tls.c / x509.c / crypto.c 这几份代码。
+               * 号留在冻结表里不回收（只许往末尾追加，绝不回头改旧号），
+               * 但真调过来一律 ENOSYS：谁还指望内核替他做 TLS，就让他在开发期当场露出来，
+               * 而不是悄悄走一条两套实现并存的暗路。
+               */
+        kprintf("[https] 46 号已退役，TLS 在 tlsd 服务里（tls.req / tls.rep）\n");
+        r->rax = (uint64_t)-38;
         return;
     }
     case 60: { /* modes_info(uva,max)：可用显示模式表，每项 3 个 int(宽/高/bpp) */
@@ -1111,6 +1023,8 @@ void syscall_dispatch(struct regs *r) {
         return;
     }
     case 62: { /* dma_alloc(pages, u64 *out_phys)：分连续物理页并映射进调用者，返回虚拟地址 */
+        /* b60：32 个槽位改成记账制。以前是 dslot = (dslot+1)%32 硬轮转，
+           用满一圈就把还活着的映射盖掉——netd 只调一次看不出来，多设备就该出事。 */
         uint64_t pml4 = sched_cr3(sched_current());
         uint64_t n = r->rdi;
         if (!pml4 || n == 0 || n > 256) {
@@ -1127,9 +1041,20 @@ void syscall_dispatch(struct regs *r) {
         for (uint64_t i = 0; i < n * 4096ull; i++) {
             z[i] = 0;
         }
-        static int dslot;
-        uint64_t base = 0x24000000ull + (uint64_t)dslot * 0x200000ull;
-        dslot = (dslot + 1) % 32;
+        int slot = -1;
+        for (int i = 0; i < 32; i++) {
+            if (!g_dma[i].used) {
+                slot = i;
+                break;
+            }
+        }
+        if (slot < 0) {
+            pmm_free_contig(phys, n);
+            kprintf("[dma] 32 个槽位全占着了，先 dma_free\n");
+            r->rax = (uint64_t)-1;
+            return;
+        }
+        uint64_t base = 0x24000000ull + (uint64_t)slot * 0x200000ull;
         for (uint64_t i = 0; i < n; i++) {
             vmm_map_user_flags(pml4, base + i * 4096ull, phys + i * 4096ull,
                                VMM_UP_RW | VMM_UP_NX);
@@ -1137,7 +1062,38 @@ void syscall_dispatch(struct regs *r) {
         if (r->rsi) {
             user_mem_out(r->rsi, &phys, 8);
         }
+        g_dma[slot].used = 1;
+        g_dma[slot].pages = (int)n;
+        g_dma[slot].phys = phys;
+        g_dma[slot].va = base;
         r->rax = base;
+        return;
+    }
+    case 77: { /* dma_free(va, pages)：把 dma_alloc 那段连映射一起还回去 */
+        uint64_t pml4 = sched_cr3(sched_current());
+        uint64_t va = r->rdi;
+        uint64_t n = r->rsi;
+        if (!pml4 || va < 0x24000000ull) {
+            r->rax = (uint64_t)-1;
+            return;
+        }
+        int slot = (int)((va - 0x24000000ull) / 0x200000ull);
+        if (slot < 0 || slot >= 32 || !g_dma[slot].used || g_dma[slot].va != va) {
+            r->rax = (uint64_t)-1;
+            return;
+        }
+        if (n == 0) {
+            n = (uint64_t)g_dma[slot].pages;
+        }
+        if (n > (uint64_t)g_dma[slot].pages) {
+            n = (uint64_t)g_dma[slot].pages;
+        }
+        for (uint64_t i = 0; i < n; i++) {
+            vmm_unmap_in(pml4, va + i * 4096ull);
+        }
+        pmm_free_contig(g_dma[slot].phys, n);
+        g_dma[slot].used = 0;
+        r->rax = 0;
         return;
     }
     case 64: { /* net_ring()：把网络环映射进调用者，返回用户地址（b54） */
@@ -1290,8 +1246,13 @@ void syscall_dispatch(struct regs *r) {
                 return;
             }
         }
-        int rc = net_call_ms((unsigned)nc.op, inb, (unsigned)nc.len, outb, (int)nc.omax,
-                             (int)(nc.ms > 60000 ? 60000 : nc.ms));
+        /* b60：网卡退到内核自带驱动（e1000/rtl8139 直连）时，netd 已经不在了，
+           但 ring3 的 tlsd 还指着这条路取页。TCP 由内核那份本地状态机接住，
+           其余（ARP/DHCP/DNS/PING…）本来就是内核自己做的，直接放行。 */
+        int rc = net_local_nic()
+                     ? tcp_user_bridge((unsigned)nc.op, inb, (unsigned)nc.len, outb, (int)nc.omax)
+                     : net_call_ms((unsigned)nc.op, inb, (unsigned)nc.len, outb, (int)nc.omax,
+                                   (int)(nc.ms > 60000 ? 60000 : nc.ms));
         if (rc >= 0 && outb && nc.omax) {
             int n = rc < (int)nc.omax ? rc : (int)nc.omax;
             if (vmm_copy_to_user(pml4, nc.out_uva, outb, (uint32_t)n) < 0) {

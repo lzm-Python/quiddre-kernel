@@ -523,6 +523,14 @@ APIC/IOAPIC 接管中断（8259 退回备用）、内核堆自旋锁、dmesg 环
 
 代码以 MIT 许可证开源，见 `LICENSE`。
 
+## 第四十三批（b60）：DMA 能还了，网卡交回内核也不用白等
+
+`dma_alloc` 的 32 个槽位从硬轮转变记账制，新增 77 号 `dma_free(va,pages)` 配套 `pmm_free_contig`。
+netd 驱动不了网卡时不再停机，改成回 `status=-3` 让内核立刻走兜底（省掉原来的 36 s 白等）。
+兜底路径（e1000 直连 / rtl8139）把 `qktcp` 状态机重新接上，74 号 `net_call` 按 `net_local_nic()`
+分到本地 `tcp_user_bridge`，tlsd 在退化机器上也能起来。rtl8139 明文取页连跑 3/3，
+e1000 回归 3/3。详见 `docs/QK-0.2-第四十三批.md`。
+
 ## 第四十二批（b59）：TCP 搬进 netd
 
 `kernel/qktcp.c` 把 TCP 状态机写成宿主无关的一份，内核与 netd 各编一份：

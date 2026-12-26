@@ -246,8 +246,6 @@ void qktcp_input(const unsigned char *src, const unsigned char *p, int n) {
     }
 
     if (dlen > 0) {
-        trace_msg("seg dport dlen", (unsigned)dport, (unsigned)dlen);
-        trace_msg("seg seqok rcv_nxt", seq == c->rcv_nxt ? 1u : 0u, c->rcv_nxt);
         if (seq == c->rcv_nxt) {
             int space = QK_TCP_RX_BUF - c->rx_len;
             int take = dlen < space ? dlen : space;
@@ -257,6 +255,7 @@ void qktcp_input(const unsigned char *src, const unsigned char *p, int n) {
             seg_send(c, TCP_ACK, c->snd_nxt, c->rcv_nxt, 0, 0);
         } else {
             /* 重复段或乱序段：重发当前确认号，让对端把缺口补上 */
+            trace_msg("ooo seq rcv", seq, c->rcv_nxt);
             seg_send(c, TCP_ACK, c->snd_nxt, c->rcv_nxt, 0, 0);
         }
     }
@@ -372,7 +371,6 @@ int qktcp_recv(int idx, void *buf, int cap, int timeout_ms) {
         return -1;
     }
     struct tcp_conn *c = &g_tcp[idx];
-    trace_msg("recv idx rx_len", (unsigned)idx, (unsigned)c->rx_len);
     if (cap > QK_TCP_SEG_MAX) {
         cap = QK_TCP_SEG_MAX;
     }

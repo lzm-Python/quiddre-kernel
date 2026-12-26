@@ -18,11 +18,51 @@
 #include "../include/qknet.h"
 #include "../include/qktcp.h"
 
+extern int qktcp_trace;
+
 int net_call_ms(unsigned op, const uint8_t *in, unsigned len, uint8_t *out, int omax, int ms);
+
+/* ---------- b60：two paths 一份 API ----------
+ * 网卡在 netd（g_nic=3）时，TCP 走 QK_NET_TCP_* 请求；
+ * 退回内核自带驱动（g_nic=1/2）时，本进程里这份 qktcp 状态机自己收自己发。
+ * 两条路共用 include/qktcp.h 的实现，上层（tls.c、取页）一个字都不用改。 */
+static int g_tcp_local;
+
+static int k_ip_send(const uint8_t dip[4], uint8_t proto, const void *pl, int n) {
+    return net_ip_send(dip, proto, pl, n);
+}
+
+static void k_get_ip(uint8_t ip[4]) { net_get_ip(ip); }
+
+static uint64_t k_now_ms(void) { return timer_ticks(); }
+
+static void k_wait_ms(int ms) { net_wait((uint64_t)(ms > 0 ? ms : 1)); }
+
+static void k_log(const char *s) { kprintf("%s", s); }
+
+void tcp_local_init(void) {
+    struct qktcp_ops ops;
+    ops.ip_send = k_ip_send;
+    ops.get_ip = k_get_ip;
+    ops.now_ms = k_now_ms;
+    ops.wait_ms = k_wait_ms;
+    ops.log = k_log;
+    qktcp_init(&ops);
+    g_tcp_local = 1;
+    kprintf("[tcp] 内核自带 TCP 状态机已打开（网卡在自带驱动那边）\n");
+}
 
 int tcp_connect(const uint8_t ip[4], uint16_t port, uint32_t timeout_ms) {
     if (!net_ready()) {
         return -1;
+    }
+    if (g_tcp_local) {
+        int c = qktcp_connect(ip, port, (int)timeout_ms);
+        if (c >= 0) {
+            kprintf("[tcp] connected %u.%u.%u.%u:%u conn=%d (local)\n", ip[0], ip[1], ip[2],
+                    ip[3], (unsigned)port, c);
+        }
+        return c;
     }
     uint8_t in[8];
     uint8_t out[4];
@@ -48,6 +88,9 @@ int tcp_send(int idx, const void *buf, int len) {
     if (idx < 0 || len <= 0) {
         return -1;
     }
+    if (g_tcp_local) {
+        return qktcp_send(idx, buf, len);
+    }
     static uint8_t body[4 + QK_TCP_MSS];
     if (len > QK_TCP_MSS) {
         return -1;
@@ -71,6 +114,9 @@ int tcp_send(int idx, const void *buf, int len) {
 int tcp_recv(int idx, void *buf, int cap, uint32_t timeout_ms) {
     if (idx < 0 || cap <= 0) {
         return -1;
+    }
+    if (g_tcp_local) {
+        return qktcp_recv(idx, buf, cap, (int)timeout_ms);
     }
     if (cap > QK_TCP_SEG_MAX) {
         cap = QK_TCP_SEG_MAX;
@@ -99,6 +145,9 @@ int tcp_close(int idx) {
     if (idx < 0) {
         return -1;
     }
+    if (g_tcp_local) {
+        return qktcp_close(idx);
+    }
     uint8_t in[4];
     uint8_t out[4];
     in[0] = (uint8_t)idx;
@@ -112,9 +161,69 @@ int tcp_close(int idx) {
 /* b59：连接表在 netd 里，内核没有本地状态可报。
  * 这两个查询只给 tls.c 判断"对端是不是已经关了"，保守口径就够：
  * 对端关没关以 recv 返回 0 为准，这里一律报"没关 / 状态未知"。 */
-int tcp_state(int idx) { (void)idx; return -1; }
+/* b60：74 号（ring3 net_call）在内核自带驱动模式下的落点。
+ * tlsd.qe 只认 QK_NET_TCP_* 那一套请求体，这里原样翻译成本地 qktcp，
+ * 于是"网卡在 netd"和"网卡在内核"两种机器上，ring3 的取页代码一个字都不用改。 */
+int tcp_user_bridge(unsigned op, const unsigned char *in, unsigned len,
+                    unsigned char *out, int omax) {
+    switch (op) {
+    case QK_NET_TCP_OPEN: {
+        if (len < 8) {
+            return -22;
+        }
+        uint16_t port = (uint16_t)((in[4] << 8) | in[5]);
+        int c = qktcp_connect(in, port, 4000);
+        if (c < 0) {
+            return -1;
+        }
+        if (omax < 4) {
+            return -22;
+        }
+        out[0] = (unsigned char)c;
+        out[1] = 0;
+        out[2] = 0;
+        out[3] = 0;
+        return 4;
+    }
+    case QK_NET_TCP_SEND: {
+        if (len < 1) {
+            return -22;
+        }
+        int c = (int)in[0];
+        int n = qktcp_send(c, in + 4, (int)len - 4);
+        return n == (int)len - 4 ? 0 : -1;
+    }
+    case QK_NET_TCP_RECV: {
+        if (len < 8) {
+            return -22;
+        }
+        int c = (int)in[0];
+        unsigned to = ((unsigned)in[4] << 24) | ((unsigned)in[5] << 16) |
+                      ((unsigned)in[6] << 8) | (unsigned)in[7];
+        int n = qktcp_recv(c, out, omax, (int)to);
+        if (n == QK_TCP_TIMEOUT) {
+            return -9;
+        }
+        if (n < 0) {
+            return -1;
+        }
+        return n;
+    }
+    case QK_NET_TCP_CLOSE: {
+        if (len < 1) {
+            return -22;
+        }
+        qktcp_close((int)in[0]);
+        return 0;
+    }
+    default:
+        return -95;
+    }
+}
 
-int tcp_peer_closed(int idx) { (void)idx; return 0; }
+int tcp_state(int idx) { return g_tcp_local ? qktcp_state(idx) : -1; }
+
+int tcp_peer_closed(int idx) { return g_tcp_local ? qktcp_peer_closed(idx) : 0; }
 
 /* ---------- HTTP 自检：证明这条路真的能取回网页 ---------- */
 /* b43：明文取页也交给 ring3 用，不再只给自检 */

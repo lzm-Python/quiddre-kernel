@@ -142,6 +142,7 @@ extern void dfault_trip(uint64_t bad_rsp) __attribute__((noreturn));
 void pmm_init(void);
 uint64_t pmm_alloc_page(void);
 uint64_t pmm_alloc_contig(uint64_t n);
+void pmm_free_contig(uint64_t phys, uint64_t n);
 void pmm_free_page(uint64_t phys);
 uint64_t pmm_free_pages(void);
 uint64_t pmm_total_pages(void);
@@ -469,6 +470,8 @@ int net_service_ping(const unsigned char ip[4], int seq);                       
 int net_ready(void);
 /* QK 0.3：给 ring3 的转发入口（netcli.c），74 号系统调用用 */
 int net_call_ms(unsigned op, const uint8_t *in, unsigned len, uint8_t *out, int omax, int ms);
+/* QK 0.3：把 tlsd.qe 拉起来（tlssvc.c） */
+int tls_service_start(void);
 int net_wait_ready(int ms);
 int net_link_up(void);
 void net_get_mac(uint8_t mac[6]);
@@ -484,6 +487,10 @@ uint64_t net_rx_frames(void);
 uint64_t net_tx_frames(void);
 void net_pump(void);
 int net_ip_send(const uint8_t dip[4], uint8_t proto, const void *pl, int n);
+int net_local_nic(void);   /* b60：1/2 = 网卡在内核自带驱动手里，3 = 在 netd 手里 */
+void tcp_local_init(void);  /* b60：把内核自带这份 TCP 状态机打开（只在 fallback 下用） */
+int tcp_user_bridge(unsigned op, const unsigned char *in, unsigned len,
+                    unsigned char *out, int omax);  /* b60：74 号的本地落点 */
 
 /* ---------- 第二十二批：TCP（tcp.c） ----------
  * 主动连接、停等发送、按序接收、超时重传。拥塞控制留白。 */

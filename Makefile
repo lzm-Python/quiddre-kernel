@@ -60,9 +60,9 @@ $(UCDIR)/qktcp.o: kernel/qktcp.c include/qktcp.h
 	$(CC) $(UCFLAGS) -c -o $@ $<
 
 # QK 0.3 第二刀：TLS 源码（kernel/crypto.c、pk.c、x509.c、tls.c）按用户口径再编一份
-$(UCDIR)/ktls.o: boot/usr/c/ktls.c boot/usr/c/port/k.h $(wildcard kernel/crypto.c kernel/pk.c kernel/x509.c kernel/tls.c) $(UC_HDRS)
+$(UCDIR)/ktls.o: boot/usr/c/ktls.c boot/usr/c/port/k.h $(wildcard kernel/tls/*.c) $(UC_HDRS)
 	@mkdir -p $(UCDIR)
-	$(CC) $(UCFLAGS) -c -o $@ $<
+	$(CC) $(UCFLAGS) -Ikernel -c -o $@ $<
 
 $(UCDIR)/ktlshim.o: boot/usr/c/ktlshim.c $(UC_HDRS) include/qknet.h
 	@mkdir -p $(UCDIR)
@@ -75,6 +75,10 @@ $(UCDIR)/tlsd.qe: $(UCDIR)/tlsd.o $(UCDIR)/ktls.o $(UCDIR)/ktlshim.o $(UC_OBJS) 
 $(UCDIR)/netd.qe: $(UCDIR)/netd.o $(UCDIR)/qktcp.o $(UC_OBJS) boot/usr/usr.ld
 	$(LD) -T boot/usr/usr.ld -nostdlib -static -z max-page-size=0x1000 -m elf_x86_64 \
 		-o $@ $(UC_OBJS) $(UCDIR)/qktcp.o $(UCDIR)/netd.o
+
+$(UCDIR)/qbrowser.qe: $(UCDIR)/qbrowser.o $(UCDIR)/tlscli.o $(UC_OBJS) boot/usr/usr.ld
+	$(LD) -T boot/usr/usr.ld -nostdlib -static -z max-page-size=0x1000 -m elf_x86_64 \
+		-o $@ $(UC_OBJS) $(UCDIR)/qbrowser.o $(UCDIR)/tlscli.o
 
 $(UCDIR)/%.qe: $(UCDIR)/%.o $(UC_OBJS) boot/usr/usr.ld
 	$(LD) -T boot/usr/usr.ld -nostdlib -static -z max-page-size=0x1000 -m elf_x86_64 \

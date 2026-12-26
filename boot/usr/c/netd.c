@@ -1073,8 +1073,23 @@ int main(void) {
     put_dec(now_ms());
     put(" ms）\n");
     if (!nic_up()) {
-        put("[netd] 初始化失败，停机\n");
-        return 1;
+        /* b60：起不来也必须开口。以前这里直接 return 1，内核要等 3 轮 12 秒
+         * 才判"文件/网络服务没答"，rv 机器上就是白等 36 秒才退回内核自带驱动。
+         * 现在改成：谁来问都立刻回 status=-3（没链路），内核一眼就知道该换人。 */
+        put("[netd] 没有我能驱动的网卡，回话给内核让它自己上\n");
+        sys_set_nonblock(3, 1);
+        for (;;) {
+            struct qk_netreq q;
+            long n = sys_read(3, &q, sizeof(q));
+            if (n == (long)sizeof(q)) {
+                struct qk_netrep rep;
+                rep.status = -3;
+                rep.len = 0;
+                sys_write(4, &rep, sizeof(rep));
+            } else {
+                sys_net_ring_wait(8);
+            }
+        }
     }
 
     /* fd 3 = 读请求、fd 4 = 写答复（内核建管道时定死的） */

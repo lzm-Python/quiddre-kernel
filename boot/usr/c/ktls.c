@@ -10,8 +10,8 @@
 
 #include "port/k.h" /* 先把 QK_K_H 占住，kernel/k.h 就会被整段跳过 */
 
-#include "../../../kernel/crypto.c"
-#include "../../../kernel/pk.c"
-#include "../../../kernel/roots.c" /* 根证书库：证书链校验要它 */
-#include "../../../kernel/x509.c"
-#include "../../../kernel/tls.c"
+#include "../../../kernel/tls/crypto.c"
+#include "../../../kernel/tls/pk.c"
+#include "../../../kernel/tls/roots.c" /* 根证书库：证书链校验要它 */
+#include "../../../kernel/tls/x509.c"
+#include "../../../kernel/tls/tls.c"

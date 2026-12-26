@@ -1,5 +1,6 @@
 #include "k.h"
 #include "io.h"
+#include "../include/qktcp.h"
 #include "../include/qknet.h"
 
 /* 第二十一批：网络栈第一段。
@@ -925,8 +926,11 @@ static void ip_in(const uint8_t *p, int n) {
         icmp_in(src, p + ihl, tot - ihl);
     } else if (proto == 17) {
         udp_in(src, p + ihl, tot - ihl);
+    } else if (proto == 6 && net_local_nic()) {
+        /* b60：退回自带驱动（e1000 / rtl8139）时，内核这份 TCP 状态机重新上岗，
+           否则 rtl8139 机器上只剩 ARP/DHCP/DNS，取页全哑 */
+        qktcp_input(src, p + ihl, tot - ihl);
     }
-    /* proto 6（TCP）：b59 起 TCP 状态机在 netd 里，内核不再收 TCP 段 */
 }
 
 /* ---------- 初始化 ---------- */
@@ -951,6 +955,7 @@ int net_init(void) {
             g_state = 1;
             kprintf("[net] up (netd): mac %02x:%02x:%02x:%02x:%02x:%02x link=%d\n",
                     g_mac[0], g_mac[1], g_mac[2], g_mac[3], g_mac[4], g_mac[5], g_link);
+            tls_service_start(); /* QK 0.3：网通了才拉 tlsd，它开机就注册好服务 */
             return 1;
         }
         kprintf("[netc] netd 起来了但没答身份，退回内核自己的驱动\n");
@@ -966,6 +971,8 @@ int net_init(void) {
             g_nic = 2;
             g_link = 1;
             g_state = 1;
+            tcp_local_init();
+            tls_service_start(); /* b60：兜底驱动这条路也要拉 tlsd，否则 https 永远是空的 */
             kprintf("[net] up (rtl8139): mac %02x:%02x:%02x:%02x:%02x:%02x\n",
                     g_mac[0], g_mac[1], g_mac[2], g_mac[3], g_mac[4], g_mac[5]);
             return 1;
@@ -974,6 +981,8 @@ int net_init(void) {
         return 0;
     }
     g_nic = 1;
+    tcp_local_init();
+    tls_service_start();
     uint32_t bar0 = g_pci.bar[0];
     if (bar0 & 1u) {
         kprintf("[net] BAR0 is IO space, driver only speaks MMIO\n");
@@ -1082,6 +1091,8 @@ int net_init(void) {
     return 1;
 }
 
+int net_local_nic(void) { return g_nic == 1 || g_nic == 2; }
+
 int net_ready(void) { return g_state == 1; }
 
 /* b42：给 ring3 用的等待——DHCP 还没拿到租约时别急着解析域名，
@@ -1144,13 +1155,9 @@ void net_task(void) {
     } else {
         kprintf("[net] dns example.com failed\n");
     }
-    if (net_resolve("www.baidu.com", ip, 3000)) {
-        kprintf("[net] dns www.baidu.com = %u.%u.%u.%u\n", ip[0], ip[1], ip[2], ip[3]);
-    } else {
-        kprintf("[net] dns www.baidu.com failed\n");
-    }
     tcp_selftest();
-    tls_selftest();
+    /* QK 0.3：TLS 自检搬去 tlsd 的自证态（run tlsd self）。
+     * 内核这边不再持有 TLS 代码，也就不该再跑 TLS 自检。 */
     kprintf("[net] rx=%u tx=%u\n", (unsigned)g_rx_frames, (unsigned)g_tx_frames);
     kprintf("[net] ring: pushed=%u dropped=%u slept=%u woken=%u polls=%u irq=%u(line %d) at %llu ms\n",
             netring_pushed(), netring_dropped(), netring_slept(), netring_woken(),

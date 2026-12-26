@@ -152,6 +152,21 @@ uint64_t pmm_alloc_contig(uint64_t n) {
     return 0;
 }
 
+/* 归还一段连续物理页（b60）：dma_alloc 的对称操作。
+ * 只按页号清位，不校验原先是不是同一段——所以调用方必须原样交出 alloc 时那一段。 */
+void pmm_free_contig(uint64_t phys, uint64_t n) {
+    uint64_t start = phys / PAGE_SIZE;
+    if (n == 0 || start >= g_pages_total) {
+        return;
+    }
+    for (uint64_t k = 0; k < n && start + k < g_pages_total; k++) {
+        if (bit_test(start + k)) {
+            bit_clear(start + k);
+            g_pages_used--;
+        }
+    }
+}
+
 uint64_t pmm_free_pages(void) {
     return g_pages_total - g_pages_used;
 }

@@ -85,7 +85,7 @@ void kmain_main(void) {
      * 认不到整段安静跳过——没有网卡不该影响一台单机桌面。 */
     /* 第二十三批：TLS 的底座先自证——向量对不上，后面握手全是空谈 */
     kprintf("[boot] crypto\n");
-    crypto_selftest();
+    /* QK 0.3：密码学自检跟着 TLS 一起搬进 ring3（tlsd self 里跑） */
 
     /* b59：先把显卡拿下来。SVGA II 能接手就把画布换到 VRAM，
      * 接不了（QEMU 标准 VGA / 真机独显）就继续用开机那块帧缓冲。 */
@@ -110,7 +110,6 @@ void kmain_main(void) {
     cpu_sti();
 
     kprintf("[boot] scheduler online\n");
-    x509_time_selftest();
     sched_boot();
 
     sched_spawn("netd", net_task);

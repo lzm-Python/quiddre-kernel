@@ -46,6 +46,8 @@ long sys_dev_release(long idx);
 long sys_abi_info(void *buf, long max);
 long sys_fork(void);
 long sys_net_call(void *req);
+/* 第二刀：问 tlsd 服务取一页（TLS 在 ring3） */
+int tls_fetch(const char *url, char *out, int cap);
 long sys_fd_stats(void *buf, long max);
 long sys_slab_stats(void *buf, long max);
 long sys_mmio_map(unsigned long phys, long len);

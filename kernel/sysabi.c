@@ -61,7 +61,7 @@ static const char *const g_abi[ABI_MAX] = {
     /* 43 */ "readdir",
     /* 44 */ "blob",
     /* 45 */ "ahci",
-    /* 46 */ "https",
+    /* 46 */ "https(退役)",
     /* 47 */ "",
     /* 48 */ "",
     /* 49 */ "",
@@ -92,6 +92,7 @@ static const char *const g_abi[ABI_MAX] = {
     /* 74 */ "net_call",
     /* 75 */ "fd_stats",
     /* 76 */ "slab_stats",
+    /* 77 */ "dma_free",
 };
 
 int abi_count(void) { return ABI_MAX; }

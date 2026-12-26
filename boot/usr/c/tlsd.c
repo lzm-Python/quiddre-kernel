@@ -1,12 +1,13 @@
-/* tlsd.qe —— QK 0.3 第二刀：TLS 搬出内核，在 ring3 里跑一轮
+/* tlsd.qe —— QK 0.3 第二刀：TLS 在 ring3，做成常驻服务
  *
- * 这一版不做服务端、也不劫持浏览器，就干一件事：拿同一条 URL，
- * 先用"ring3 的 TLS"取一次，再用"内核的 46 号系统调用"取一次，
- * 然后比对字节、打印摘要。
+ * 两种形态：
+ *   run tlsd          服务态：注册 tls.req / tls.rep 两条管道，谁来请求就给谁取页。
+ *                     开机由内核直接拉起来（kernel/tlssvc.c），浏览器默认走它。
+ *   run tlsd self     自证态：同一条 URL，ring3 的 TLS 取一次、内核 46 号取一次，
+ *                     比正文。搬家的每一版都要跑这一遍。
  *
- * 两条路跑出来的页面必须一模一样，才允许下一步把浏览器切过来、
- * 把内核里的 tls.c / x509.c / crypto.c / https 系统调用删掉。
- * 现在两边都还在，双轨并存就是这个意思。
+ * 内核那边还留着 tls.c / x509.c / crypto.c 和 46 号系统调用做对照轨，
+ * 等浏览器在真机上连着跑几轮都稳，才轮到删它们。
  */
 
 #include <stdint.h>
@@ -112,7 +113,150 @@ static void first_lines(const char *tag, const char *s, int n) {
     p("\n");
 }
 
+/* ---------- 服务态 ---------- */
+
+#define TLS_REQ_OUT 24576
+
+static char g_rbuf[TLS_REQ_OUT];
+
+static unsigned g32(const unsigned char *b) {
+    return (unsigned)b[0] | ((unsigned)b[1] << 8) | ((unsigned)b[2] << 16) | ((unsigned)b[3] << 24);
+}
+
+static void w32(unsigned char *b, unsigned v) {
+    b[0] = (unsigned char)(v & 0xFF);
+    b[1] = (unsigned char)((v >> 8) & 0xFF);
+    b[2] = (unsigned char)((v >> 16) & 0xFF);
+    b[3] = (unsigned char)((v >> 24) & 0xFF);
+}
+
+/* 管道一次给的可能不满，凑够为止；凑不齐返回 -1 */
+static int rd_full(int fd, unsigned char *p, int n) {
+    int got = 0;
+    for (int t = 0; t < 2000 && got < n; t++) {
+        long r = sys_read(fd, p + got, (size_t)(n - got));
+        if (r > 0) {
+            got += (int)r;
+            t = 0;
+            continue;
+        }
+        sys_sleep(2);
+    }
+    return got == n ? 0 : -1;
+}
+
+static void wr_all(int fd, const unsigned char *p, int n) {
+    int done = 0;
+    while (done < n) {
+        long w = sys_write(fd, p + done, (size_t)(n - done > 1000 ? 1000 : n - done));
+        if (w <= 0) {
+            sys_sleep(2);
+            continue;
+        }
+        done += (int)w;
+    }
+}
+
+static int svc_serve(void) {
+    int rq[2], rp[2];
+    if (sys_pipe(rq) != 0 || sys_pipe(rp) != 0) {
+        p("[tlsd] 建管道失败，服务起不来\n");
+        return 1;
+    }
+    if (sys_register("tls.req", rq[1]) != 0 || sys_register("tls.rep", rp[0]) != 0) {
+        p("[tlsd] 注册服务名失败\n");
+        return 1;
+    }
+    p("[tlsd] 服务态就绪：tls.req / tls.rep\n");
+
+    int served = 0;
+    for (;;) {
+        unsigned char hdr[4];
+        if (rd_full(rq[0], hdr, 4) != 0) {
+            /* 没有请求就睡一会儿，别空转烧 CPU */
+            sys_sleep(8);
+            continue;
+        }
+        unsigned n = g32(hdr);
+        if (n == 0 || n > 200) {
+            continue;
+        }
+        if (rd_full(rq[0], (unsigned char *)g_rbuf, (int)n) != 0) {
+            continue;
+        }
+        g_rbuf[n] = 0;
+
+        /* 拆 URL：https://host/path */
+        const char *u = g_rbuf;
+        if (u[0] == 'h' && u[1] == 't' && u[2] == 't' && u[3] == 'p' && u[4] == 's' && u[5] == ':' &&
+            u[6] == '/' && u[7] == '/') {
+            u += 8;
+        } else {
+            unsigned char rh[8];
+            w32(rh, (unsigned)0xFFFFFFFFu); /* -1 */
+            w32(rh + 4, 0);
+            wr_all(rp[1], rh, 8);
+            continue;
+        }
+        char host[160];
+        char path[256];
+        int hn = 0, pn = 0;
+        while (u[hn] && u[hn] != '/' && hn < (int)sizeof(host) - 1) {
+            host[hn] = u[hn];
+            hn++;
+        }
+        host[hn] = 0;
+        if (u[hn] == '/') {
+            while (u[hn + pn] && pn < (int)sizeof(path) - 1) {
+                path[pn] = u[hn + pn];
+                pn++;
+            }
+        } else {
+            path[pn++] = '/';
+        }
+        path[pn] = 0;
+        if (!hn) {
+            unsigned char rh[8];
+            w32(rh, (unsigned)0xFFFFFFFFu);
+            w32(rh + 4, 0);
+            wr_all(rp[1], rh, 8);
+            continue;
+        }
+
+        int got = tls_https_get(host, path, g_rbuf, TLS_REQ_OUT - 1);
+        unsigned char rh[8];
+        if (got > 0) {
+            w32(rh, 0);
+            w32(rh + 4, (unsigned)got);
+            wr_all(rp[1], rh, 8);
+            wr_all(rp[1], (unsigned char *)g_rbuf, got);
+            served++;
+            kprintf("[tlsd] 服务第 %d 次：%s 取回 %d 字节\n", served, host, got);
+        } else {
+            w32(rh, (unsigned)(0xFFFFFFFEu)); /* -2 握手/取页失败 */
+            w32(rh + 4, 0);
+            wr_all(rp[1], rh, 8);
+            kprintf("[tlsd] 取页失败 host=%s rc=%d\n", host, got);
+        }
+    }
+}
+
+/* ---------- 自证态 ---------- */
+
 int main(void) {
+    char args[128];
+    args[0] = 0;
+    sys_args(args, (int)sizeof(args));
+    int self = 0;
+    for (int i = 0; args[i]; i++) {
+        if (args[i] == 's' && args[i + 1] == 'e' && args[i + 2] == 'l' && args[i + 3] == 'f') {
+            self = 1;
+            break;
+        }
+    }
+    if (!self) {
+        return svc_serve();
+    }
     const char *host = "example.com";
     const char *path = "/";
     const char *url = "https://example.com/";
@@ -149,13 +293,15 @@ int main(void) {
         p(" 字节\n");
         digest("[tlsd] 内核 正文 sha256 头 8 字节 ", g_page2, n2);
         first_lines("[tlsd] 内核 首行 ", g_page2, n2);
+    } else if (n2 == -38) {
+        p("[tlsd] 内核那一路已退役（46 号回 -38），对照轨收工\n");
     } else {
         p("[tlsd] 内核 TLS 失败 rc=");
         pdec(n2);
         p("\n");
     }
 
-    /* 三、比对：同一份正文才算搬家成功 */
+    /* 三、比对：同一份正文才算搬家成功（内核轨退役后这一段自动跳过） */
     if (n1 > 0 && n2 > 0) {
         if (n1 != n2) {
             p("[tlsd] 两份长度不一样（");
