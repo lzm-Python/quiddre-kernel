@@ -38,8 +38,11 @@ static void dump_mm(const char *tag) {
     sys_write(1, g_buf, (size_t)n);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     printf("[mtest] 开始：mm 区间表 + 用户指针统一校验\n");
+    /* b129：普通 run 起来的程序也走同一份 argc/argv，顺手验一下形状 */
+    printf("[mtest] 入口：argc=%d argv[0]=「%s」\n", argc,
+           argc > 0 && argv[0] ? argv[0] : "(空)");
 
     dump_mm("装载后的区间表");
 

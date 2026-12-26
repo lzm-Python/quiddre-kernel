@@ -1842,7 +1842,7 @@ static void cmd_run(const char *rest) {
         term_out("读不到这个镜像", term_cols() * FONT_W);
         return;
     }
-    long t = sys_spawn_image(g_img, (unsigned)total, args);
+    long t = sys_spawn_image2(g_img, (unsigned)total, args, nm);
     if (t < 0) {
         term_out("内核拒绝加载", term_cols() * FONT_W);
         g_cur_force = CUR_NO;
@@ -2045,7 +2045,7 @@ static long app_launch(int slot, const char *imgname, const char *title) {
         raise_win(slot);
         return -1;
     }
-    long t = sys_spawn_image(g_img, (unsigned)total, svc);
+    long t = sys_spawn_image2(g_img, (unsigned)total, svc, svc);
     w->tid = (int)t;
 
     /* b44：应用起来之后会把自己的输入管道注册成 "<svc>.in"，这边连上去拿写端。

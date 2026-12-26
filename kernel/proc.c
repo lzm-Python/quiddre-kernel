@@ -163,33 +163,6 @@ static int ustr_len(const char *s) {
 /* 在新栈顶摆一份 System V 形状的现场：argc / argv[] / envp[]。
  * crt0 现在只 call main，还不会读它；布局先按标准摆好，回头把 crt0
  * 换成从 rsp 取 argc 就能直接用，用户程序那边一行都不用改。 */
-static uint64_t exec_make_stack(uint64_t pml4, uint64_t stack_top, const char *name,
-                                const char *args) {
-    const char *arg = args ? args : "";
-    int nlen = ustr_len(name) + 1;
-    int alen = ustr_len(arg) ? ustr_len(arg) + 1 : 0;
-    uint64_t top = stack_top & ~0xFULL;
-    uint64_t a_ptr = top - (uint64_t)alen;
-    uint64_t n_ptr = a_ptr - (uint64_t)nlen;
-    uint64_t arr = (n_ptr - 8ull * 5) & ~0xFULL;
-    uint64_t q[5];
-    q[0] = alen ? 2 : 1;             /* argc */
-    q[1] = n_ptr;                    /* argv[0] = 程序名 */
-    q[2] = alen ? a_ptr : 0;         /* argv[1] = 那一行参数 */
-    q[3] = 0;                        /* argv 结束 */
-    q[4] = 0;                        /* envp 结束（这一版还没有环境变量） */
-    if (vmm_copy_to_user(pml4, n_ptr, name, (uint32_t)nlen) < 0) {
-        return 0;
-    }
-    if (alen && vmm_copy_to_user(pml4, a_ptr, arg, (uint32_t)alen) < 0) {
-        return 0;
-    }
-    if (vmm_copy_to_user(pml4, arr, q, sizeof(q)) < 0) {
-        return 0;
-    }
-    return arr;
-}
-
 /* exec(path, args)：不新建任务，原地把这号的地址空间整个换掉。
  * 句柄表、uid、父任务、优先级都不动——父进程那边看到的是同一个 pid。
  * 失败时一根手指都不动，老地址空间照旧跑；成功时返回的已经不是原来那条栈了。 */
@@ -217,7 +190,7 @@ int proc_exec(struct regs *r) {
     if (elf_build_space(b->name, b->start, len, &pml4, &entry, &stack) < 0) {
         return -4;
     }
-    uint64_t sp = exec_make_stack(pml4, stack, b->name, args);
+    uint64_t sp = user_argv_stack(pml4, stack, b->name, args);
     if (!sp) {
         vmm_destroy_space(pml4);
         return -5;
@@ -694,7 +667,13 @@ void syscall_dispatch(struct regs *r) {
             r->rax = (uint64_t)(int64_t)-14;
             return;
         }
-        int t = elf_run_image("image", img, len);
+        /* b129：第四个参数（rcx）是程序名，给了就用它当任务名和 argv[0] */
+        char pname[40];
+        pname[0] = 0;
+        if (r->r10) {
+            user_str(r->r10, pname, sizeof(pname));
+        }
+        int t = elf_run_image_named(pname[0] ? pname : "image", img, len);
         kfree(img);
         if (t >= 0) {
             sched_set_args(t, args);

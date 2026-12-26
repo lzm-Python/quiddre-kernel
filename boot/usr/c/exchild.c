@@ -6,10 +6,14 @@
 
 #include "libc.h"
 
-int main(void) {
+int main(int argc, char **argv) {
     char args[64];
     args[0] = 0;
     sys_args(args, (long)sizeof(args));
     printf("[exchild] 我被 exec 换进来了，args=「%s」\n", args);
+    /* b129：crt0 从栈上读 argc/argv，这里顺手把形状打出来 */
+    printf("[exchild] argc=%d argv[0]=「%s」 argv[1]=「%s」\n", argc,
+           argc > 0 && argv[0] ? argv[0] : "(空)",
+           argc > 1 && argv[1] ? argv[1] : "(空)");
     return 42;
 }

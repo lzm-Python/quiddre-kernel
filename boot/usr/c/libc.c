@@ -84,6 +84,9 @@ long sys_edid_info(void *info) { return sc6(59, (long)info, 0, 0); }
 long sys_modes_info(void *out, int max) { return sc6(60, (long)out, max, 0); }
 long sys_readdir(char *buf, int max) { return sc6(43, (long)buf, (long)max, 0); }
 long sys_spawn_image(const void *img, unsigned len, const char *args) { return sc6(23, (long)img, len, (long)args); }
+long sys_spawn_image2(const void *img, unsigned len, const char *args, const char *name) {
+    return sc4(23, (long)img, (long)len, (long)args, (long)name); /* 第 4 个参数走 r10 */
+}
 long sys_blob(const char *name, void *buf, unsigned max) { return sc6(44, (long)name, (long)buf, (long)max); }
 long sys_wait(int tid, int *code) { return sc6(24, tid, (long)code, 0); }
 long sys_wait_nb(int tid, int *code) { return sc6(24, tid, (long)code, 1); } /* 没有就立刻回 -11 */

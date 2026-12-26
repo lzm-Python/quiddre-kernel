@@ -146,6 +146,47 @@ int elf_build_space(const char *name, const uint8_t *blob, uint64_t size,
     return 0;
 }
 
+/* 内核这边没有 libc，自己数长度（proc.c 里那个是 static，别的文件看不见） */
+static int ustr_len(const char *s) {
+    int n = 0;
+    while (s && s[n]) {
+        n++;
+    }
+    return n;
+}
+
+/* 在用户栈顶摆一份 System V 形状的参数块：
+ *   [argc][argv[0] 程序名][argv[1] 参数行][NULL][envp NULL]
+ * 字符串放在栈顶往下，返回的是数组起点（也就是新程序的 rsp）。
+ * crt0 就是照着这个形状读 argc/argv 的，所以 exec 和普通装载必须用同一份，
+ * 否则同一个程序经 exec 起来和经 run 起来看到的 argc 会不一样。
+ * 名字和参数都按 C 字符串拷进去，长度由调用方保证。 */
+uint64_t user_argv_stack(uint64_t pml4, uint64_t stack_top, const char *name, const char *args) {
+    const char *arg = args ? args : "";
+    int nlen = ustr_len(name) + 1;
+    int alen = ustr_len(arg) ? ustr_len(arg) + 1 : 0;
+    uint64_t top = stack_top & ~0xFULL;
+    uint64_t a_ptr = top - (uint64_t)alen;
+    uint64_t n_ptr = a_ptr - (uint64_t)nlen;
+    uint64_t arr = (n_ptr - 8ull * 5) & ~0xFULL;
+    uint64_t q[5];
+    q[0] = alen ? 2 : 1;                 /* argc */
+    q[1] = n_ptr;                        /* argv[0] = 程序名 */
+    q[2] = alen ? a_ptr : 0;             /* argv[1] = 那一行参数 */
+    q[3] = 0;                            /* argv 结束 */
+    q[4] = 0;                            /* envp 结束（这一版还没有环境变量） */
+    if (vmm_copy_to_user(pml4, n_ptr, name, (uint32_t)nlen) < 0) {
+        return 0;
+    }
+    if (alen && vmm_copy_to_user(pml4, a_ptr, arg, (uint32_t)alen) < 0) {
+        return 0;
+    }
+    if (vmm_copy_to_user(pml4, arr, q, sizeof(q)) < 0) {
+        return 0;
+    }
+    return arr;
+}
+
 /* 从一块已经在内存里的镜像装载并挂成一个任务：给内嵌的 fsd.qe 和普通程序共用 */
 int elf_load_blob_hold(const char *name, const uint8_t *blob, uint64_t size,
                        uint64_t *pml4_out, int hold) {
@@ -161,7 +202,20 @@ int elf_load_blob_hold(const char *name, const uint8_t *blob, uint64_t size,
     if (k > 3) {
         task[k - 3] = 0;
     }
-    int t = sched_spawn_user_hold(task, entry, stack_top, pml4, hold);
+    /* 普通装载也摆一份参数块：crt0 一律从栈上读 argc/argv，
+     * 这样 run 起来的程序和 exec 起来的程序看到的是同一种入口。 */
+    char argv_name[16];
+    for (k = 0; k < 15 && name[k]; k++) {
+        argv_name[k] = name[k];
+    }
+    argv_name[k] = 0;
+    uint64_t sp = user_argv_stack(pml4, stack_top, argv_name, "");
+    if (!sp) {
+        kprintf("[elf] cannot lay argv for %s\n", name);
+        vmm_destroy_space(pml4);
+        return -1;
+    }
+    int t = sched_spawn_user_hold(task, entry, sp, pml4, hold);
     if (t < 0) {
         kprintf("[elf] no free task slot\n");
         vmm_destroy_space(pml4);
@@ -190,8 +244,13 @@ int elf_run(const char *name) {
     return elf_load_blob(b->name, b->start, len, 0);
 }
 
-/* 从一块调用者给的镜像装（sys_spawn_image 用，镜像是从 fsd 读出来的字节） */
+/* 从一块调用者给的镜像装（sys_spawn_image 用，镜像是从 fsd 读出来的字节）。
+ * name 是调用方给的真名字：任务名和 argv[0] 都按它来，别再一律叫 image。 */
+int elf_run_image_named(const char *name, const uint8_t *img, uint64_t len) {
+    return elf_load_blob(name && name[0] ? name : "image", img, len, 0);
+}
+
 int elf_run_image(const char *name, const uint8_t *img, uint64_t len) {
-    return elf_load_blob(name, img, len, 0);
+    return elf_run_image_named(name, img, len);
 }
 

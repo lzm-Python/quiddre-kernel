@@ -58,6 +58,7 @@ long sys_mmio_map(unsigned long phys, long len);
 void *sys_dma_alloc(int pages, unsigned long *phys);
 long sys_readdir(char *buf, int max);
 long sys_spawn_image(const void *img, unsigned len, const char *args);
+long sys_spawn_image2(const void *img, unsigned len, const char *args, const char *name);
 long sys_blob(const char *name, void *buf, unsigned max);
 long sys_wait(int tid, int *code);
 long sys_wait_nb(int tid, int *code);
