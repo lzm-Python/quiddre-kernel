@@ -174,19 +174,32 @@ static int svc_serve(void) {
      * 自检撤掉之后退化路径就彻底哑了）。所以服务一起来，自己先取一次页。 */
     {
         static char zh[96];
-        int zn = tls_https_get("example.com", "/", zh, (int)sizeof(zh) - 1);
-        if (zn > 0) {
-            zh[zn] = 0;
-            char line[24];
-            int ln = 0;
-            while (ln < 20 && zh[ln] && zh[ln] != '\n' && zh[ln] != '\r') {
-                line[ln] = zh[ln];
-                ln++;
+        int zn = -1;
+        unsigned long t0 = 0, dt = 0;
+        /* b62：一次不成就退避再试。开机那几秒 DNS/ARP 都可能还没热，
+         * 一次就判死会把「暂时没准备好」写成「这条路不通」。 */
+        for (int attempt = 1; attempt <= 3; attempt++) {
+            t0 = sys_uptime();
+            zn = tls_https_get("example.com", "/", zh, (int)sizeof(zh) - 1);
+            dt = sys_uptime() - t0;
+            if (zn > 0) {
+                zh[zn] = 0;
+                char line[24];
+                int ln = 0;
+                while (ln < 20 && zh[ln] && zh[ln] != '\n' && zh[ln] != '\r') {
+                    line[ln] = zh[ln];
+                    ln++;
+                }
+                line[ln] = 0;
+                kprintf("[tlsd] 开机自证（第 %d 次）：example.com 取回 %d 字节，%lu ms，首行「%s」\n",
+                        attempt, zn, dt, line);
+                break;
             }
-            line[ln] = 0;
-            kprintf("[tlsd] 开机自证：example.com 取回 %d 字节，首行「%s」\n", zn, line);
-        } else {
-            kprintf("[tlsd] 开机自证失败 rc=%d（服务照常开着，等客户端来问）\n", zn);
+            kprintf("[tlsd] 开机自证第 %d 次失败 rc=%d，%lu ms，退避 1 s 再试\n", attempt, zn, dt);
+            sys_sleep(1000);
+        }
+        if (zn <= 0) {
+            kprintf("[tlsd] 开机自证三次都没成（服务照常开着，等客户端来问）\n");
         }
     }
 

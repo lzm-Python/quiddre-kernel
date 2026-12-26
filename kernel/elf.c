@@ -161,27 +161,74 @@ static int ustr_len(const char *s) {
  * crt0 就是照着这个形状读 argc/argv 的，所以 exec 和普通装载必须用同一份，
  * 否则同一个程序经 exec 起来和经 run 起来看到的 argc 会不一样。
  * 名字和参数都按 C 字符串拷进去，长度由调用方保证。 */
-uint64_t user_argv_stack(uint64_t pml4, uint64_t stack_top, const char *name, const char *args) {
+/* 开机就定的那份环境变量。现在只有内核给的静态几项，
+ * 以后谁要 setenv 就把它搬成每任务一份，函数形状不用再动。 */
+static const char *const k_env_default[] = {
+    "QK_VERSION=0.3",
+    "QK_OS=Quiddre VEK",
+    "HOME=/",
+    "PATH=/bin",
+    "TERM=qk-console",
+    "USER=root",
+    0
+};
+
+/* 在用户栈顶摆一份 System V 形状的参数块：
+ *   [argc][argv[0] 程序名][argv[1] 参数行][NULL][envp[0]..[n-1]][NULL]
+ * 字符串放在栈顶往下，返回数组起点（新程序的 rsp）。
+ * exec 和普通装载必须共用这一份，否则同一个程序两条入口看到的东西不一样。 */
+uint64_t user_argv_stack(uint64_t pml4, uint64_t stack_top, const char *name,
+                         const char *args, const char *const *env) {
     const char *arg = args ? args : "";
     int nlen = ustr_len(name) + 1;
     int alen = ustr_len(arg) ? ustr_len(arg) + 1 : 0;
+    if (!env) {
+        env = k_env_default;
+    }
+    int en = 0;
+    while (env[en] && en < 24) {
+        en++;
+    }
     uint64_t top = stack_top & ~0xFULL;
-    uint64_t a_ptr = top - (uint64_t)alen;
-    uint64_t n_ptr = a_ptr - (uint64_t)nlen;
-    uint64_t arr = (n_ptr - 8ull * 5) & ~0xFULL;
-    uint64_t q[5];
-    q[0] = alen ? 2 : 1;                 /* argc */
-    q[1] = n_ptr;                        /* argv[0] = 程序名 */
-    q[2] = alen ? a_ptr : 0;             /* argv[1] = 那一行参数 */
-    q[3] = 0;                            /* argv 结束 */
-    q[4] = 0;                            /* envp 结束（这一版还没有环境变量） */
+    uint64_t eptr[24];
+    uint64_t p = top;
+    for (int i = en - 1; i >= 0; i--) {
+        int len = ustr_len(env[i]) + 1;
+        p -= (uint64_t)len;
+        eptr[i] = p;
+        if (vmm_copy_to_user(pml4, p, env[i], (uint32_t)len) < 0) {
+            return 0;
+        }
+    }
+    uint64_t a_ptr = 0;
+    if (alen) {
+        p -= (uint64_t)alen;
+        a_ptr = p;
+        if (vmm_copy_to_user(pml4, a_ptr, arg, (uint32_t)alen) < 0) {
+            return 0;
+        }
+    }
+    p -= (uint64_t)nlen;
+    uint64_t n_ptr = p;
     if (vmm_copy_to_user(pml4, n_ptr, name, (uint32_t)nlen) < 0) {
         return 0;
     }
-    if (alen && vmm_copy_to_user(pml4, a_ptr, arg, (uint32_t)alen) < 0) {
-        return 0;
+    int argc = alen ? 2 : 1;
+    int slots = 1 + argc + 1 + en + 1;         /* argc / argv / NULL / envp / NULL */
+    uint64_t arr = (p - 8ull * (uint64_t)slots) & ~0xFULL;
+    uint64_t q[64];
+    int k = 0;
+    q[k++] = (uint64_t)argc;
+    q[k++] = n_ptr;
+    if (alen) {
+        q[k++] = a_ptr;
     }
-    if (vmm_copy_to_user(pml4, arr, q, sizeof(q)) < 0) {
+    q[k++] = 0;
+    for (int i = 0; i < en; i++) {
+        q[k++] = eptr[i];
+    }
+    q[k++] = 0;
+    if (vmm_copy_to_user(pml4, arr, q, (uint32_t)(k * 8)) < 0) {
         return 0;
     }
     return arr;
@@ -209,7 +256,7 @@ int elf_load_blob_hold(const char *name, const uint8_t *blob, uint64_t size,
         argv_name[k] = name[k];
     }
     argv_name[k] = 0;
-    uint64_t sp = user_argv_stack(pml4, stack_top, argv_name, "");
+    uint64_t sp = user_argv_stack(pml4, stack_top, argv_name, "", 0);
     if (!sp) {
         kprintf("[elf] cannot lay argv for %s\n", name);
         vmm_destroy_space(pml4);

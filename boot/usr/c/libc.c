@@ -88,6 +88,32 @@ long sys_spawn_image2(const void *img, unsigned len, const char *args, const cha
     return sc4(23, (long)img, (long)len, (long)args, (long)name); /* 第 4 个参数走 r10 */
 }
 long sys_blob(const char *name, void *buf, unsigned max) { return sc6(44, (long)name, (long)buf, (long)max); }
+/* 环境变量：crt0 一进 _start 就把内核摆好的 envp 交给这里记着，
+ * getenv 直接在这张表里按 "名字=" 找。这一版只读，不提供 setenv。 */
+char **__qk_envp = 0;
+
+void __libc_envp(char **envp) { __qk_envp = envp; }
+
+char *getenv(const char *name) {
+    if (!name || !__qk_envp) {
+        return 0;
+    }
+    int n = 0;
+    while (name[n]) {
+        n++;
+    }
+    for (char **e = __qk_envp; *e; e++) {
+        int k = 0;
+        while (k < n && (*e)[k] == name[k]) {
+            k++;
+        }
+        if (k == n && (*e)[k] == '=') {
+            return *e + n + 1;
+        }
+    }
+    return 0;
+}
+
 long sys_wait(int tid, int *code) { return sc6(24, tid, (long)code, 0); }
 long sys_wait_nb(int tid, int *code) { return sc6(24, tid, (long)code, 1); } /* 没有就立刻回 -11 */
 long sys_setprio(int tid, int prio) { return sc6(25, tid, prio, 0); } /* tid<=0 表示自己 */

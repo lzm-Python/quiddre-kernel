@@ -41,6 +41,17 @@ int main(void) {
     printf("[extest] 收尸：任务 %d 退出码 %d\n", ctid, (int)(code & 0xFF));
     if ((code & 0xFF) == 42) {
         printf("[extest] 通过：exec 原地换壳，任务号和 fd 表都没换，退出码来自新程序\n");
+
+    /* b130：wait 只认直接子进程。给一个不是自己孩子的号（桌面那个 7 号），
+     * 必须立刻回 -10 ECHILD，不能傻等。 */
+    int dummy = 0;
+    long bad = sys_wait(7, &dummy);
+    printf("[extest] 等一个不是自己孩子的号：返回 %d（应该是 -10）\n", (int)bad);
+    if ((int)bad != -10) {
+        printf("[extest] 不对：ECHILD 口径没生效\n");
+        return 1;
+    }
+    printf("[extest] 全过：换壳、收尸、父进程口径都对\n");
         return 0;
     }
     printf("[extest] 不对：拿到退出码 %d，说明壳没换成\n", (int)(code & 0xFF));

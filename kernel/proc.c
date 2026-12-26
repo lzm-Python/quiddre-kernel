@@ -190,7 +190,7 @@ int proc_exec(struct regs *r) {
     if (elf_build_space(b->name, b->start, len, &pml4, &entry, &stack) < 0) {
         return -4;
     }
-    uint64_t sp = user_argv_stack(pml4, stack, b->name, args);
+    uint64_t sp = user_argv_stack(pml4, stack, b->name, args, 0);
     if (!sp) {
         vmm_destroy_space(pml4);
         return -5;
@@ -715,8 +715,10 @@ void syscall_dispatch(struct regs *r) {
          * 一样把返回地址退回 int 0x80：醒来重新扫一遍死任务表，而不是返回
          * -11 让用户自己轮询。少了这一句，挂起后恢复的那一帧里 rax 还是
          * 系统调用号（24），用户会把 24 当成任务号——以前就是这么错的。 */
-        if (want >= 0 && sched_parent(want) != me && sched_state(want) != 4) {
-            r->rax = (uint64_t)(int64_t)-10; /* ECHILD：不是我的孩子，别干等 */
+        /* 只认直接子进程：给一个不是自己孩子的号，不管死的活的都直接
+         * 回 -10 ECHILD。以前只看表里有没有死透的，活着的非子进程会一直干等。 */
+        if (want >= 0 && sched_parent(want) != me) {
+            r->rax = (uint64_t)(int64_t)-10;
             return;
         }
         r->rip -= 2;

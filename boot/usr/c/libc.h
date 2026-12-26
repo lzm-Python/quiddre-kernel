@@ -60,6 +60,11 @@ long sys_readdir(char *buf, int max);
 long sys_spawn_image(const void *img, unsigned len, const char *args);
 long sys_spawn_image2(const void *img, unsigned len, const char *args, const char *name);
 long sys_blob(const char *name, void *buf, unsigned max);
+/* 环境变量：由 crt0 从栈上的 envp 交过来 */
+extern char **__qk_envp;
+void __libc_envp(char **envp);
+char *getenv(const char *name);
+
 long sys_wait(int tid, int *code);
 long sys_wait_nb(int tid, int *code);
 long sys_setprio(int tid, int prio);

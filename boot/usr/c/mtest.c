@@ -38,11 +38,25 @@ static void dump_mm(const char *tag) {
     sys_write(1, g_buf, (size_t)n);
 }
 
-int main(int argc, char **argv) {
+int main(int argc, char **argv, char **envp) {
     printf("[mtest] 开始：mm 区间表 + 用户指针统一校验\n");
     /* b129：普通 run 起来的程序也走同一份 argc/argv，顺手验一下形状 */
     printf("[mtest] 入口：argc=%d argv[0]=「%s」\n", argc,
            argc > 0 && argv[0] ? argv[0] : "(空)");
+    /* b130：envp 也得真的填上，getenv 要能在里面按名字找 */
+    int ec = 0;
+    if (envp) {
+        while (envp[ec]) {
+            ec++;
+        }
+    }
+    printf("[mtest] envp 里 %d 项：QK_VERSION=%s TERM=%s\n", ec,
+           getenv("QK_VERSION") ? getenv("QK_VERSION") : "(空)",
+           getenv("TERM") ? getenv("TERM") : "(空)");
+    if (ec < 1 || !getenv("QK_VERSION")) {
+        printf("[mtest] 不对：环境变量没传到用户态\n");
+        return 1;
+    }
 
     dump_mm("装载后的区间表");
 
