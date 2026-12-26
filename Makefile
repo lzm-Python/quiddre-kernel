@@ -30,7 +30,7 @@ UCFLAGS := --target=x86_64-elf -std=gnu11 -ffreestanding \
            -Wall -Wextra -O2 -nostdlib -Iboot/usr/c -Iinclude
 UCDIR    := build/uc
 UC_OBJS  := $(UCDIR)/crt0.o $(UCDIR)/libc.o
-UC_PROGS := fsw ipc ipc-child kbtest block kbdsvc kbcli moused mousecli fsd paint hi wm fut thr kshell dsk demo qbrowser netd drvprobe cowtest
+UC_PROGS := fsw ipc ipc-child kbtest block kbdsvc kbcli moused mousecli fsd paint hi wm fut thr kshell dsk demo qbrowser netd drvprobe cowtest tlsd fdtest
 # b115：程序必须跟着头文件一起重编。之前只盯 .c，改了字库/接口的头文件后
 # 老二进制一直留在包里，历史调试打印就是这么混进真机镜像的。
 UC_HDRS  := $(wildcard boot/usr/c/*.h)
@@ -58,6 +58,19 @@ $(UCDIR)/%.o: boot/usr/c/%.c boot/usr/c/libc.h $(UC_HDRS)
 $(UCDIR)/qktcp.o: kernel/qktcp.c include/qktcp.h
 	@mkdir -p $(UCDIR)
 	$(CC) $(UCFLAGS) -c -o $@ $<
+
+# QK 0.3 第二刀：TLS 源码（kernel/crypto.c、pk.c、x509.c、tls.c）按用户口径再编一份
+$(UCDIR)/ktls.o: boot/usr/c/ktls.c boot/usr/c/port/k.h $(wildcard kernel/crypto.c kernel/pk.c kernel/x509.c kernel/tls.c) $(UC_HDRS)
+	@mkdir -p $(UCDIR)
+	$(CC) $(UCFLAGS) -c -o $@ $<
+
+$(UCDIR)/ktlshim.o: boot/usr/c/ktlshim.c $(UC_HDRS) include/qknet.h
+	@mkdir -p $(UCDIR)
+	$(CC) $(UCFLAGS) -c -o $@ $<
+
+$(UCDIR)/tlsd.qe: $(UCDIR)/tlsd.o $(UCDIR)/ktls.o $(UCDIR)/ktlshim.o $(UC_OBJS) boot/usr/usr.ld
+	$(LD) -T boot/usr/usr.ld -nostdlib -static -z max-page-size=0x1000 -m elf_x86_64 \
+		-o $@ $(UC_OBJS) $(UCDIR)/tlsd.o $(UCDIR)/ktls.o $(UCDIR)/ktlshim.o
 
 $(UCDIR)/netd.qe: $(UCDIR)/netd.o $(UCDIR)/qktcp.o $(UC_OBJS) boot/usr/usr.ld
 	$(LD) -T boot/usr/usr.ld -nostdlib -static -z max-page-size=0x1000 -m elf_x86_64 \

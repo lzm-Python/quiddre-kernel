@@ -103,7 +103,7 @@ static void *kmalloc_locked(size_t size) {
     }
 }
 
-void *kmalloc(size_t size) {
+void *heap_alloc(size_t size) {
     uint64_t fl = spin_lock_irq(&g_heap_lock);
     void *r = kmalloc_locked(size);
     spin_unlock_irq(&g_heap_lock, fl);
@@ -123,7 +123,7 @@ void *kcalloc(size_t n, size_t size) {
     return p;
 }
 
-void kfree(void *ptr) {
+void heap_free(void *ptr) {
     if (!ptr) {
         return;
     }
@@ -162,3 +162,26 @@ void heap_init(void) {
 
 uint64_t heap_used(void)   { return g_used; }
 uint64_t heap_mapped(void) { return g_mapped; }
+
+/* QK 0.3：小于等于 2 KiB 的分配走 slab（尺寸类切槽、O(1) 取用、空板还页），
+ * 大块仍旧走上面这套首次适配的堆。kfree 先问 slab 这块地址归不归它管。 */
+void *kmalloc(size_t size) {
+    if (size && size <= 2048) {
+        void *p = slab_alloc(size);
+        if (p) {
+            return p;
+        }
+    }
+    return heap_alloc(size);
+}
+
+void kfree(void *ptr) {
+    if (!ptr) {
+        return;
+    }
+    if (slab_owns(ptr)) {
+        slab_free(ptr);
+        return;
+    }
+    heap_free(ptr);
+}

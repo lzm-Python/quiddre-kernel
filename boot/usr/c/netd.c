@@ -16,6 +16,7 @@
 #include "qknet.h"
 #include "qknetring.h"
 #include "qktcp.h"
+extern int qktcp_trace;
 
 /* ---------- 寄存器 ---------- */
 #define R_CTRL    0x0000
@@ -85,7 +86,6 @@ struct pci_dev_u {
 static unsigned char *g_mmio;
 static unsigned char g_mac[6];
 static int g_link;
-static int g_dbg;
 static struct rx_desc *g_rxd;
 static struct tx_desc *g_txd;
 static unsigned char *g_rxbuf;
@@ -944,6 +944,7 @@ static void tcp_start(void) {
     ops.wait_ms = tcp_wait;
     ops.log = tcp_log;
     qktcp_init(&ops);
+    qktcp_trace = 0;   /* 要排障时改成 1：TCP 每进一段、每次 recv 都打一行 */
 }
 
 /* ---------- 收包分发 ---------- */
@@ -1225,16 +1226,6 @@ int main(void) {
                 int conn = (int)body[0];
                 int n = qktcp_send(conn, body + 4, (int)q.len - 4);
                 rep.status = (n == (int)q.len - 4) ? 0 : -1;
-                if (g_dbg < 30) {
-                    g_dbg++;
-                    put("[tcpd] send conn=");
-                    put_dec(conn);
-                    put(" len=");
-                    put_dec((unsigned)(q.len - 4));
-                    put(" rc=");
-                    put_dec((unsigned)n);
-                    put("\n");
-                }
             }
         } else if (q.op == QK_NET_TCP_RECV) {
             /* 体入 {conn[4], timeout_ms[4]} → 体出数据 */
@@ -1246,16 +1237,6 @@ int main(void) {
                 int conn = (int)body[0];
                 unsigned int to = rd32(body + 4);
                 int n = qktcp_recv(conn, tbuf, QK_TCP_SEG_MAX, (int)to);
-                if (g_dbg < 30) {
-                    g_dbg++;
-                    put("[tcpd] recv conn=");
-                    put_dec(conn);
-                    put(" to=");
-                    put_dec(to);
-                    put(" rc=");
-                    put_dec((unsigned)n);
-                    put("\n");
-                }
                 if (n == QK_TCP_TIMEOUT) {
                     rep.status = -9;
                 } else if (n < 0) {

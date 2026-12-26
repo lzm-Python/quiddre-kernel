@@ -65,6 +65,7 @@ void kmain_main(void) {
     kprintf("[boot] own page tables, switching cr3\n");
     vmm_init();
     heap_init();
+    slab_init(); /* QK 0.3：小对象分配器，堆就位后再挂 */
     kprintf("[boot] heap at %p, %lu KiB\n",
             (void *)VMM_HEAP_BASE, (unsigned long)(heap_mapped() / 1024));
     apic_init(); /* 拿不到 MADT 就自己退回 8259 */
@@ -102,6 +103,7 @@ void kmain_main(void) {
 
     /* b51：网络初始化挪到调度器起来之后——netd.qe 是个 ring3 进程，
      * 调度器还没跑的时候把它拉起来，它连第一行日志都发不出去。 */
+    slab_selftest();
     abi_boot_report();
 
     kprintf("[boot] interrupts on\n");

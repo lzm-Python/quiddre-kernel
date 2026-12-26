@@ -313,6 +313,7 @@ int kfile_nonblock(int fd);
 struct pipe *kfile_pipe(int fd);
 void kfile_close_all(int tid);
 int kfile_inherit_all(int from_tid, int to_tid);
+int kfile_obj_stats(int *objs_used, int *refs_total);
 int kfile_send(int pipe_fd, int fd);
 int kfile_recv(int pipe_fd);
 int kfile_inherit(int fd, int to_tid);
@@ -341,6 +342,15 @@ uint32_t qfs_total_sectors(void);
 
 /* heap.c */
 void heap_init(void);
+void *heap_alloc(size_t size);
+void heap_free(void *ptr);
+/* QK 0.3：slab（尺寸类 16..2048） */
+void slab_init(void);
+void *slab_alloc(size_t size);
+void slab_free(void *ptr);
+int slab_owns(const void *ptr);
+void slab_stats(uint64_t *pages, uint64_t *objs, uint64_t *inuse);
+int slab_selftest(void);
 void *kmalloc(size_t size);
 void *kcalloc(size_t n, size_t size);
 void kfree(void *ptr);
@@ -457,6 +467,8 @@ int net_service_dhcp(struct qk_netipinfo *out);
 int net_service_dns(const char *name, unsigned char ip[4]);
 int net_service_ping(const unsigned char ip[4], int seq);                       /* 找卡、复位、建环；返回 1 = 就绪 */
 int net_ready(void);
+/* QK 0.3：给 ring3 的转发入口（netcli.c），74 号系统调用用 */
+int net_call_ms(unsigned op, const uint8_t *in, unsigned len, uint8_t *out, int omax, int ms);
 int net_wait_ready(int ms);
 int net_link_up(void);
 void net_get_mac(uint8_t mac[6]);

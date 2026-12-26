@@ -1,5 +1,6 @@
 #include "k.h"
 #include "io.h"
+#include "../include/qknet.h"
 
 /*
  * QK 0.2 第二批：ring3 与系统调用
@@ -1248,6 +1249,161 @@ void syscall_dispatch(struct regs *r) {
     case 73: { /* fork()：复制地址空间（CoW），子进程从同一个点返回 0 */
         int child = proc_fork(r);
         r->rax = child < 0 ? (uint64_t)(int64_t)child : (uint64_t)(unsigned)child;
+        return;
+    }
+    case 74: { /* net_call(struct qk_netcall*)：ring3 借 netd 的套接字
+               *
+               * 第二刀的第一层：TCP 早就搬进 netd 了，但只有内核能用（net_call_ms）。
+               * 这里补一条纯转发，让用户态进程也能 connect/send/recv ——
+               * 内核不碰 TCP 逻辑，只搬数据、压住并发（net_call_ms 里那把锁）。 */
+        struct qk_netcall nc;
+        uint64_t pml4 = sched_cr3(sched_current());
+        if (!pml4 || vmm_copy_from_user(pml4, &nc, r->rdi, (uint32_t)sizeof(nc)) < 0) {
+            r->rax = (uint64_t)-14;
+            return;
+        }
+        if (nc.len > QK_NETCALL_IN_MAX || nc.omax > QK_NETCALL_OUT_MAX) {
+            r->rax = (uint64_t)-22;
+            return;
+        }
+        uint8_t *inb = 0;
+        uint8_t *outb = 0;
+        if (nc.len) {
+            inb = (uint8_t *)kmalloc((size_t)nc.len);
+            if (!inb) {
+                r->rax = (uint64_t)-12;
+                return;
+            }
+            if (vmm_copy_from_user(pml4, inb, nc.in_uva, (uint32_t)nc.len) < 0) {
+                kfree(inb);
+                r->rax = (uint64_t)-14;
+                return;
+            }
+        }
+        if (nc.omax) {
+            outb = (uint8_t *)kmalloc((size_t)nc.omax);
+            if (!outb) {
+                if (inb) {
+                    kfree(inb);
+                }
+                r->rax = (uint64_t)-12;
+                return;
+            }
+        }
+        int rc = net_call_ms((unsigned)nc.op, inb, (unsigned)nc.len, outb, (int)nc.omax,
+                             (int)(nc.ms > 60000 ? 60000 : nc.ms));
+        if (rc >= 0 && outb && nc.omax) {
+            int n = rc < (int)nc.omax ? rc : (int)nc.omax;
+            if (vmm_copy_to_user(pml4, nc.out_uva, outb, (uint32_t)n) < 0) {
+                rc = -14;
+            } else {
+                rc = n;
+            }
+        }
+        if (inb) {
+            kfree(inb);
+        }
+        if (outb) {
+            kfree(outb);
+        }
+        r->rax = (uint64_t)(int64_t)rc;
+        return;
+    }
+    case 75: { /* fd_stats(uva,max)：句柄池与引用计数的现场，给自证程序看 */
+        char b[256];
+        int objs = 0, refs = 0;
+        int cap = kfile_obj_stats(&objs, &refs);
+        char *p = b;
+        p[0] = 'o';
+        p[1] = 'b';
+        p[2] = 'j';
+        p[3] = 's';
+        p[4] = ' ';
+        int n = 5;
+        char t[16];
+        int k = 0;
+        int v = objs;
+        if (v == 0) {
+            t[k++] = '0';
+        }
+        while (v) {
+            t[k++] = (char)('0' + v % 10);
+            v /= 10;
+        }
+        while (k > 0) {
+            b[n++] = t[--k];
+        }
+        b[n++] = '/';
+        k = 0;
+        v = cap;
+        if (v == 0) {
+            t[k++] = '0';
+        }
+        while (v) {
+            t[k++] = (char)('0' + v % 10);
+            v /= 10;
+        }
+        while (k > 0) {
+            b[n++] = t[--k];
+        }
+        b[n++] = ' ';
+        b[n++] = 'r';
+        b[n++] = 'e';
+        b[n++] = 'f';
+        b[n++] = 's';
+        b[n++] = ' ';
+        k = 0;
+        v = refs;
+        if (v == 0) {
+            t[k++] = '0';
+        }
+        while (v) {
+            t[k++] = (char)('0' + v % 10);
+            v /= 10;
+        }
+        while (k > 0) {
+            b[n++] = t[--k];
+        }
+        b[n++] = '\n';
+        if (user_mem_out(r->rdi, b, (uint32_t)n) != 0) {
+            r->rax = (uint64_t)-14;
+            return;
+        }
+        r->rax = (uint64_t)n;
+        return;
+    }
+    case 76: { /* slab_stats(uva,max)：几块板、几个槽、几个在用 */
+        uint64_t pages = 0, objs = 0, inuse = 0;
+        slab_stats(&pages, &objs, &inuse);
+        char b[96];
+        char *p = b;
+        const char *tags[3] = {"pages ", "objs ", "inuse "};
+        uint64_t vals[3] = {pages, objs, inuse};
+        int n = 0;
+        for (int i = 0; i < 3; i++) {
+            for (int j = 0; tags[i][j]; j++) {
+                p[n++] = tags[i][j];
+            }
+            char t[24];
+            int k = 0;
+            uint64_t v = vals[i];
+            if (v == 0) {
+                t[k++] = '0';
+            }
+            while (v) {
+                t[k++] = (char)('0' + (int)(v % 10));
+                v /= 10;
+            }
+            while (k > 0) {
+                p[n++] = t[--k];
+            }
+            p[n++] = i == 2 ? '\n' : ' ';
+        }
+        if (user_mem_out(r->rdi, b, (uint32_t)n) != 0) {
+            r->rax = (uint64_t)-14;
+            return;
+        }
+        r->rax = (uint64_t)n;
         return;
     }
     case 67: { /* dev_enum(uva,max)：一行一个 PCI 设备，给 ring3 驱动的枚举用 */

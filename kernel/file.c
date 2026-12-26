@@ -18,6 +18,7 @@ enum { FK_FILE = 0, FK_PIPE_R = 1, FK_PIPE_W = 2 };
 
 struct kfile {
     int used;
+    int refs; /* QK 0.3：这个对象被几张 fd 表指到。开到 1 不算完，fork/connect 会加 */
     int kind;
     struct pipe *p;      /* 管道两端：指向 pipe.c 里的对象 */
     int writing;
@@ -30,14 +31,21 @@ struct kfile {
     int nonblock;        /* 非阻塞：管道空就立刻返回 0，不睡 */
 };
 
-/* 每个任务一张 fd 表：句柄不再天然全局共享，要传就得显式 send/recv */
-static struct kfile g_fd[FD_TASKS][MAX_FD];
+/* 每个任务一张 fd 表，表里放的是"对象指针"。
+ * QK 0.3：以前表里直接内嵌 struct kfile，谁来共享都只能拷一份，
+ * 管道还勉强能用计数顶，写模式的堆缓冲一拷就是双重释放。
+ * 现在对象和表分开：对象池里的一个 kfile 带引用计数，多张表指同一份，
+ * 最后一个引用放掉才真关管道、真丢缓冲。 */
+#define MAX_OBJ 192
+
+static struct kfile g_obj[MAX_OBJ];
+static struct kfile *g_fd[FD_TASKS][MAX_FD];
 
 /* 在管道上传句柄的中转槽：发送方把自己的表项搬到这里，接收方再搬进自己的表 */
 struct pass_slot {
     int used;
     struct pipe *p;
-    struct kfile f;
+    struct kfile *f; /* 所有权暂时寄存，不在任何 fd 表里 */
 };
 
 static struct pass_slot g_pass[PASS_SLOTS];
@@ -52,20 +60,95 @@ static struct pass_slot g_pass[PASS_SLOTS];
 struct svc {
     int used;
     char name[SVC_NAME];
-    struct kfile h;
+    struct kfile *h;
 };
 
 static struct svc g_svc[SVC_SLOTS];
 
+/* ---------- QK 0.3：句柄对象池 ---------- */
+
+void name_copy(char *dst, const char *src);
+
+static struct kfile *kobj_new(int kind, struct pipe *pp, const char *nm) {
+    for (int i = 0; i < MAX_OBJ; i++) {
+        struct kfile *o = &g_obj[i];
+        if (o->used) {
+            continue;
+        }
+        o->used = 1;
+        o->refs = 1;
+        o->kind = kind;
+        o->p = pp;
+        o->writing = 0;
+        o->e = 0;
+        o->pos = o->len = o->cap = 0;
+        o->buf = 0;
+        o->nonblock = 0;
+        name_copy(o->name, nm ? nm : "obj");
+        return o;
+    }
+    return 0;
+}
+
+static void kobj_ref(struct kfile *o) {
+    if (o) {
+        o->refs++;
+    }
+}
+
+/* 放掉一个引用；归零才真收尾。管道端计数在这里减一次——
+ * 一个对象只对应一次 pipe_add_*，所以对象不灭，管道那头就一直有人拿着。 */
+static void kobj_unref(struct kfile *o) {
+    if (!o || !o->used) {
+        return;
+    }
+    o->refs--;
+    if (o->refs > 0) {
+        return;
+    }
+    if (o->kind == FK_PIPE_R || o->kind == FK_PIPE_W) {
+        pipe_close_end(o->p, o->kind == FK_PIPE_W);
+    }
+    if (o->buf) {
+        kfree(o->buf);
+        o->buf = 0;
+    }
+    o->used = 0;
+    o->refs = 0;
+    o->p = 0;
+    o->e = 0;
+    o->pos = o->len = o->cap = 0;
+    o->nonblock = 0;
+    o->name[0] = 0;
+}
+
+int kfile_obj_stats(int *objs_used, int *refs_total) {
+    int u = 0, r = 0;
+    for (int i = 0; i < MAX_OBJ; i++) {
+        if (g_obj[i].used) {
+            u++;
+            r += g_obj[i].refs;
+        }
+    }
+    if (objs_used) {
+        *objs_used = u;
+    }
+    if (refs_total) {
+        *refs_total = r;
+    }
+    return MAX_OBJ;
+}
+
 void kfile_init(void) {
     for (int t = 0; t < FD_TASKS; t++) {
         for (int i = 0; i < MAX_FD; i++) {
-            g_fd[t][i].used = 0;
-            g_fd[t][i].kind = FK_FILE;
-            g_fd[t][i].p = 0;
-            g_fd[t][i].buf = 0;
-            g_fd[t][i].pos = g_fd[t][i].len = g_fd[t][i].cap = 0;
+            g_fd[t][i] = 0;
         }
+    }
+    for (int i = 0; i < MAX_OBJ; i++) {
+        g_obj[i].used = 0;
+        g_obj[i].refs = 0;
+        g_obj[i].buf = 0;
     }
     for (int i = 0; i < PASS_SLOTS; i++) {
         g_pass[i].used = 0;
@@ -83,7 +166,6 @@ static int cur_tid(void) {
 }
 
 static struct kfile *at(int fd);
-
 struct pipe *kfile_pipe(int fd) {
     struct kfile *f = at(fd);
     return f ? f->p : 0;
@@ -106,10 +188,10 @@ int kfile_set_nonblock_task(int tid, int fd, int on) {
         return -1;
     }
     int i = fd - FD_BASE;
-    if (i < 0 || i >= MAX_FD || !g_fd[tid][i].used) {
+    if (i < 0 || i >= MAX_FD || !g_fd[tid][i]) {
         return -1;
     }
-    g_fd[tid][i].nonblock = on ? 1 : 0;
+    g_fd[tid][i]->nonblock = on ? 1 : 0;
     return 0;
 }
 
@@ -126,23 +208,23 @@ int kfile_kind(int fd) {
 static struct kfile *at(int fd) {
     int i = fd - FD_BASE;
     int t = cur_tid();
-    if (i < 0 || i >= MAX_FD || !g_fd[t][i].used) {
+    if (i < 0 || i >= MAX_FD || !g_fd[t][i]) {
         return 0;
     }
-    return &g_fd[t][i];
+    return g_fd[t][i];
 }
 
 /* 在指定任务的表里找一个空槽并返回下标 */
 static int slot_free(int t) {
     for (int i = 0; i < MAX_FD; i++) {
-        if (!g_fd[t][i].used) {
+        if (!g_fd[t][i]) {
             return i;
         }
     }
     return -1;
 }
 
-static void name_copy(char *dst, const char *src) {
+void name_copy(char *dst, const char *src) {
     int i = 0;
     for (; src[i] && i < 39; i++) {
         dst[i] = src[i];
@@ -161,26 +243,21 @@ int kfile_open(const char *name, int writing) {
 /* 把一个管道端点挂成 fd，给 pipe() 系统调用用 */
 int kfile_attach_pipe(struct pipe *p, int writing) {
     int t = cur_tid();
-    for (int i = 0; i < MAX_FD; i++) {
-        if (!g_fd[t][i].used) {
-            struct kfile *f = &g_fd[t][i];
-            f->used = 1;
-            f->kind = writing ? FK_PIPE_W : FK_PIPE_R;
-            f->p = p;
-            f->writing = 0;
-            f->e = 0;
-            f->pos = f->len = f->cap = 0;
-            f->buf = 0;
-            name_copy(f->name, writing ? "pipe-w" : "pipe-r");
-            if (writing) {
-                pipe_add_writer(p);
-            } else {
-                pipe_add_reader(p);
-            }
-            return i + FD_BASE;
-        }
+    int i = slot_free(t);
+    if (i < 0) {
+        return -1;
     }
-    return -1;
+    struct kfile *f = kobj_new(writing ? FK_PIPE_W : FK_PIPE_R, p, writing ? "pipe-w" : "pipe-r");
+    if (!f) {
+        return -1;
+    }
+    if (writing) {
+        pipe_add_writer(p);
+    } else {
+        pipe_add_reader(p);
+    }
+    g_fd[t][i] = f;
+    return i + FD_BASE;
 }
 
 int kfile_read(int fd, void *dst, uint32_t len) {
@@ -210,13 +287,10 @@ int kfile_close(int fd) {
     if (!f) {
         return -1;
     }
-    int rc = 0;
-    if (f->kind == FK_PIPE_R || f->kind == FK_PIPE_W) {
-        pipe_close_end(f->p, f->kind == FK_PIPE_W);
-    }
-    f->used = 0;
-    f->p = 0;
-    return rc;
+    int i = fd - FD_BASE;
+    g_fd[cur_tid()][i] = 0;
+    kobj_unref(f);
+    return 0;
 }
 
 /* 把当前任务的某个句柄复制给刚 spawn 出来的任务，落在它的 fd 3 上。
@@ -229,26 +303,21 @@ int kfile_inherit(int fd, int to_tid) {
     if (to_tid == cur_tid()) {
         return -1;
     }
-    struct kfile *dst = &g_fd[to_tid][0]; /* fd 3 */
-    if (dst->used) {
+    if (g_fd[to_tid][0]) {
         return -1; /* 已经有人占了，说明调用方搞错了 */
     }
-    *dst = *src;
-    dst->used = 1;
-    if (dst->kind == FK_PIPE_R) {
-        pipe_add_reader(dst->p);
-    } else if (dst->kind == FK_PIPE_W) {
-        pipe_add_writer(dst->p);
-    }
+    kobj_ref(src);
+    g_fd[to_tid][0] = src;
     kprintf("[ipc] fd %d inherited by task %d as fd %d\n", fd, to_tid, FD_BASE);
     return FD_BASE;
 }
 
 /* 任务退出时把自己的句柄全关掉：管道引用计数、写缓冲都得还回去，
  * 不然读端永远等不到 EOF，堆也漏。 */
-/* QK 0.3：fork 的句柄继承。管道两端把引用计数加上——父子各持一份，
- * 谁先关谁减一，最后一份关掉才真拆。普通文件不开双份：写模式的堆缓冲
- * 一拷就是双重释放，子进程要用就自己 open 一次。 */
+/* QK 0.3：fork 的句柄继承。父子表里的指针指向同一批对象，每个对象引用计数加一：
+ * 谁先关谁减一，最后一个引用放掉才真关管道、真丢写缓冲。
+ * （b124 那版之所以只敢给管道继承，是因为对象是内嵌在表里的，一拷就两份缓冲；
+ *   b125 把对象搬进池、挂上 refs 之后，普通句柄也能安全继承。） */
 int kfile_inherit_all(int from_tid, int to_tid) {
     if (from_tid < 0 || from_tid >= FD_TASKS || to_tid < 0 || to_tid >= FD_TASKS ||
         from_tid == to_tid) {
@@ -256,25 +325,17 @@ int kfile_inherit_all(int from_tid, int to_tid) {
     }
     int n = 0;
     for (int i = 0; i < MAX_FD; i++) {
-        struct kfile *s = &g_fd[from_tid][i];
-        struct kfile *d = &g_fd[to_tid][i];
-        d->used = 0;
-        d->p = 0;
-        d->buf = 0;
-        d->len = d->cap = d->pos = 0;
-        if (!s->used) {
+        struct kfile *src = g_fd[from_tid][i];
+        if (g_fd[to_tid][i]) {
+            kobj_unref(g_fd[to_tid][i]);
+            g_fd[to_tid][i] = 0;
+        }
+        if (!src) {
             continue;
         }
-        if (s->kind == FK_PIPE_R || s->kind == FK_PIPE_W) {
-            *d = *s;
-            d->buf = 0;
-            if (s->kind == FK_PIPE_R) {
-                pipe_add_reader(s->p);
-            } else {
-                pipe_add_writer(s->p);
-            }
-            n++;
-        }
+        kobj_ref(src);
+        g_fd[to_tid][i] = src;
+        n++;
     }
     return n;
 }
@@ -284,20 +345,12 @@ void kfile_close_all(int tid) {
         return;
     }
     for (int i = 0; i < MAX_FD; i++) {
-        struct kfile *f = &g_fd[tid][i];
-        if (!f->used) {
+        struct kfile *f = g_fd[tid][i];
+        if (!f) {
             continue;
         }
-        if (f->kind == FK_PIPE_R || f->kind == FK_PIPE_W) {
-            pipe_close_end(f->p, f->kind == FK_PIPE_W);
-        }
-        if (f->buf) {
-            kfree(f->buf);
-        }
-        f->used = 0;
-        f->p = 0;
-        f->buf = 0;
-        f->len = f->cap = f->pos = 0;
+        g_fd[tid][i] = 0;
+        kobj_unref(f);
     }
 }
 
@@ -324,12 +377,9 @@ int kfile_send(int pipe_fd, int fd) {
     }
     g_pass[slot].used = 1;
     g_pass[slot].p = dst->p;
-    g_pass[slot].f = *src;
-    /* 源表项只置空，不关（引用计数跟着句柄走） */
-    src->used = 0;
-    src->p = 0;
-    src->buf = 0;
-    src->len = src->cap = src->pos = 0;
+    g_pass[slot].f = src;
+    /* 源表项只置空，不关（所有权进了中转槽，引用计数原样带着） */
+    g_fd[cur_tid()][fd - FD_BASE] = 0;
     kprintf("[ipc] sendfd: fd %d handed over on a pipe\n", fd);
     sched_wake((uint64_t)dst->p);
     return 0;
@@ -351,9 +401,9 @@ int kfile_recv(int pipe_fd) {
             return -3;
         }
         g_fd[t][slot] = g_pass[i].f;
-        g_fd[t][slot].used = 1;
         g_pass[i].used = 0;
         g_pass[i].p = 0;
+        g_pass[i].f = 0;
         kprintf("[ipc] recvfd: got a handle as fd %d\n", slot + FD_BASE);
         return slot + FD_BASE;
     }
@@ -396,12 +446,11 @@ int kfile_register(const char *name, int fd) {
         slot->name[k] = name[k];
     }
     slot->name[k] = 0;
-    slot->h = *src;
-    slot->h.used = 1;
-    src->used = 0;
-    src->p = 0;
-    src->buf = 0;
-    src->len = src->cap = src->pos = 0;
+    if (slot->h) {
+        kobj_unref(slot->h);
+    }
+    slot->h = src;
+    g_fd[cur_tid()][fd - FD_BASE] = 0;
     kprintf("[svc] register \"%s\" from fd %d\n", slot->name, fd);
     return 0;
 }
@@ -423,13 +472,8 @@ int kfile_connect(const char *name) {
     if (s < 0) {
         return -2;
     }
+    kobj_ref(slot->h); /* 服务端手里那份还在，客户端这份是新引用 */
     g_fd[t][s] = slot->h;
-    g_fd[t][s].used = 1;
-    if (slot->h.kind == FK_PIPE_R) {
-        pipe_add_reader(slot->h.p);
-    } else if (slot->h.kind == FK_PIPE_W) {
-        pipe_add_writer(slot->h.p);
-    }
     kprintf("[svc] connect \"%s\" -> fd %d\n", name, s + FD_BASE);
     return s + FD_BASE;
 }
@@ -443,13 +487,13 @@ int kfile_give_pipe_at(struct pipe *p, int writing, int to_tid, int want_fd) {
     int slot = -1;
     if (want_fd >= FD_BASE) {
         int i = want_fd - FD_BASE;
-        if (i < MAX_FD && !g_fd[to_tid][i].used) {
+        if (i < MAX_FD && !g_fd[to_tid][i]) {
             slot = i;
         }
     }
     if (slot < 0)
         for (int i = 0; i < MAX_FD; i++) {
-            if (!g_fd[to_tid][i].used) {
+            if (!g_fd[to_tid][i]) {
                 slot = i;
                 break;
             }
@@ -457,21 +501,16 @@ int kfile_give_pipe_at(struct pipe *p, int writing, int to_tid, int want_fd) {
     if (slot < 0) {
         return -1;
     }
-    struct kfile *dst = &g_fd[to_tid][slot];
-    dst->used = 1;
-    dst->kind = writing ? FK_PIPE_W : FK_PIPE_R;
-    dst->p = p;
-    dst->writing = 0;
-    dst->e = 0;
-    dst->pos = dst->len = dst->cap = 0;
-    dst->buf = 0;
-    dst->nonblock = 0;
-    name_copy(dst->name, writing ? "kpipe-w" : "kpipe-r");
+    struct kfile *dst = kobj_new(writing ? FK_PIPE_W : FK_PIPE_R, p, writing ? "kpipe-w" : "kpipe-r");
+    if (!dst) {
+        return -1;
+    }
     if (writing) {
         pipe_add_writer(p);
     } else {
         pipe_add_reader(p);
     }
+    g_fd[to_tid][slot] = dst;
     kprintf("[svc] kernel pipe handed to task %d as fd %d\n", to_tid, slot + FD_BASE);
     return slot + FD_BASE;
 }

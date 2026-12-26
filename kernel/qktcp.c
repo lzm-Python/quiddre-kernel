@@ -116,6 +116,41 @@ static struct tcp_conn *find_conn(const unsigned char *ip, unsigned short sport,
     return 0;
 }
 
+int qktcp_trace;
+
+/* 临时排障日志：只在 qktcp_trace 打开时说一行 "tag a b" */
+static void trace_msg(const char *tag, unsigned a, unsigned b) {
+    if (!qktcp_trace || !g_ops.log) {
+        return;
+    }
+    char buf[96];
+    int n = 0;
+    for (int i = 0; tag[i] && n < 60; i++) {
+        buf[n++] = tag[i];
+    }
+    for (int pass = 0; pass < 2; pass++) {
+        unsigned v = pass ? b : a;
+        char tmp[12];
+        int t = 0;
+        if (!v) {
+            tmp[t++] = '0';
+        }
+        while (v && t < 11) {
+            tmp[t++] = (char)('0' + (v % 10u));
+            v /= 10u;
+        }
+        while (t) {
+            buf[n++] = tmp[--t];
+        }
+        if (!pass) {
+            buf[n++] = ' ';
+        }
+    }
+    buf[n++] = '\n';
+    buf[n] = 0;
+    g_ops.log(buf);
+}
+
 static void say(const char *s) {
     if (g_ops.log) {
         g_ops.log(s);
@@ -176,6 +211,7 @@ void qktcp_input(const unsigned char *src, const unsigned char *p, int n) {
         return;
     }
     if (flags & TCP_RST) {
+        trace_msg("rst dport", (unsigned)dport, 0);
         say("[tcp] rst from peer\n");
         c->used = 0;
         c->state = TS_CLOSED;
@@ -210,6 +246,8 @@ void qktcp_input(const unsigned char *src, const unsigned char *p, int n) {
     }
 
     if (dlen > 0) {
+        trace_msg("seg dport dlen", (unsigned)dport, (unsigned)dlen);
+        trace_msg("seg seqok rcv_nxt", seq == c->rcv_nxt ? 1u : 0u, c->rcv_nxt);
         if (seq == c->rcv_nxt) {
             int space = QK_TCP_RX_BUF - c->rx_len;
             int take = dlen < space ? dlen : space;
@@ -334,6 +372,7 @@ int qktcp_recv(int idx, void *buf, int cap, int timeout_ms) {
         return -1;
     }
     struct tcp_conn *c = &g_tcp[idx];
+    trace_msg("recv idx rx_len", (unsigned)idx, (unsigned)c->rx_len);
     if (cap > QK_TCP_SEG_MAX) {
         cap = QK_TCP_SEG_MAX;
     }

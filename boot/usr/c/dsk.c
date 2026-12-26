@@ -1049,7 +1049,7 @@ static int g_frq = -1, g_frp = -1;
 static struct qk_fsrep g_last;
 static char lbuf[2048];
 static char fbuf[4096];
-static char g_img[65536];
+static char g_img[180 * 1024]; /* QK 0.3：tlsd.qe 带根证书库，130 KiB 级，原来的 64 KiB 装不下 */
 
 static int fs_svc(void) {
     if (g_frq >= 0) {
@@ -6388,7 +6388,7 @@ int main(void) {
     sys_console_off();
 
     term_push("Quiddre VEK OS 0.3  ·  Quiddre Shell");
-    term_push("内核 QK 0.2 (Basis)，这一层只是 ring 3 的一个普通进程");
+    term_push("内核 QK 0.3 (Foundation)，这一层只是 ring 3 的一个普通进程");
     term_push("点中间的核心或底部 Dock 打开程序，右键桌面看菜单");
 
     render();

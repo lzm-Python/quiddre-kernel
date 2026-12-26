@@ -10,6 +10,8 @@
 #ifndef QK_QKNET_H
 #define QK_QKNET_H
 
+#include <stdint.h>
+
 struct qk_netreq {
     unsigned int op;
     unsigned int len;     /* SEND 时是帧长；RECV 时填 0 */
@@ -59,5 +61,21 @@ _Static_assert(sizeof(struct qk_netreq) == 8, "qk_netreq 必须是 8 字节");
 _Static_assert(sizeof(struct qk_netrep) == 8, "qk_netrep 必须是 8 字节");
 _Static_assert(sizeof(struct qk_netinfo) == 8, "qk_netinfo 必须是 8 字节");
 _Static_assert(sizeof(struct qk_netipinfo) == 16, "qk_netipinfo 必须是 16 字节");
+
+
+/* QK 0.3：ring3 也能直接用 netd 的套接字。
+ * 内核这边只做一次转发（net_call），不再替用户态拼 TCP。
+ * 一个结构传进来，省得占五六个参数槽。 */
+struct qk_netcall {
+    uint64_t op;
+    uint64_t in_uva;
+    uint64_t len;
+    uint64_t out_uva;
+    uint64_t omax;
+    uint64_t ms;
+};
+
+#define QK_NETCALL_IN_MAX  4096   /* 用户侧单次请求体上限 */
+#define QK_NETCALL_OUT_MAX 16384  /* 用户侧单次答复体上限 */
 
 #endif /* QK_QKNET_H */
