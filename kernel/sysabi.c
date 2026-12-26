@@ -95,6 +95,7 @@ static const char *const g_abi[ABI_MAX] = {
     /* 77 */ "dma_free",
     /* 78 */ "uva_stats",
     /* 79 */ "mm_info",
+    /* 80 */ "exec",
 };
 
 int abi_count(void) { return ABI_MAX; }

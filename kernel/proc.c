@@ -150,6 +150,114 @@ void proc_exit(int code) {
     proc_leave();
 }
 
+/* ---------- QK 0.3 第三刀：exec ---------- */
+
+static int ustr_len(const char *s) {
+    int n = 0;
+    while (s && s[n]) {
+        n++;
+    }
+    return n;
+}
+
+/* 在新栈顶摆一份 System V 形状的现场：argc / argv[] / envp[]。
+ * crt0 现在只 call main，还不会读它；布局先按标准摆好，回头把 crt0
+ * 换成从 rsp 取 argc 就能直接用，用户程序那边一行都不用改。 */
+static uint64_t exec_make_stack(uint64_t pml4, uint64_t stack_top, const char *name,
+                                const char *args) {
+    const char *arg = args ? args : "";
+    int nlen = ustr_len(name) + 1;
+    int alen = ustr_len(arg) ? ustr_len(arg) + 1 : 0;
+    uint64_t top = stack_top & ~0xFULL;
+    uint64_t a_ptr = top - (uint64_t)alen;
+    uint64_t n_ptr = a_ptr - (uint64_t)nlen;
+    uint64_t arr = (n_ptr - 8ull * 5) & ~0xFULL;
+    uint64_t q[5];
+    q[0] = alen ? 2 : 1;             /* argc */
+    q[1] = n_ptr;                    /* argv[0] = 程序名 */
+    q[2] = alen ? a_ptr : 0;         /* argv[1] = 那一行参数 */
+    q[3] = 0;                        /* argv 结束 */
+    q[4] = 0;                        /* envp 结束（这一版还没有环境变量） */
+    if (vmm_copy_to_user(pml4, n_ptr, name, (uint32_t)nlen) < 0) {
+        return 0;
+    }
+    if (alen && vmm_copy_to_user(pml4, a_ptr, arg, (uint32_t)alen) < 0) {
+        return 0;
+    }
+    if (vmm_copy_to_user(pml4, arr, q, sizeof(q)) < 0) {
+        return 0;
+    }
+    return arr;
+}
+
+/* exec(path, args)：不新建任务，原地把这号的地址空间整个换掉。
+ * 句柄表、uid、父任务、优先级都不动——父进程那边看到的是同一个 pid。
+ * 失败时一根手指都不动，老地址空间照旧跑；成功时返回的已经不是原来那条栈了。 */
+int proc_exec(struct regs *r) {
+    int me = sched_current();
+    if (me < 0) {
+        return -1;
+    }
+    char name[40];
+    char args[64];
+    if (user_str(r->rdi, name, sizeof(name)) <= 0) {
+        return -2;
+    }
+    args[0] = 0;
+    if (r->rsi) {
+        user_str(r->rsi, args, sizeof(args));
+    }
+    uint64_t len = 0;
+    const struct kblob *b = kblob_find(name, &len);
+    if (!b) {
+        kprintf("[exec] 没有 %s 这个内置程序\n", name);
+        return -3;
+    }
+    uint64_t pml4 = 0, entry = 0, stack = 0;
+    if (elf_build_space(b->name, b->start, len, &pml4, &entry, &stack) < 0) {
+        return -4;
+    }
+    uint64_t sp = exec_make_stack(pml4, stack, b->name, args);
+    if (!sp) {
+        vmm_destroy_space(pml4);
+        return -5;
+    }
+    uint64_t old = read_cr3();
+    /* 换空间：先把新 CR3 落下去，调度器那张表也记上，最后才拆旧的——
+     * 拆的时候已经在新的地址空间里跑了，旧页表怎么收都不影响当前栈。 */
+    write_cr3(pml4);
+    sched_set_cr3(me, pml4);
+    sched_set_args(me, args);
+    sched_set_name(me, b->name);
+    mm_drop(me);
+    if (old && old != vmm_pml4()) {
+        vmm_destroy_space(old);
+    }
+    /* 现场：从 ELF 入口起跑，通用寄存器全清（别把老程序的值漏给新程序），
+     * rsp 指到刚才摆的 argc / argv / envp。 */
+    r->rax = 0;
+    r->rbx = 0;
+    r->rcx = 0;
+    r->rdx = 0;
+    r->rsi = 0;
+    r->rdi = 0;
+    r->rbp = 0;
+    r->r8 = 0;
+    r->r9 = 0;
+    r->r10 = 0;
+    r->r11 = 0;
+    r->r12 = 0;
+    r->r13 = 0;
+    r->r14 = 0;
+    r->r15 = 0;
+    r->rip = entry;
+    r->rsp = sp;
+    mm_report(me);
+    kprintf("[exec] 任务 %d 原地换成 %s（args \"%s\"），旧空间 %p 已还\n", me, b->name, args,
+            (void *)old);
+    return 0;
+}
+
 /* QK 0.3：fork。内存不整页复制，只把页表重建一份、叶子页共享后打 COW；
  * 子进程从同一个返回点出来，拿到 0，父进程拿到子任务号。 */
 int proc_fork(struct regs *r) {
@@ -615,6 +723,8 @@ void syscall_dispatch(struct regs *r) {
                 vmm_copy_to_user(pml4, r->rsi, &tmp, (uint32_t)sizeof(tmp));
             }
             sched_reap(i);
+            kprintf("[wait] me %d 收到任务 %d，退出码 %d（state %d parent %d）\n", me, i, code,
+                    sched_state(i), sched_parent(i));
             r->rax = (uint64_t)(((uint64_t)i << 8) | (uint64_t)(code & 0xFF));
             return;
         }
@@ -622,9 +732,17 @@ void syscall_dispatch(struct regs *r) {
             r->rax = (uint64_t)(int64_t)-11;
             return;
         }
-        /* 没死透就睡在这个通道上，由 sched_exit 叫醒 */
+        /* 没死透就睡在这个通道上，由 sched_exit 叫醒。这里必须跟 read/write
+         * 一样把返回地址退回 int 0x80：醒来重新扫一遍死任务表，而不是返回
+         * -11 让用户自己轮询。少了这一句，挂起后恢复的那一帧里 rax 还是
+         * 系统调用号（24），用户会把 24 当成任务号——以前就是这么错的。 */
+        if (want >= 0 && sched_parent(want) != me && sched_state(want) != 4) {
+            r->rax = (uint64_t)(int64_t)-10; /* ECHILD：不是我的孩子，别干等 */
+            return;
+        }
+        r->rip -= 2;
         sched_block_from(r, sched_wait_chan());
-        r->rax = (uint64_t)(int64_t)-11; /* EAGAIN：醒来重试 */
+        r->rax = (uint64_t)(int64_t)-11; /* 走不到这儿，保险 */
         return;
     }
     case 44: { /* blob(name, buf, max)：把内核里内嵌的程序映像抄给用户，返回字节数
@@ -1388,6 +1506,13 @@ void syscall_dispatch(struct regs *r) {
             return;
         }
         r->rax = (uint64_t)n;
+        return;
+    }
+    case 80: { /* exec(path, args)：原地换程序（第三刀最后一条） */
+        int rc = proc_exec(r);
+        if (rc < 0) {
+            r->rax = (uint64_t)(int64_t)rc; /* 失败：老程序接着跑 */
+        }
         return;
     }
     case 79: { /* mm_info(uva,max)：这个任务地址空间的区间表（mm 结构的对外面） */

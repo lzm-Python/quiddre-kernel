@@ -53,6 +53,7 @@ long sys_slab_stats(void *buf, long max);
 /* 第三刀：统一校验的账本 / 本任务地址空间的区间表 */
 long sys_uva_stats(void *buf, long max);
 long sys_mm_info(void *buf, long max);
+long sys_exec(const char *path, const char *args);
 long sys_mmio_map(unsigned long phys, long len);
 void *sys_dma_alloc(int pages, unsigned long *phys);
 long sys_readdir(char *buf, int max);

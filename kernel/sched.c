@@ -626,6 +626,19 @@ int sched_set_args(int i, const char *a) {
     return k;
 }
 
+/* exec 之后任务名要跟着换成新程序，不然任务表里一直挂着老名字 */
+int sched_set_name(int i, const char *n) {
+    if (i < 0 || i >= MAX_TASKS) {
+        return -1;
+    }
+    int k = 0;
+    for (; n && n[k] && k < 15; k++) {
+        g_tasks[i].name[k] = n[k];
+    }
+    g_tasks[i].name[k] = 0;
+    return k;
+}
+
 const char *sched_args(int i) {
     if (i < 0 || i >= MAX_TASKS) {
         return "";

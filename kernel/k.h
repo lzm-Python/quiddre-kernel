@@ -97,6 +97,7 @@ int sched_reap(int i);
 uint64_t sched_wait_chan(void);
 int sched_set_prio(int i, int p);
 int sched_set_args(int i, const char *a);
+int sched_set_name(int i, const char *n);
 const char *sched_args(int i);
 void sched_idle(void) __attribute__((noreturn));
 uint64_t sched_switches(void);
@@ -249,6 +250,7 @@ void proc_kill(const char *why) __attribute__((noreturn));
 void syscall_dispatch(struct regs *r);
 int proc_spawn_user(const char *name, int slot);
 int proc_fork(struct regs *r);
+int proc_exec(struct regs *r);
 extern void proc_enter(uint64_t rip, uint64_t rsp, uint64_t rflags); /* 会回来，别标 noreturn */
 extern void proc_leave(void);
 
@@ -607,6 +609,8 @@ struct ahci_share {
 
 /* elf.c */
 int elf_run(const char *name);
+int elf_build_space(const char *name, const uint8_t *blob, uint64_t size,
+                    uint64_t *pml4_out, uint64_t *entry_out, uint64_t *stack_out);
 int elf_load_blob(const char *name, const uint8_t *blob, uint64_t size, uint64_t *pml4_out);
 int elf_load_blob_hold(const char *name, const uint8_t *blob, uint64_t size, uint64_t *pml4_out, int hold);
 int elf_run_image(const char *name, const uint8_t *img, uint64_t len);

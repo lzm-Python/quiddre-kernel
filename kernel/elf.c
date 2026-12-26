@@ -40,9 +40,10 @@ static void page_zero_phys(uint64_t phys) {
     }
 }
 
-/* 从一块已经在内存里的镜像装载：给内嵌的 fsd.qe 和普通程序共用 */
-int elf_load_blob_hold(const char *name, const uint8_t *blob, uint64_t size,
-                       uint64_t *pml4_out, int hold) {
+/* 从一块已经在内存里的镜像建出一个地址空间，不挂任务。
+ * fork 之外的两种用法都靠它：普通 spawn（elf_load_blob_hold）和 exec（原地换壳）。 */
+int elf_build_space(const char *name, const uint8_t *blob, uint64_t size,
+                    uint64_t *pml4_out, uint64_t *entry_out, uint64_t *stack_out) {
     uint8_t *img = (uint8_t *)blob;
     uint64_t fsize = size;
     if (fsize < sizeof(struct elf64_ehdr)) {
@@ -85,7 +86,7 @@ int elf_load_blob_hold(const char *name, const uint8_t *blob, uint64_t size,
                 phys = pmm_alloc_page();
                 if (phys == 0) {
                     kprintf("[elf] out of memory at %p\n", (void *)vpg);
-                    kfree(img);
+                    /* 镜像归调用方：内嵌表里的 blob 绝不能 kfree */
                     return -1;
                 }
                 page_zero_phys(phys);
@@ -133,6 +134,25 @@ int elf_load_blob_hold(const char *name, const uint8_t *blob, uint64_t size,
             name, segs, (unsigned long)pages,
             (void *)(stack_top - 4096ull * USER_STACK_PGS), (void *)stack_top);
 
+    if (pml4_out) {
+        *pml4_out = pml4;
+    }
+    if (entry_out) {
+        *entry_out = h->entry;
+    }
+    if (stack_out) {
+        *stack_out = stack_top;
+    }
+    return 0;
+}
+
+/* 从一块已经在内存里的镜像装载并挂成一个任务：给内嵌的 fsd.qe 和普通程序共用 */
+int elf_load_blob_hold(const char *name, const uint8_t *blob, uint64_t size,
+                       uint64_t *pml4_out, int hold) {
+    uint64_t pml4 = 0, entry = 0, stack_top = 0;
+    if (elf_build_space(name, blob, size, &pml4, &entry, &stack_top) < 0) {
+        return -1;
+    }
     char task[16];
     int k = 0;
     for (; name[k] && k < 15; k++) {
@@ -141,11 +161,10 @@ int elf_load_blob_hold(const char *name, const uint8_t *blob, uint64_t size,
     if (k > 3) {
         task[k - 3] = 0;
     }
-
-    (void)USER_STACK_TOP;
-    int t = sched_spawn_user_hold(task, h->entry, stack_top, pml4, hold);
+    int t = sched_spawn_user_hold(task, entry, stack_top, pml4, hold);
     if (t < 0) {
         kprintf("[elf] no free task slot\n");
+        vmm_destroy_space(pml4);
         return -1;
     }
     if (pml4_out) {
