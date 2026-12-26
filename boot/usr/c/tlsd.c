@@ -169,6 +169,20 @@ static int svc_serve(void) {
     }
     p("[tlsd] 服务态就绪：tls.req / tls.rep\n");
 
+    /* b61：开机自证。服务被动等着被问，问题是没人问就永远不知道这条路通不通——
+     * 网卡交回内核自带驱动时更是如此（b60 之前那几条 https 日志其实是内核自检打的，
+     * 自检撤掉之后退化路径就彻底哑了）。所以服务一起来，自己先取一次页。 */
+    {
+        static char zh[96];
+        int zn = tls_https_get("example.com", "/", zh, (int)sizeof(zh) - 1);
+        if (zn > 0) {
+            zh[zn] = 0;
+            kprintf("[tlsd] 开机自证：example.com 取回 %d 字节，首行 %.20s\n", zn, zh);
+        } else {
+            kprintf("[tlsd] 开机自证失败 rc=%d（服务照常开着，等客户端来问）\n", zn);
+        }
+    }
+
     int served = 0;
     for (;;) {
         unsigned char hdr[4];
