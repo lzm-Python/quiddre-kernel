@@ -930,6 +930,25 @@ static int ring_attach(void) {
     return 1;
 }
 
+/* b65：小工具，打印用 */
+static void putnum(int v) {
+    char b[4];
+    if (v >= 100) {
+        b[0] = (char)('0' + v / 100);
+        b[1] = (char)('0' + (v / 10) % 10);
+        b[2] = (char)('0' + v % 10);
+        b[3] = 0;
+    } else if (v >= 10) {
+        b[0] = (char)('0' + v / 10);
+        b[1] = (char)('0' + v % 10);
+        b[2] = 0;
+    } else {
+        b[0] = (char)('0' + v);
+        b[1] = 0;
+    }
+    put(b);
+}
+
 /* ---------- b59：TCP 状态机的三样宿主能力 ---------- */
 static int net_pump(int n);
 static int tcp_ip_send(const unsigned char dip[4], unsigned char proto,
@@ -937,6 +956,13 @@ static int tcp_ip_send(const unsigned char dip[4], unsigned char proto,
     unsigned char mac[6];
     const unsigned char *nh = next_hop(dip);
     if (!arp_lookup(nh, mac) && !arp_wait(nh, mac, 300)) {
+        /* b65：首连偶发失败先看这里——邻居缓存空、300 ms 内没等到 ARP 应答，
+         * 包就原地丢了，状态机那边只看到 SYN 没出去 */
+        put("[netd] arp: 300 ms 内没等到应答，包丢了，下一跳 ");
+        putnum((int)nh[0]); put(".");
+        putnum((int)nh[1]); put(".");
+        putnum((int)nh[2]); put(".");
+        putnum((int)nh[3]); put("\n");
         return -1;
     }
     return ip_send(mac, dip, proto, payload, len);
@@ -1240,6 +1266,12 @@ int main(void) {
                 /* 上限按内核侧报的 4 s 给留量：connect 自己每轮等了 timeout/4 */
                 int conn = qktcp_connect(ip, port, 4000);
                 if (conn < 0) {
+                    put("[netd] tcp open 失败 ");
+                    putnum((int)ip[0]); put(".");
+                    putnum((int)ip[1]); put(".");
+                    putnum((int)ip[2]); put(".");
+                    putnum((int)ip[3]); put(":");
+                    putnum((int)port); put("\n");
                     rep.status = -1;
                 } else {
                     frame[0] = (unsigned char)conn;
@@ -1287,8 +1319,11 @@ int main(void) {
             /* b65：把状态机的 recv 计数交出去。tlsd 在自证末尾问一次，
              * 这样 e1000 这条 netd 路径也能看见"转了几轮、多少次空转"。 */
             static unsigned char st[8];
-            wr32(st, (unsigned)qktcp_recv_rounds);
-            wr32(st + 4, (unsigned)qktcp_recv_slow);
+            /* netd 的 wr32 是网络字节序，这里要的是本机小端 */
+            for (int i = 0; i < 4; i++) {
+                st[i] = (unsigned char)((qktcp_recv_rounds >> (8 * i)) & 0xFF);
+                st[4 + i] = (unsigned char)((qktcp_recv_slow >> (8 * i)) & 0xFF);
+            }
             rep.status = 0;
             rep.len = 8;
             sys_write(4, &rep, sizeof(rep));
