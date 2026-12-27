@@ -457,6 +457,8 @@ int rtl8139_init(struct pci_dev *d);
 int rtl8139_send_frame(const void *data, int len);
 int rtl8139_recv_frame(uint8_t *out, int max);
 const uint8_t *rtl8139_mac(void);
+void rtl8139_irq_on(void);
+void rtl8139_irq_ack(void);
 
 /* ---------- 第二十一批：网络栈第一段（net.c） ----------
  * 只有链路层到 UDP 这一截：e1000、ARP、IPv4/ICMP、UDP、DHCP、DNS。
@@ -464,6 +466,7 @@ const uint8_t *rtl8139_mac(void);
 enum { NET_IF_DOWN = 0, NET_IF_UP = 1 };
 int net_init(void);
 int netirq_install(void);
+int netirq_rtl_ready(void);
 int netirq_line(void);
 unsigned netirq_count(void);
 int net_service_start(void);

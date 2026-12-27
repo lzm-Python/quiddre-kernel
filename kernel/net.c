@@ -989,6 +989,9 @@ int net_init(void) {
             g_link = 1;
             g_state = 1;
             tcp_local_init();
+            if (netirq_rtl_ready()) {
+                rtl8139_irq_on();   /* b64：8139 也报中断，别只靠 20 ms 一觉 */
+            }
             kprintf("[net] up (rtl8139): mac %02x:%02x:%02x:%02x:%02x:%02x\n",
                     g_mac[0], g_mac[1], g_mac[2], g_mac[3], g_mac[4], g_mac[5]);
             return 1;
@@ -1177,6 +1180,8 @@ void net_task(void) {
     /* QK 0.3：TLS 自检搬去 tlsd 的自证态（run tlsd self）。
      * 内核这边不再持有 TLS 代码，也就不该再跑 TLS 自检。 */
     kprintf("[net] rx=%u tx=%u\n", (unsigned)g_rx_frames, (unsigned)g_tx_frames);
+    kprintf("[net] 本地 TCP recv：累计 %lu 轮，50 轮空转 %lu 次\n",
+            qktcp_recv_rounds, qktcp_recv_slow);
     kprintf("[net] ring: pushed=%u dropped=%u slept=%u woken=%u polls=%u irq=%u(line %d) at %llu ms\n",
             netring_pushed(), netring_dropped(), netring_slept(), netring_woken(),
             netring_polls(), netirq_count(), netirq_line(), (unsigned long long)timer_ticks());

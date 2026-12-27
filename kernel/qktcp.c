@@ -118,6 +118,11 @@ static struct tcp_conn *find_conn(const unsigned char *ip, unsigned short sport,
 
 int qktcp_trace;
 
+/* b64：多轮 recv 常年没人看。这里留两个常驻计数：一次 recv 转了几轮、
+ * 有多少次转够 50 轮（=1 秒数据还没到）。取页慢的时候先看这两个数。 */
+unsigned long qktcp_recv_rounds;
+unsigned long qktcp_recv_slow;   /* 转满 50 轮还没数据的次数（不是"1 秒"，轮数≠墙钟） */
+
 /* 临时排障日志：只在 qktcp_trace 打开时说一行 "tag a b" */
 static void trace_msg(const char *tag, unsigned a, unsigned b) {
     if (!qktcp_trace || !g_ops.log) {
@@ -375,15 +380,25 @@ int qktcp_recv(int idx, void *buf, int cap, int timeout_ms) {
         cap = QK_TCP_SEG_MAX;
     }
     unsigned long long t0 = g_ops.now_ms();
+    unsigned rounds = 0;
     while (c->rx_len == 0) {
         if (c->peer_fin || c->state == TS_CLOSED) {
+            trace_msg("[tcp] recv eof rounds ", rounds, 0);
             return 0; /* EOF */
         }
         if ((int)(g_ops.now_ms() - t0) >= timeout_ms) {
+            trace_msg("[tcp] recv timeout rounds ", rounds, 0);
             return QK_TCP_TIMEOUT;
         }
         wait_ms(20);
+        rounds++;
+        if (rounds == 50) {
+            qktcp_recv_slow++;
+            trace_msg("[tcp] recv 50 rounds no data ", rounds, 0);
+        }
     }
+    qktcp_recv_rounds += rounds;
+    trace_msg("[tcp] recv got rounds ", rounds, (unsigned)c->rx_len);
     int n = c->rx_len < cap ? c->rx_len : cap;
     mc(buf, c->rx, n);
     for (int i = n; i < c->rx_len; i++) {

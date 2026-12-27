@@ -28,6 +28,10 @@ struct qktcp_ops {
 #define QK_TCP_EOF 0             /* recv 返回 0 字节 = 对端关了 */
 
 void qktcp_init(const struct qktcp_ops *ops);
+
+extern int qktcp_trace;                  /* 排障开关：每段/每次 recv 打一行 */
+extern unsigned long qktcp_recv_rounds;  /* b64：所有 recv 一共转了多少轮 */
+extern unsigned long qktcp_recv_slow;    /* b64：有多少次转满 50 轮仍没数据（轮数 ≠ 墙钟） */
 int qktcp_connect(const unsigned char ip[4], unsigned short port, int timeout_ms);
 int qktcp_send(int idx, const void *buf, int len);
 int qktcp_recv(int idx, void *buf, int cap, int timeout_ms);

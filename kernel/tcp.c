@@ -50,6 +50,8 @@ void tcp_local_init(void) {
     ops.wait_ms = k_wait_ms;
     ops.log = k_log;
     qktcp_init(&ops);
+    extern int qktcp_trace;
+    qktcp_trace = 0;  /* 要看每次 recv 转几轮就改 1（会拖慢串口，别长开） */
     g_tcp_local = 1;
     kprintf("[tcp] 内核自带 TCP 状态机已打开（网卡在自带驱动那边）\n");
 }

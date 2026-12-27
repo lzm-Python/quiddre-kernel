@@ -71,6 +71,23 @@ static void    rout32(uint16_t o, uint32_t v) { outl((uint16_t)(g_io + o), v); }
 
 const uint8_t *rtl8139_mac(void) { return g_mac; }
 
+/* b64：8139 也能报中断。RCR/RBSTART 那套收帧还是轮询，但"来帧了"这件事
+ * 由中断通知，netd 与内核就不必 20 ms 一觉地猜。 */
+void rtl8139_irq_on(void) {
+    if (!g_io) {
+        return;
+    }
+    rout16(RTL_ISR, 0xFFFF);   /* 清掉历史状态 */
+    rout16(RTL_IMR, 0x0005);   /* ROK(1) + TOK(4)：收/发完成 */
+}
+
+void rtl8139_irq_ack(void) {
+    if (!g_io) {
+        return;
+    }
+    rin16(RTL_ISR);            /* ISR 读清 */
+}
+
 /* 直接把 CAPR 推到"下一包的起点"。8139 的 CAPR 比实际读指针超前 16 字节
  * 是芯片内部预取的老规矩，这里按规范留出这 16 字节。 */
 static void rx_advance(uint32_t next) {
@@ -133,7 +150,7 @@ int rtl8139_init(struct pci_dev *d) {
         rms(g_tx[i], 0, 4096);
     }
 
-    rout16(RTL_IMR, 0x0000);          /* 纯轮询 */
+    rout16(RTL_IMR, 0x0000);          /* 先关；netirq 挂上线之后由 rtl8139_irq_on 打开 */
     rout16(RTL_ISR, 0xFFFF);          /* 清掉复位期间的旧状态 */
 
     /* RCR：收广播 + 收组播 + 收本机（bit0..3），不做混杂 */
