@@ -156,6 +156,17 @@ static struct qk_netcall g_nc;
 
 int g_rpc_count;
 unsigned long g_rpc_ms;
+int g_rpc_n[12];          /* 按 op 分开记：8 open / 9 send / 10 recv / 11 close / 6 dns */
+unsigned long g_rpc_t[12];
+
+void rpc_stats_reset(void) {
+    g_rpc_count = 0;
+    g_rpc_ms = 0;
+    for (int i = 0; i < 12; i++) {
+        g_rpc_n[i] = 0;
+        g_rpc_t[i] = 0;
+    }
+}
 
 static int nc_do(unsigned op, const void *in, unsigned len, void *out, int omax, int ms) {
     unsigned long t0 = sys_uptime();
@@ -166,8 +177,13 @@ static int nc_do(unsigned op, const void *in, unsigned len, void *out, int omax,
     g_nc.omax = (uint64_t)(omax > 0 ? omax : 0);
     g_nc.ms = (uint64_t)(ms > 0 ? ms : 0);
     int rc = (int)sys_net_call(&g_nc);
+    unsigned long dt = sys_uptime() - t0;
     g_rpc_count++;
-    g_rpc_ms += sys_uptime() - t0;
+    g_rpc_ms += dt;
+    if (op < 12) {
+        g_rpc_n[op]++;
+        g_rpc_t[op] += dt;
+    }
     return rc;
 }
 

@@ -176,6 +176,7 @@ static int svc_serve(void) {
         static char zh[96];
         int zn = -1;
         unsigned long t0 = 0, dt = 0;
+        extern void rpc_stats_reset(void);
         /* b62：先单独把域名解析量一次，再量取页。混在一起看的话，
          * 分不清是 DNS 慢还是握手慢。 */
         {
@@ -192,6 +193,7 @@ static int svc_serve(void) {
         }
         /* b62：一次不成就退避再试。开机那几秒 DNS/ARP 都可能还没热，
          * 一次就判死会把「暂时没准备好」写成「这条路不通」。 */
+        rpc_stats_reset();
         for (int attempt = 1; attempt <= 3; attempt++) {
             t0 = sys_uptime();
             zn = tls_https_get("example.com", "/", zh, (int)sizeof(zh) - 1);
@@ -218,7 +220,13 @@ static int svc_serve(void) {
         {
             extern int g_rpc_count;
             extern unsigned long g_rpc_ms;
-            kprintf("[tlsd] 自证里走 74 号的请求 %d 次，合计 %lu ms\n", g_rpc_count, g_rpc_ms);
+            extern int g_rpc_n[12];
+            extern unsigned long g_rpc_t[12];
+            kprintf("[tlsd] 自证里走 74 号 %d 次 / %lu ms；open %d 次 %lu ms，send %d 次 %lu ms，"
+                "recv %d 次 %lu ms，close %d 次 %lu ms\n",
+                g_rpc_count, g_rpc_ms,
+                g_rpc_n[8], g_rpc_t[8], g_rpc_n[9], g_rpc_t[9],
+                g_rpc_n[10], g_rpc_t[10], g_rpc_n[11], g_rpc_t[11]);
         }
     }
 

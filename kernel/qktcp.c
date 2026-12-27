@@ -404,12 +404,19 @@ int qktcp_close(int idx) {
         c->state = TS_FIN_WAIT;
     }
     unsigned int seq = c->snd_nxt;
+    /* b63：老版本发完 FIN 不管有没有被 ACK 都要睡满 1000 ms，一次取页光收尾就 1~3 秒。
+     * 现在盯着 snd_una：FIN 被确认就立刻收工。 */
     for (int attempt = 0; attempt < 3; attempt++) {
         seg_send(c, TCP_FIN | TCP_ACK, seq, c->rcv_nxt, 0, 0);
         c->snd_nxt = seq + 1;
         unsigned long long t0 = g_ops.now_ms();
         while ((int)(g_ops.now_ms() - t0) < 1000) {
             if (!c->used) {
+                return 0;
+            }
+            if ((int)(c->snd_una - seq) > 0) { /* FIN 吃到 ACK 了 */
+                c->used = 0;
+                c->state = TS_CLOSED;
                 return 0;
             }
             wait_ms(20);
