@@ -849,6 +849,8 @@ void syscall_dispatch(struct regs *r) {
         int ok = 0;
         if (nm[0] == 'w' && nm[1] == 'm') { ok = 1; }
         if (nm[0] == 'i' && nm[1] == 'n') { ok = 1; }
+        /* b132：自检开关打开时，桌面跑完自检可以自己关机，宿主机不用守窗口 */
+        if (k_selftest() && nm[0] == 'd' && nm[1] == 's' && nm[2] == 'k') { ok = 1; }
         if (!ok) {
             r->rax = (uint64_t)(int64_t)-13;
             return;

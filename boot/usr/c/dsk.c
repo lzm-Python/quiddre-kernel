@@ -6507,6 +6507,13 @@ int main(void) {
                     }
                     t[j2] = 0;
                     term_push(t);
+                    /* b132：自检模式跑完就自己关机，宿主机读串口日志判定 */
+                    if (g_st_fail == 0) {
+                        printf("[dsk] 自检结束，关机（退出码 0）\n");
+                        sys_power(0);
+                    } else {
+                        printf("[dsk] 自检结束，留机待查（有失败）\n");
+                    }
                 }
             }
             int dead_tid = (int)((reaped >> 8) & 0xFF);

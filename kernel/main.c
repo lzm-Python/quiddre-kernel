@@ -22,6 +22,7 @@ static volatile struct limine_executable_cmdline_request cmdline_request = {
 };
 
 const char *g_cmdline;
+static int g_selftest;
 
 const void *g_ramdisk;
 uint64_t g_ramdisk_len;
@@ -44,6 +45,11 @@ void k_late_report(void) {
     uva_stats_str(u, (int)sizeof(u));
     kprintf("[QK] 五秒复述：版本 %s，任务 %d 个，%s\n",
             QK_VERSION, sched_count(), u);
+}
+
+/* b132：自检模式下允许桌面自己关机，宿主机才做得到"开机-自检-自己关"一键回归 */
+int k_selftest(void) {
+    return g_selftest;
 }
 
 uint64_t hhdm_offset(void) {
@@ -120,6 +126,7 @@ void kmain_main(void) {
             f++;
         }
         if (hit) {
+            g_selftest = 1;
             k_env_add("QK_SELFTEST=1");
             kprintf("[boot] 自检开关打开：桌面起来后跑 mtest/cowtest/fdtest/extest\n");
         }
