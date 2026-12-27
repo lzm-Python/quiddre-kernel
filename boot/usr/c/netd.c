@@ -1283,6 +1283,17 @@ int main(void) {
                     continue;
                 }
             }
+        } else if (q.op == QK_NET_TCP_STAT) {
+            /* b65：把状态机的 recv 计数交出去。tlsd 在自证末尾问一次，
+             * 这样 e1000 这条 netd 路径也能看见"转了几轮、多少次空转"。 */
+            static unsigned char st[8];
+            wr32(st, (unsigned)qktcp_recv_rounds);
+            wr32(st + 4, (unsigned)qktcp_recv_slow);
+            rep.status = 0;
+            rep.len = 8;
+            sys_write(4, &rep, sizeof(rep));
+            sys_write(4, st, 8);
+            continue;
         } else if (q.op == QK_NET_TCP_CLOSE) {
             unsigned char body[4];
             if (q.len != 4 || !read_body(body, 4)) {

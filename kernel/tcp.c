@@ -252,6 +252,21 @@ int tcp_user_bridge(unsigned op, const unsigned char *in, unsigned len,
         uint32_t to = timeout_ms > 0 ? (uint32_t)timeout_ms : 2000u;
         return net_ping(in, seq, to) == 0 ? 0 : -1;
     }
+    case QK_NET_TCP_STAT: {
+        /* 本地这份状态机的 recv 计数 */
+        extern unsigned long qktcp_recv_rounds;
+        extern unsigned long qktcp_recv_slow;
+        if (omax < 8) {
+            return -22;
+        }
+        uint32_t r = (uint32_t)qktcp_recv_rounds;
+        uint32_t s = (uint32_t)qktcp_recv_slow;
+        for (int i = 0; i < 4; i++) {
+            out[i] = (unsigned char)((r >> (8 * i)) & 0xFF);
+            out[4 + i] = (unsigned char)((s >> (8 * i)) & 0xFF);
+        }
+        return 8;
+    }
     default:
         return -95;
     }

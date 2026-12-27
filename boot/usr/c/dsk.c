@@ -6253,6 +6253,45 @@ static void update_hover(void) {
 
 /* ---------------- main ---------------- */
 
+/* b131：开机自检。引导器命令行带 qk.selftest 时，桌面起来后自己把这四支
+ * 自证程序依次跑一遍，每支的返回码和总账都打到终端（同时走串口），
+ * 真机上不用键盘也能拿到回归结果。 */
+static const char *g_st_names[4] = { "mtest", "cowtest", "fdtest", "extest" };
+static int g_st_idx = -1;
+static int g_st_pass;
+static int g_st_fail;
+
+static void st_start_next(void) {
+    if (g_st_idx < 0 || g_st_idx >= 4) {
+        return;
+    }
+    char b[64];
+    int j = 0;
+    const char *p = "自检 ";
+    while (*p) {
+        b[j++] = *p++;
+    }
+    char n[8];
+    utoa10((unsigned)(g_st_idx + 1), n);
+    for (int q = 0; n[q]; q++) {
+        b[j++] = n[q];
+    }
+    b[j++] = '/';
+    b[j++] = '4';
+    b[j++] = ' ';
+    const char *nm = g_st_names[g_st_idx];
+    for (int q = 0; nm[q]; q++) {
+        b[j++] = nm[q];
+    }
+    b[j++] = '.';
+    b[j++] = '.';
+    b[j++] = '.';
+    b[j] = 0;
+    term_out(b, term_cols() * FONT_W);
+    printf("[dsk] 自检启动：%s\n", nm);
+    cmd_run(nm);
+}
+
 int main(void) {
     struct screen_info si;
     if (sys_screen_map(&si) < 0) {
@@ -6396,6 +6435,14 @@ int main(void) {
     int rec[4];
     unsigned long last_clock = 0;
     prox_init();
+    /* b131：自检开关来自引导器命令行（内核把它挂成环境变量） */
+    if (getenv("QK_SELFTEST")) {
+        g_st_idx = 0;
+        g_st_pass = 0;
+        g_st_fail = 0;
+        printf("[dsk] 自检模式：命令行带了 qk.selftest\n");
+        st_start_next();
+    }
     while (!g_quit) {
         int changed = 0;
         /* b122：只敲字不动内容时，终端只刷输入行那一横条 */
@@ -6426,6 +6473,42 @@ int main(void) {
             term_push(b);
             changed = 1;
             pd_win(WIN_TERM);
+            /* b131：自检收账——一个程序一个程序往下推，最后打总账 */
+            if (g_st_idx >= 0) {
+                if (code == 0) {
+                    g_st_pass++;
+                } else {
+                    g_st_fail++;
+                }
+                printf("[dsk] 自检结果：%s 返回码 %d\n", g_st_names[g_st_idx], code);
+                g_st_idx++;
+                if (g_st_idx < 4) {
+                    st_start_next();
+                } else {
+                    g_st_idx = -1;
+                    int all = g_st_pass;
+                    printf("[dsk] 自检总账：%d/4 通过，%d 失败\n", all, g_st_fail);
+                    char t[64];
+                    int j2 = 0;
+                    const char *p3 = "自检总账：";
+                    while (*p3) {
+                        t[j2++] = *p3++;
+                    }
+                    char n2[8];
+                    utoa10((unsigned)all, n2);
+                    for (int q = 0; n2[q]; q++) {
+                        t[j2++] = n2[q];
+                    }
+                    t[j2++] = '/';
+                    t[j2++] = '4';
+                    const char *p4 = " 通过";
+                    while (*p4) {
+                        t[j2++] = *p4++;
+                    }
+                    t[j2] = 0;
+                    term_push(t);
+                }
+            }
             int dead_tid = (int)((reaped >> 8) & 0xFF);
             for (int wi = 0; wi < NWIN; wi++) {
                 if (wins[wi].kind == 2 && wins[wi].tid == dead_tid) {

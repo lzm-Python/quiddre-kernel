@@ -163,7 +163,7 @@ static int ustr_len(const char *s) {
  * 名字和参数都按 C 字符串拷进去，长度由调用方保证。 */
 /* 开机就定的那份环境变量。现在只有内核给的静态几项，
  * 以后谁要 setenv 就把它搬成每任务一份，函数形状不用再动。 */
-static const char *const k_env_default[] = {
+static const char *k_env_tbl[10] = {
     "QK_VERSION=0.3",
     "QK_OS=Quiddre VEK",
     "HOME=/",
@@ -172,6 +172,18 @@ static const char *const k_env_default[] = {
     "USER=root",
     0
 };
+
+/* b131：后加的环境项（现在只有自检开关）。只允许追加，表满就忽略 */
+void k_env_add(const char *kv) {
+    int i = 0;
+    while (i < 9 && k_env_tbl[i]) {
+        i++;
+    }
+    if (i < 9) {
+        k_env_tbl[i] = kv;
+        k_env_tbl[i + 1] = 0;
+    }
+}
 
 /* 在用户栈顶摆一份 System V 形状的参数块：
  *   [argc][argv[0] 程序名][argv[1] 参数行][NULL][envp[0]..[n-1]][NULL]
@@ -183,7 +195,7 @@ uint64_t user_argv_stack(uint64_t pml4, uint64_t stack_top, const char *name,
     int nlen = ustr_len(name) + 1;
     int alen = ustr_len(arg) ? ustr_len(arg) + 1 : 0;
     if (!env) {
-        env = k_env_default;
+        env = k_env_tbl;
     }
     int en = 0;
     while (env[en] && en < 24) {

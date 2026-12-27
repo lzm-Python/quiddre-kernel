@@ -413,6 +413,12 @@ void sched_switch_from(struct regs *r) {
 
 /* 每个时钟中断进来 */
 void sched_tick(struct regs *r) {
+    /* b131：五秒一次复述，真机串口晚挂也能拿到内核现状 */
+    static int late_rep;
+    if (!late_rep && timer_ticks() >= 5000) {
+        late_rep = 1;
+        k_late_report();
+    }
     if (g_current < 0) {
         return;
     }

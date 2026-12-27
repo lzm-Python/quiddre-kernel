@@ -218,6 +218,13 @@ static int svc_serve(void) {
             kprintf("[tlsd] 开机自证三次都没成（服务照常开着，等客户端来问）\n");
         }
         {
+            unsigned rd = 0, sl = 0;
+            extern int net_tcp_stat(unsigned *rounds, unsigned *slow);
+            if (net_tcp_stat(&rd, &sl)) {
+                kprintf("[tlsd] TCP 状态机 recv：累计 %u 轮，50 轮空转 %u 次\n", rd, sl);
+            }
+        }
+        {
             extern int g_rpc_count;
             extern unsigned long g_rpc_ms;
             extern int g_rpc_n[12];

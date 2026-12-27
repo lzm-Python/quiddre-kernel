@@ -54,7 +54,8 @@ enum {
     QK_NET_TCP_OPEN = 8,  /* 体入 {ip[4], port[2], 2 保留}，体出 conn[4] */
     QK_NET_TCP_SEND = 9,  /* 体入 conn[4] + 负载，status 0 = 整段发完 */
     QK_NET_TCP_RECV = 10, /* 体入 {conn[4], timeout_ms[4]}，体出数据；-9 = 超时，len 0 = 对端关了 */
-    QK_NET_TCP_CLOSE = 11 /* 体入 conn[4] */
+    QK_NET_TCP_CLOSE = 11, /* 体入 conn[4] */
+    QK_NET_TCP_STAT = 12   /* b65：无体入，体出 {rounds[4], slow[4]}，TCP 状态机的 recv 计数 */
 };
 
 _Static_assert(sizeof(struct qk_netreq) == 8, "qk_netreq 必须是 8 字节");

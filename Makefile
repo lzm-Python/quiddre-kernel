@@ -166,6 +166,10 @@ iso: all $(LIMINE) $(QFS)
 	cp $(KERNEL) $(ISODIR)/boot/qk.elf
 	cp $(QFS) $(ISODIR)/boot/qfs.img
 	cp boot/limine.conf $(ISODIR)/boot/limine.conf
+	@if [ -n "$(SELFTEST)" ]; then \
+		printf '    cmdline: qk.selftest=1\n' >> $(ISODIR)/boot/limine.conf; \
+		echo "selftest build: cmdline qk.selftest=1 已写进引导配置"; \
+	fi
 	cp boot/limine/limine-bios.sys boot/limine/limine-bios-cd.bin boot/limine/limine-uefi-cd.bin $(ISODIR)/boot/limine/
 	cp boot/limine/BOOTX64.EFI $(ISODIR)/EFI/BOOT/
 	$(XORRISO) -as mkisofs -b boot/limine/limine-bios-cd.bin \

@@ -204,6 +204,27 @@ int net_resolve(const char *name, uint8_t ip[4], uint32_t timeout_ms) {
     return 1;
 }
 
+/* b65：问一次 TCP 状态机的 recv 计数（netd 那条路是问 netd，本地桥是问内核） */
+int net_tcp_stat(unsigned *rounds, unsigned *slow) {
+    unsigned char out[8];
+    int rc = nc_do(QK_NET_TCP_STAT, 0, 0, out, 8, 0);
+    if (rc != 8) {
+        return 0;
+    }
+    unsigned r = 0, sl = 0;
+    for (int i = 0; i < 4; i++) {
+        r |= (unsigned)out[i] << (8 * i);
+        sl |= (unsigned)out[4 + i] << (8 * i);
+    }
+    if (rounds) {
+        *rounds = r;
+    }
+    if (slow) {
+        *slow = sl;
+    }
+    return 1;
+}
+
 #define UTCP_MAX 4
 static struct {
     int used;

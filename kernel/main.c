@@ -15,6 +15,14 @@ static volatile struct limine_module_request module_request = {
     .revision = 0,
 };
 
+/* b131：引导器命令行。真机没法敲键盘，自检开关只能从这里来 */
+static volatile struct limine_executable_cmdline_request cmdline_request = {
+    .id = LIMINE_EXECUTABLE_CMDLINE_REQUEST_ID,
+    .revision = 0,
+};
+
+const char *g_cmdline;
+
 const void *g_ramdisk;
 uint64_t g_ramdisk_len;
 
@@ -27,6 +35,15 @@ static void fs_take_module(void) {
         kprintf("[boot] ramdisk: %s, %lu KiB (given to fsd.qe)\n",
                 f->path ? f->path : "?", (unsigned long)(f->size / 1024));
     }
+}
+
+/* b131：真机串口常常是开机后才挂上文件，早期内核日志会丢。
+ * 桌面稳定运行 5 秒后再复述一遍关键情况，晚挂的串口也能拿到一份。 */
+void k_late_report(void) {
+    char u[128];
+    uva_stats_str(u, (int)sizeof(u));
+    kprintf("[QK] 五秒复述：版本 %s，任务 %d 个，%s\n",
+            QK_VERSION, sched_count(), u);
 }
 
 uint64_t hhdm_offset(void) {
@@ -80,6 +97,35 @@ void kmain_main(void) {
     keyboard_init();
     mouse_init();
     fs_take_module();
+
+    /* b131：留下命令行；带 qk.selftest 就登记成环境变量，
+     * 桌面起来后自己跑那几支自证程序，结果走串口。 */
+    if (cmdline_request.response && cmdline_request.response->cmdline) {
+        g_cmdline = cmdline_request.response->cmdline;
+    }
+    if (g_cmdline && g_cmdline[0]) {
+        kprintf("[boot] cmdline: %s\n", g_cmdline);
+        const char *f = g_cmdline;
+        int hit = 0;
+        while (*f) {
+            const char *k = "qk.selftest";
+            int i = 0;
+            while (k[i] && f[i] == k[i]) {
+                i++;
+            }
+            if (!k[i]) {
+                hit = 1;
+                break;
+            }
+            f++;
+        }
+        if (hit) {
+            k_env_add("QK_SELFTEST=1");
+            kprintf("[boot] 自检开关打开：桌面起来后跑 mtest/cowtest/fdtest/extest\n");
+        }
+    } else {
+        kprintf("[boot] cmdline: (空)\n");
+    }
 
     /* 第二十一批：网卡只在这里认一次。认到了就起一个自检线程，
      * 认不到整段安静跳过——没有网卡不该影响一台单机桌面。 */

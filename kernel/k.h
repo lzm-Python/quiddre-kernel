@@ -612,6 +612,8 @@ struct ahci_share {
 
 /* elf.c */
 int elf_run(const char *name);
+void k_env_add(const char *kv);
+void k_late_report(void);
 uint64_t user_argv_stack(uint64_t pml4, uint64_t stack_top, const char *name,
                          const char *args, const char *const *env);
 int elf_build_space(const char *name, const uint8_t *blob, uint64_t size,
