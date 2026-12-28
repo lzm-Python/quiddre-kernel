@@ -1589,6 +1589,15 @@ void syscall_dispatch(struct regs *r) {
         r->rax = (uint64_t)n;
         return;
     }
+    case 85: { /* kbd_inject(sc)：USB 键盘属主把扫描码注入键盘管道 */
+        if (ldev_owner(3) != sched_current()) {
+            r->rax = (uint64_t)-16;
+            return;
+        }
+        kbd_inject_scancode((unsigned char)(r->rdi & 0xFF));
+        r->rax = 0;
+        return;
+    }
     case 67: { /* dev_enum(uva,max)：一行一个 PCI 设备，给 ring3 驱动的枚举用 */
         char *b = (char *)kmalloc(1400);
         if (!b) {

@@ -176,6 +176,10 @@ long sys_mm_info(void *buf, long max) { return sc6(79, (long)buf, max, 0); }
 long sys_exec(const char *path, const char *args) { return sc6(80, (long)path, (long)args, 0); }
 long sys_mmio_map(unsigned long phys, long len) { return sc6(57, (long)phys, len, 0); }
 
+long sys_kbd_inject(unsigned char sc) {
+    return sc6(85, (long)sc, 0, 0);
+}
+
 void *sys_dma_alloc(int pages, unsigned long *phys) {
     long r = sc6(62, pages, (long)phys, 0);
     return (void *)r;

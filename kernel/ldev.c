@@ -46,7 +46,18 @@ void ldev_init(void) {
     g_ld[g_n].p = 0;
     g_ld[g_n].events = 0;
     g_n++;
-    kprintf("[ldev] %d 个老硬件立了所有权表（kbd irq1 / mouse irq12）\n", g_n);
+    /* 3 号不是 PS/2 口上的东西，是给 USB 键盘留的一张牌子：
+       谁认领它，谁才有权把自己的报告翻成扫描码注入键盘管道。
+       没有 irq，也不给 I/O 位图。 */
+    g_ld[g_n].used = 1;
+    g_ld[g_n].id = 3;
+    g_ld[g_n].owner = -1;
+    g_ld[g_n].irq = -1;
+    g_ld[g_n].name = "uskb";
+    g_ld[g_n].p = 0;
+    g_ld[g_n].events = 0;
+    g_n++;
+    kprintf("[ldev] %d 个硬件立了所有权表（kbd irq1 / mouse irq12 / uskb 无 irq）\n", g_n);
 }
 
 static struct ldev *find(int id) {
@@ -98,8 +109,14 @@ int ldev_claim(int tid, int id) {
         return -12;
     }
     e->owner = tid;
-    ioport_grant(tid, 0x60, 0x64); /* b135：端口跟着所有权一起交出去 */
-    kprintf("[ldev] task %d 认领 %s（irq %d），事件走 fd %d\n", tid, e->name, e->irq, fd);
+    if (e->irq > 0) {
+        ioport_grant(tid, 0x60, 0x64); /* b135：端口跟着所有权一起交出去 */
+    }
+    if (e->irq > 0) {
+        kprintf("[ldev] task %d 认领 %s（irq %d），事件走 fd %d\n", tid, e->name, e->irq, fd);
+    } else {
+        kprintf("[ldev] task %d 认领 %s（无 irq），注入权一并给它\n", tid, e->name);
+    }
     return fd;
 }
 

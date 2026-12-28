@@ -42,6 +42,7 @@
 #define TRB_LINK        6
 #define TRB_ENABLE_SLOT 9
 #define TRB_ADDRESS_DEV 11
+#define TRB_CONFIG_EP   12
 #define TRB_EV_XFER     32
 #define TRB_EV_CMD      33
 #define TRB_NOOP        23
@@ -337,8 +338,146 @@ static int port_reset(int port, int *speed_out) {
     return 1;
 }
 
+
+/* ---------------- 一个已经配好的 HID 设备 ---------------- */
+struct udev {
+    int slot, iface, ep, mps, interval, kind, cfgval, mps0, dci;
+};
+
+static struct ring g_inr;
+static unsigned long g_rbuf_phys;
+static unsigned char *g_rbuf;
+static int g_slot_cur, g_dci_cur;
+static unsigned char g_prev[8];
+
+static const unsigned char g_alpha[26] = {0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22,
+                                          0x23, 0x17, 0x24, 0x25, 0x26, 0x32, 0x31,
+                                          0x18, 0x19, 0x10, 0x13, 0x1F, 0x14, 0x16,
+                                          0x2F, 0x11, 0x2D, 0x15, 0x2C};
+static const unsigned char g_digit[10] = {0x02, 0x03, 0x04, 0x05, 0x06,
+                                          0x07, 0x08, 0x09, 0x0A, 0x0B};
+
+/* HID usage -> PS/2 set1 扫描码；*e0 表示要 0xE0 前缀 */
+static int hid_sc(unsigned char u, unsigned char *sc, int *e0) {
+    *e0 = 0;
+    if (u >= 0x04 && u <= 0x1D) {
+        *sc = g_alpha[u - 0x04];
+        return 0;
+    }
+    if (u >= 0x1E && u <= 0x27) {
+        *sc = g_digit[u - 0x1E];
+        return 0;
+    }
+    if (u >= 0x3A && u <= 0x45) {
+        *sc = (unsigned char)(0x3B + (u - 0x3A));
+        return 0;
+    }
+    switch (u) {
+    case 0x28: *sc = 0x1C; return 0;
+    case 0x29: *sc = 0x01; return 0;
+    case 0x2A: *sc = 0x0E; return 0;
+    case 0x2B: *sc = 0x0F; return 0;
+    case 0x2C: *sc = 0x39; return 0;
+    case 0x2D: *sc = 0x0C; return 0;
+    case 0x2E: *sc = 0x0D; return 0;
+    case 0x2F: *sc = 0x1A; return 0;
+    case 0x30: *sc = 0x1B; return 0;
+    case 0x31: *sc = 0x2B; return 0;
+    case 0x33: *sc = 0x27; return 0;
+    case 0x34: *sc = 0x28; return 0;
+    case 0x35: *sc = 0x29; return 0;
+    case 0x36: *sc = 0x33; return 0;
+    case 0x37: *sc = 0x34; return 0;
+    case 0x38: *sc = 0x35; return 0;
+    case 0x39: *sc = 0x3A; return 0;
+    case 0x49: *sc = 0x52; *e0 = 1; return 0;
+    case 0x4A: *sc = 0x53; *e0 = 1; return 0;
+    case 0x4B: *sc = 0x47; *e0 = 1; return 0;
+    case 0x4C: *sc = 0x4F; *e0 = 1; return 0;
+    case 0x4D: *sc = 0x49; *e0 = 1; return 0;
+    case 0x4E: *sc = 0x51; *e0 = 1; return 0;
+    case 0x4F: *sc = 0x4D; *e0 = 1; return 0;
+    case 0x50: *sc = 0x4B; *e0 = 1; return 0;
+    case 0x51: *sc = 0x50; *e0 = 1; return 0;
+    case 0x52: *sc = 0x48; *e0 = 1; return 0;
+    default: return -1;
+    }
+}
+
+static void put_key(unsigned char usage, int brk) {
+    unsigned char sc;
+    int e0;
+    if (hid_sc(usage, &sc, &e0) < 0) {
+        return;
+    }
+    if (e0) {
+        sys_kbd_inject(0xE0);
+    }
+    sys_kbd_inject(brk ? (unsigned char)(sc | 0x80) : sc);
+}
+
+static int rep_has(const unsigned char *six, unsigned char k) {
+    for (int i = 0; i < 6; i++) {
+        if (six[i] == k) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* boot 协议键盘报告：8 字节，[0] 修饰键位图，[2..7] 同时按下的键 */
+static int feed_report(const unsigned char *r, int verbose) {
+    unsigned char m = r[0], pm = g_prev[0];
+    static const unsigned char modbit[4] = {0, 1, 2, 5};
+    static const unsigned char modsc[4] = {0x1D, 0x2A, 0x38, 0x36};
+    int injected = 0;
+    for (int i = 0; i < 4; i++) {
+        int now = (m >> modbit[i]) & 1;
+        int was = (pm >> modbit[i]) & 1;
+        if (now && !was) {
+            sys_kbd_inject(modsc[i]);
+            injected++;
+        } else if (!now && was) {
+            sys_kbd_inject((unsigned char)(modsc[i] | 0x80));
+            injected++;
+        }
+    }
+    for (int i = 0; i < 6; i++) {
+        unsigned char old = g_prev[2 + i];
+        if (old && !rep_has(r + 2, old)) {
+            put_key(old, 1);
+            injected++;
+        }
+    }
+    for (int i = 0; i < 6; i++) {
+        unsigned char k = r[2 + i];
+        if (k && !rep_has(g_prev + 2, k)) {
+            put_key(k, 0);
+            injected++;
+            if (verbose) {
+                printf("[drvusb] 按键 usage %02x -> 已注入\n", k);
+            }
+        }
+    }
+    for (int i = 0; i < 8; i++) {
+        g_prev[i] = r[i];
+    }
+    return injected;
+}
+
+static void arm_in(void) {
+    struct trb *t = ring_next(&g_inr);
+    t->p0 = (unsigned)g_rbuf_phys;
+    t->p1 = (unsigned)(g_rbuf_phys >> 32);
+    t->st = (unsigned)8;
+    t->fl = (TRB_NORMAL << 10) | (1u << 5) | g_inr.cyc;
+    __sync_synchronize();
+    db_ring(g_slot_cur, g_dci_cur);
+}
+
 /* 一个设备：ENABLE_SLOT → 输入上下文 → ADDRESS_DEVICE → 读描述符 */
-static int bring_up(int port, int speed, unsigned long buf_phys, unsigned char *buf) {
+static int bring_up(int port, int speed, unsigned long buf_phys, unsigned char *buf,
+                    struct udev *out) {
     unsigned code = 0, got_slot = 0;
     if (!cmd_submit(0, 0, TRB_ENABLE_SLOT, 0, &code, &got_slot)) {
         printf("[drvusb] 端口 %d：ENABLE_SLOT 没有事件\n", port);
@@ -408,8 +547,99 @@ static int bring_up(int port, int speed, unsigned long buf_phys, unsigned char *
         printf("[drvusb] slot %u：读配置描述符失败\n", got_slot);
         return 0;
     }
-    printf("[drvusb] 配置描述符：总长 %u 字节，接口数 %d，配置值 %d\n",
-           (unsigned)buf[2] | ((unsigned)buf[3] << 8), buf[4], buf[5]);
+    int total = (int)buf[2] | ((int)buf[3] << 8);
+    if (total < 9 || total > 4096) {
+        printf("[drvusb] slot %u：配置描述符总长不合理 %d\n", got_slot, total);
+        return 0;
+    }
+    if (ctrl_xfer((int)got_slot, buf, buf_phys, 0x80, 6, 0x0200, 0, total, mps) < 0) {
+        printf("[drvusb] slot %u：读完整配置描述符(%d)失败\n", got_slot, total);
+        return 0;
+    }
+    int iface = -1, cls = 0, proto = 0, ep = 0, epmps = 0, epint = 8, cfgval = buf[5];
+    int off = 0;
+    while (off + 2 <= total) {
+        int len = buf[off];
+        int type = buf[off + 1];
+        if (len <= 0) {
+            break;
+        }
+        if (type == 4 && len >= 9) {
+            iface = buf[off + 2];
+            cls = buf[off + 5];
+            proto = buf[off + 7];
+        } else if (type == 5 && len >= 7) {
+            int addr = buf[off + 2];
+            if ((buf[off + 3] & 0x03) == 0x03 && (addr & 0x80)) {
+                ep = addr & 0x0F;
+                epmps = (buf[off + 4] | (buf[off + 5] << 8)) & 0x7FF;
+                epint = buf[off + 6];
+            }
+        }
+        off += len;
+    }
+    printf("[drvusb] 配置描述符：总长 %d 字节，接口数 %d，配置值 %d\n", total, buf[4], cfgval);
+    if (cls != 3 || iface < 0 || !ep) {
+        printf("[drvusb] slot %u 不是 HID 输入设备（接口类 %d）\n", got_slot, cls);
+        out->kind = 0;
+        return 1;
+    }
+    out->slot = (int)got_slot;
+    out->iface = iface;
+    out->ep = ep;
+    out->mps = epmps ? epmps : 8;
+    out->interval = epint;
+    out->kind = (proto == 2) ? 2 : 1;
+    out->cfgval = cfgval;
+    out->mps0 = mps;
+    out->dci = 2 * ep + 1;
+    printf("[drvusb] HID %s：接口 %d，中断 IN 端点 0x%02x，包长 %d，间隔 %d\n",
+           out->kind == 2 ? "鼠标" : "键盘", iface, 0x80 | ep, out->mps, epint);
+
+    /* SET_CONFIGURATION */
+    if (ctrl_xfer((int)got_slot, buf, buf_phys, 0x00, 9, cfgval, 0, 0, mps) < 0) {
+        printf("[drvusb] slot %u：SET_CONFIGURATION 失败\n", got_slot);
+        return 0;
+    }
+    /* boot 协议：键盘固定 8 字节报告 */
+    if (out->kind == 1) {
+        ctrl_xfer((int)got_slot, buf, buf_phys, 0x21, 0x0B, 0, iface, 0, mps);
+    }
+
+    /* CONFIGURE_ENDPOINT：把中断 IN 端点配上 */
+    unsigned long inr_p = 0, rbuf_p = 0;
+    struct trb *inrt = (struct trb *)dpage(&inr_p);
+    unsigned char *rbuf = (unsigned char *)dpage(&rbuf_p);
+    if (!inrt || !rbuf || !ic || !dc) {
+        printf("[drvusb] 端点页不够\n");
+        return 0;
+    }
+    ring_init(&g_inr, inrt, inr_p, 64);
+    g_rbuf_phys = rbuf_p;
+    g_rbuf = rbuf;
+
+    for (int i = 0; i < 1024; i++) {
+        ic[i] = 0;
+    }
+    ic[0] = 0;
+    ic[1] = 1u | (1u << out->dci);
+    unsigned *sctx = ic + g_ctxdw;
+    for (unsigned i = 0; i < g_ctxdw; i++) {
+        sctx[i] = dc[i];
+    }
+    unsigned *epc = ic + g_ctxdw * (unsigned)(out->dci + 1);
+    epc[0] = (unsigned)(epint & 0xFF) << 16;
+    epc[1] = (3u << 1) | (7u << 3) | ((unsigned)out->mps << 16);
+    epc[2] = (unsigned)inr_p | 1u;
+    epc[3] = (unsigned)(inr_p >> 32);
+    epc[4] = (unsigned)out->mps;
+
+    if (!cmd_submit(ic_p, 0, TRB_CONFIG_EP, (int)got_slot, &code, 0) || code != 1) {
+        printf("[drvusb] slot %u：CONFIGURE_ENDPOINT 失败码 %u\n", got_slot, code);
+        return 0;
+    }
+    g_slot_cur = (int)got_slot;
+    g_dci_cur = out->dci;
     return 1;
 }
 
@@ -589,9 +819,50 @@ int main(void) {
             continue;
         }
         printf("[drvusb] 端口 %d 复位完成，speed id %d\n", p, speed);
-        if (bring_up(p, speed, buf_p, buf)) {
-            devs++;
+        struct udev u;
+        for (int i = 0; i < (int)sizeof(u); i++) {
+            ((unsigned char *)&u)[i] = 0;
         }
+        if (!bring_up(p, speed, buf_p, buf, &u)) {
+            continue;
+        }
+        if (u.kind == 0) {
+            continue;
+        }
+        if (u.kind != 1) {
+            printf("[drvusb] 这块是鼠标，报告翻译留给下一版\n");
+            continue;
+        }
+        long fd = sys_ldev_claim(3);
+        printf("[drvusb] 认领 uskb -> fd %d\n", (int)fd);
+        if (fd < 0) {
+            continue;
+        }
+        printf("[drvusb] 键盘已就绪，等报告（按键会注入键盘管道）\n");
+        int reports = 0;
+        unsigned long t0 = sys_uptime();
+        arm_in();
+        while (reports < 40 && sys_uptime() - t0 < 25000) {
+            struct trb ev;
+            if (!ev_poll(&ev, 8)) {
+                sys_sleep(2);
+                continue;
+            }
+            unsigned et = (ev.fl >> 10) & 0x3F;
+            if (et != TRB_EV_XFER || (int)((ev.fl >> 24) & 0xFF) != g_slot_cur) {
+                continue;
+            }
+            unsigned c = (ev.st >> 24) & 0xFF;
+            if (c != 1 && c != 13) {
+                printf("[drvusb] 报告传输失败码 %u\n", c);
+                continue;
+            }
+            reports++;
+            feed_report(g_rbuf, reports <= 12);
+            arm_in();
+        }
+        printf("[drvusb] 收到 %d 份键盘报告\n", reports);
+        devs++;
     }
     printf("[drvusb] 一共枚举出 %d 个设备\n", devs);
     sys_dev_release(pick.idx);

@@ -56,6 +56,7 @@ long sys_mm_info(void *buf, long max);
 long sys_exec(const char *path, const char *args);
 long sys_mmio_map(unsigned long phys, long len);
 void *sys_dma_alloc(int pages, unsigned long *phys);
+long sys_kbd_inject(unsigned char sc);
 long sys_readdir(char *buf, int max);
 long sys_spawn_image(const void *img, unsigned len, const char *args);
 long sys_spawn_image2(const void *img, unsigned len, const char *args, const char *name);
