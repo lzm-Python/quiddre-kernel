@@ -340,10 +340,53 @@ int kfile_inherit_all(int from_tid, int to_tid) {
     return n;
 }
 
+int kfile_task_fds(int tid) {
+    if (tid < 0 || tid >= FD_TASKS) {
+        return 0;
+    }
+    int n = 0;
+    for (int i = 0; i < MAX_FD; i++) {
+        if (g_fd[tid][i]) {
+            n++;
+        }
+    }
+    return n;
+}
+
+/* 每任务句柄用量：一行 "t<tid> fds=<n>"，只列还挂着句柄的任务 */
+int kfile_task_fd_report(char *b, int max) {
+    int n = 0;
+    for (int t = 0; t < FD_TASKS && n < max - 24; t++) {
+        int used = kfile_task_fds(t);
+        if (!used) {
+            continue;
+        }
+        char *p = b + n;
+        *p++ = 't';
+        if (t >= 10) {
+            *p++ = (char)('0' + t / 10);
+        }
+        *p++ = (char)('0' + t % 10);
+        *p++ = ' ';
+        *p++ = 'f';
+        *p++ = 'd';
+        *p++ = 's';
+        *p++ = '=';
+        if (used >= 10) {
+            *p++ = (char)('0' + used / 10);
+        }
+        *p++ = (char)('0' + used % 10);
+        *p++ = '\n';
+        n = (int)(p - b);
+    }
+    return n;
+}
+
 void kfile_close_all(int tid) {
     if (tid < 0 || tid >= FD_TASKS) {
         return;
     }
+    int had = kfile_task_fds(tid);
     for (int i = 0; i < MAX_FD; i++) {
         struct kfile *f = g_fd[tid][i];
         if (!f) {
@@ -351,6 +394,10 @@ void kfile_close_all(int tid) {
         }
         g_fd[tid][i] = 0;
         kobj_unref(f);
+    }
+    /* QK 0.3 句柄表审计：退场时必须收干净，收不干净就是有谁漏了关 */
+    if (had > 0) {
+        kprintf("[file] task %d 退场回收 %d 个句柄，余 %d\n", tid, had, kfile_task_fds(tid));
     }
 }
 

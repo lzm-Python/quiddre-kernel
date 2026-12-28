@@ -156,6 +156,15 @@ int main(void) {
         sys_close(q[0]);
         sys_close(q[1]);
     }
+    /* 每任务视图：sys_fd_stats 末尾会带 "t<tid> fds=<n>" 行，打出来存档 */
+    {
+        char sb[256];
+        long sn = sys_fd_stats(sb, (long)sizeof(sb));
+        if (sn > 0) {
+            p("[fdtest] 句柄现场：");
+            sys_write(1, sb, (size_t)sn);
+        }
+    }
     long after = objs_now();
     long refs_after = refs_now();
     p("[fdtest] 200 轮开关：对象 ");
@@ -167,6 +176,31 @@ int main(void) {
     p("，失败 ");
     pdec(fail);
     p("\n");
+    /* 4. 退场审计：子进程攥着 4 个句柄不关就走人，内核要在它退场时收干净，
+     *    池子回到基线（收不干净就会留 4 个对象漂在外头） */
+    {
+        long kid = sys_fork();
+        if (kid == 0) {
+            int a[2], c[2];
+            sys_pipe(a);
+            sys_pipe(c);
+            sys_exit(0);        /* 故意不 close，交给内核退场路径收 */
+        }
+        if (kid > 0) {
+            int code;
+            sys_wait(kid, &code);
+        }
+        long leaked = objs_now();
+        p("[fdtest] 带走 4 个句柄的进程退场后，对象 ");
+        pdec(leaked);
+        p("（基线 ");
+        pdec(before);
+        p("）\n");
+        if (leaked != before) {
+            p("[fdtest] 不对：退场回收漏了\n");
+            return 1;
+        }
+    }
     if (after == before && refs_after == r0) {
         p("[fdtest] 通过：句柄池没有漏，引用计数收放平衡\n");
     } else {

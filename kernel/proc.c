@@ -1436,6 +1436,8 @@ void syscall_dispatch(struct regs *r) {
             b[n++] = t[--k];
         }
         b[n++] = '\n';
+        /* 每任务一行：句柄是进程私有的，谁的表现在挂几个一目了然 */
+        n += kfile_task_fd_report(b + n, (int)sizeof(b) - n);
         if (user_mem_out(r->rdi, b, (uint32_t)n) != 0) {
             r->rax = (uint64_t)-14;
             return;
