@@ -735,10 +735,18 @@ static void attach_port(int p, unsigned long buf_p, unsigned char *buf) {
 
 int main(void) {
     static char tab[2048];
-    long n = sys_dev_enum(tab, (long)sizeof(tab) - 1);
+    long n;
+    /* b147：控制器不在（机器没 xHCI / 卡还没枚举出来）就等着，别退。
+     * 以前这里直接 return，监管者一重启就是满屏刷；现在轮询等卡出现，
+     * 插上后自动认领，驱动崩溃也有 init 兜着重启。 */
+  wait_ctrl:
+    for (;;) {
+    n = sys_dev_enum(tab, (long)sizeof(tab) - 1);
     if (n <= 0) {
-        puts("[drvusb] 没有 PCI 设备表\n");
-        return 1;
+        sys_sleep(500);
+        continue;
+    }
+    break;
     }
     struct dev d, pick;
     int found = 0, k = 0;
@@ -757,8 +765,13 @@ int main(void) {
         k = j + 1;
     }
     if (!found) {
-        printf("[drvusb] 没找到 xHCI 控制器（class 0C progIF 30）\n");
-        return 0;
+        static int said = 0;
+        if (!said) {
+            printf("[drvusb] 暂时没有 xHCI 控制器，等着\n");
+            said = 1;
+        }
+        sys_sleep(500);
+        goto wait_ctrl;
     }
     printf("[drvusb] xHCI %02x:%02x.%x %04x:%04x BAR0=%08x\n", pick.bus, pick.slot, pick.func,
            pick.vend, pick.dev, (unsigned)pick.bar[0]);

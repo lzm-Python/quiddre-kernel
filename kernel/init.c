@@ -15,6 +15,7 @@ static int g_kbd_tid = -1;
 static int g_msd_tid = -1;
 static int g_drv_tid = -1;
 static int g_wm_tid = -1;
+static int g_usb_tid = -1;
 static int g_wm_runs;
 
 static int blob_task(const char *name, struct pipe *feed, int feed_fd) {
@@ -124,8 +125,8 @@ void init_task(void) {
     kprintf("[init] drvhost.qe -> task %d（认领键盘）\n", g_drv_tid);
 
     /* b136：USB 控制器探针。只认领 + 读登记位，不碰运行环，跟内核那套并存 */
-    int usb_tid = blob_task("drvusb.qe", 0, -1);
-    kprintf("[init] drvusb.qe -> task %d\n", usb_tid);
+    g_usb_tid = blob_task("drvusb.qe", 0, -1);
+    kprintf("[init] drvusb.qe -> task %d\n", g_usb_tid);
 
     if (start_ui() != 0) {
         /* 界面拉不起来也不能崩，内核自己活着等下一次 */
@@ -147,6 +148,10 @@ void init_task(void) {
         if (dead(g_drv_tid)) {
             g_drv_tid = blob_task("drvhost.qe", 0, -1);
             kprintf("[init] drvhost.qe restarted -> task %d\n", g_drv_tid);
+        }
+        if (dead(g_usb_tid)) {
+            g_usb_tid = blob_task("drvusb.qe", 0, -1);
+            kprintf("[init] drvusb.qe restarted -> task %d\n", g_usb_tid);
         }
         if (dead(g_msd_tid)) {
             g_msd_tid = blob_task("moused.qe", mouse_pipe(), 3);
