@@ -345,11 +345,23 @@ struct udev {
     int slot, iface, ep, mps, interval, kind, cfgval, mps0, dci;
 };
 
-static struct ring g_inr;
-static unsigned long g_rbuf_phys;
-static unsigned char *g_rbuf;
-static int g_slot_cur, g_dci_cur;
-static unsigned char g_prev[8];
+#define HUB_MAX 8
+
+/* 一个接在控制器上的设备，自己的中断环、报告缓冲区、上一帧按键状态 */
+struct hub {
+    int used;
+    int kind;
+    int slot;
+    int dci;
+    int port;
+    struct ring inr;
+    unsigned long inr_p, rbuf_p;
+    unsigned char *rbuf;
+    unsigned char prev[8];
+    unsigned keys, moves;
+};
+
+static struct hub g_hub[HUB_MAX];
 
 static const unsigned char g_alpha[26] = {0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22,
                                           0x23, 0x17, 0x24, 0x25, 0x26, 0x32, 0x31,
@@ -427,8 +439,8 @@ static int rep_has(const unsigned char *six, unsigned char k) {
 }
 
 /* boot 协议键盘报告：8 字节，[0] 修饰键位图，[2..7] 同时按下的键 */
-static int feed_report(const unsigned char *r, int verbose) {
-    unsigned char m = r[0], pm = g_prev[0];
+static int feed_report(struct hub *h, const unsigned char *r, int verbose) {
+    unsigned char m = r[0], pm = h->prev[0];
     static const unsigned char modbit[4] = {0, 1, 2, 5};
     static const unsigned char modsc[4] = {0x1D, 0x2A, 0x38, 0x36};
     int injected = 0;
@@ -444,7 +456,7 @@ static int feed_report(const unsigned char *r, int verbose) {
         }
     }
     for (int i = 0; i < 6; i++) {
-        unsigned char old = g_prev[2 + i];
+        unsigned char old = h->prev[2 + i];
         if (old && !rep_has(r + 2, old)) {
             put_key(old, 1);
             injected++;
@@ -452,7 +464,7 @@ static int feed_report(const unsigned char *r, int verbose) {
     }
     for (int i = 0; i < 6; i++) {
         unsigned char k = r[2 + i];
-        if (k && !rep_has(g_prev + 2, k)) {
+        if (k && !rep_has(h->prev + 2, k)) {
             put_key(k, 0);
             injected++;
             if (verbose) {
@@ -461,24 +473,24 @@ static int feed_report(const unsigned char *r, int verbose) {
         }
     }
     for (int i = 0; i < 8; i++) {
-        g_prev[i] = r[i];
+        h->prev[i] = r[i];
     }
     return injected;
 }
 
-static void arm_in(void) {
-    struct trb *t = ring_next(&g_inr);
-    t->p0 = (unsigned)g_rbuf_phys;
-    t->p1 = (unsigned)(g_rbuf_phys >> 32);
-    t->st = (unsigned)8;
-    t->fl = (TRB_NORMAL << 10) | (1u << 5) | g_inr.cyc;
+static void arm_in(struct hub *h) {
+    struct trb *t = ring_next(&h->inr);
+    t->p0 = (unsigned)h->rbuf_p;
+    t->p1 = (unsigned)(h->rbuf_p >> 32);
+    t->st = 8;
+    t->fl = (TRB_NORMAL << 10) | (1u << 5) | h->inr.cyc;
     __sync_synchronize();
-    db_ring(g_slot_cur, g_dci_cur);
+    db_ring(h->slot, h->dci);
 }
 
 /* 一个设备：ENABLE_SLOT → 输入上下文 → ADDRESS_DEVICE → 读描述符 */
 static int bring_up(int port, int speed, unsigned long buf_phys, unsigned char *buf,
-                    struct udev *out) {
+                    struct udev *out, struct hub *hub) {
     unsigned code = 0, got_slot = 0;
     if (!cmd_submit(0, 0, TRB_ENABLE_SLOT, 0, &code, &got_slot)) {
         printf("[drvusb] 端口 %d：ENABLE_SLOT 没有事件\n", port);
@@ -615,9 +627,10 @@ static int bring_up(int port, int speed, unsigned long buf_phys, unsigned char *
         printf("[drvusb] 端点页不够\n");
         return 0;
     }
-    ring_init(&g_inr, inrt, inr_p, 64);
-    g_rbuf_phys = rbuf_p;
-    g_rbuf = rbuf;
+    ring_init(&hub->inr, inrt, inr_p, 64);
+    hub->inr_p = inr_p;
+    hub->rbuf_p = rbuf_p;
+    hub->rbuf = rbuf;
 
     for (int i = 0; i < 1024; i++) {
         ic[i] = 0;
@@ -639,32 +652,64 @@ static int bring_up(int port, int speed, unsigned long buf_phys, unsigned char *
         printf("[drvusb] slot %u：CONFIGURE_ENDPOINT 失败码 %u\n", got_slot, code);
         return 0;
     }
-    g_slot_cur = (int)got_slot;
-    g_dci_cur = out->dci;
+    hub->slot = (int)got_slot;
+    hub->dci = out->dci;
+    hub->port = port;
+    hub->kind = out->kind;
     return 1;
 }
 
-/* 当前带的一个设备（b141：先支持单设备，多设备留给下一版） */
-static int g_kind, g_slot_active, g_port_active;
-static unsigned g_keys, g_moves;
+static struct hub *hub_by_slot(int slot) {
+    for (int i = 0; i < HUB_MAX; i++) {
+        if (g_hub[i].used && g_hub[i].slot == slot) {
+            return &g_hub[i];
+        }
+    }
+    return 0;
+}
 
-static void detach_port(void) {
-    if (!g_kind) {
+static struct hub *hub_by_port(int port) {
+    for (int i = 0; i < HUB_MAX; i++) {
+        if (g_hub[i].used && g_hub[i].port == port) {
+            return &g_hub[i];
+        }
+    }
+    return 0;
+}
+
+static void detach_port(int port) {
+    struct hub *h = hub_by_port(port);
+    if (!h) {
         return;
     }
     unsigned code = 0;
-    if (!cmd_submit(0, 0, 10, g_slot_active, &code, 0)) {
-        printf("[drvusb] slot %d 停用没有事件\n", g_slot_active);
+    if (!cmd_submit(0, 0, 10, h->slot, &code, 0)) {
+        printf("[drvusb] slot %d 停用没有事件\n", h->slot);
     } else {
-        printf("[drvusb] slot %d 已停用（设备走了）\n", g_slot_active);
+        printf("[drvusb] slot %d 已停用（设备走了）\n", h->slot);
     }
-    printf("[drvusb] 这个设备在的时候，共注入按键 %u 次、鼠标动作 %u 次\n", g_keys, g_moves);
-    g_kind = 0;
-    g_slot_active = 0;
-    g_port_active = 0;
+    printf("[drvusb] 这个设备在的时候，共注入按键 %u 次、鼠标动作 %u 次\n", h->keys, h->moves);
+    h->used = 0;
 }
 
 static void attach_port(int p, unsigned long buf_p, unsigned char *buf) {
+    int hi = -1;
+    for (int i = 0; i < HUB_MAX; i++) {
+        if (!g_hub[i].used) {
+            hi = i;
+            break;
+        }
+    }
+    if (hi < 0) {
+        printf("[drvusb] 设备表满了（%d 个），先不接\n", HUB_MAX);
+        return;
+    }
+    struct hub *h = &g_hub[hi];
+    for (int i = 0; i < (int)sizeof(*h); i++) {
+        ((unsigned char *)h)[i] = 0;
+    }
+    h->used = 1;
+    h->port = p;
     int speed = 0;
     if (!port_reset(p, &speed)) {
         return;
@@ -674,7 +719,8 @@ static void attach_port(int p, unsigned long buf_p, unsigned char *buf) {
     for (int i = 0; i < (int)sizeof(u); i++) {
         ((unsigned char *)&u)[i] = 0;
     }
-    if (!bring_up(p, speed, buf_p, buf, &u) || u.kind == 0) {
+    if (!bring_up(p, speed, buf_p, buf, &u, h) || u.kind == 0) {
+        h->used = 0;
         return;
     }
     long fd = sys_ldev_claim(u.kind == 1 ? 3 : 4);
@@ -684,10 +730,7 @@ static void attach_port(int p, unsigned long buf_p, unsigned char *buf) {
     }
     printf("[drvusb] 认领 %s -> fd %d，%s已就绪\n", u.kind == 1 ? "uskb" : "usms", (int)fd,
            u.kind == 1 ? "键盘" : "鼠标");
-    g_kind = u.kind;
-    g_slot_active = u.slot;
-    g_port_active = p;
-    arm_in();
+    arm_in(h);
 }
 
 int main(void) {
@@ -877,25 +920,27 @@ int main(void) {
                 tick = 0; /* 立刻重扫 */
             } else if (et == TRB_EV_XFER) {
                 int slot = (int)((ev.fl >> 24) & 0xFF);
-                if (g_kind && slot == g_slot_active) {
+                struct hub *h = hub_by_slot(slot);
+                if (h) {
                     unsigned c = (ev.st >> 24) & 0xFF;
                     if (c == 1 || c == 13) {
-                        if (g_kind == 1) {
-                            int inj = feed_report(g_rbuf, 0);
-                            g_keys += inj;
+                        if (h->kind == 1) {
+                            int inj = feed_report(h, h->rbuf, 0);
+                            if (h->keys == 0 && inj > 0) {
+                                printf("[drvusb] slot %d 键盘开始注入（首帧 %d 个）\n", h->slot, inj);
+                            }
+                            h->keys += (unsigned)inj;
                         } else {
-                            int dx = (int)(signed char)g_rbuf[1];
-                            int dy = (int)(signed char)g_rbuf[2];
-                            unsigned btn = (unsigned)(g_rbuf[0] & 0x07);
+                            int dx = (int)(signed char)h->rbuf[1];
+                            int dy = (int)(signed char)h->rbuf[2];
+                            unsigned btn = (unsigned)(h->rbuf[0] & 0x07);
                             if (dx || dy || btn) {
                                 sys_mouse_inject(dx, dy, btn);
-                                g_moves++;
+                                h->moves++;
                             }
                         }
-                        arm_in();
-                    } else {
-                        arm_in();
                     }
+                    arm_in(h);
                 }
             }
         }
@@ -909,17 +954,11 @@ int main(void) {
                 if (now && !prev[p]) {
                     printf("[drvusb] 端口 %d 插入设备\n", p);
                     prev[p] = 1;
-                    if (!g_kind) {
-                        attach_port(p, buf_p, buf);
-                    } else {
-                        printf("[drvusb] 已经带了一个设备，多设备支持留给下一版\n");
-                    }
+                    attach_port(p, buf_p, buf);
                 } else if (!now && prev[p]) {
                     printf("[drvusb] 端口 %d 设备拔掉\n", p);
                     prev[p] = 0;
-                    if (p == g_port_active) {
-                        detach_port();
-                    }
+                    detach_port(p);
                 }
             }
         }
