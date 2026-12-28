@@ -29,6 +29,22 @@ def qmp(sock_path, cmds, wait_first=True):
     s.close()
 
 
+def qmp_rel(qmp_path, dx, dy):
+    qmp(qmp_path, [
+        {"execute": "input-send-event", "arguments": {"events": [
+            {"type": "rel", "data": {"axis": "x", "value": dx}}]}},
+        {"execute": "input-send-event", "arguments": {"events": [
+            {"type": "rel", "data": {"axis": "y", "value": dy}}]}},
+    ])
+
+
+def qmp_btn(qmp_path, down):
+    qmp(qmp_path, [
+        {"execute": "input-send-event", "arguments": {"events": [
+            {"type": "btn", "data": {"down": down, "button": "left"}}]}},
+    ])
+
+
 def qmp_no_dev(qmp_path, qcode):
     qmp(qmp_path, [
         {"execute": "input-send-event", "arguments": {"events": [
@@ -64,6 +80,8 @@ def main():
     ap.add_argument("--log", default="/tmp/u139.log")
     ap.add_argument("--device", default="kbd1")
     ap.add_argument("--keys", default="a b c")
+    ap.add_argument("--extra", default="usb-mouse,bus=xhci.0,port=2,id=ms1")
+    ap.add_argument("--mode", default="key")
     ap.add_argument("--bootwait", type=float, default=14.0)
     a = ap.parse_args()
 
@@ -80,7 +98,7 @@ def main():
             "-M", "pc", "-cdrom", a.iso,
             "-drive", "file=%s,format=raw,if=ide,index=0,file.locking=off" % a.diskimg,
             "-device", "nec-usb-xhci,id=xhci",
-            "-device", "usb-kbd,bus=xhci.0,port=1,id=%s" % a.device,
+            "-device", a.extra, "-device", "usb-kbd,bus=xhci.0,port=1,id=kbd1",
             "-cpu", "qemu64", "-m", "256M",
             "-serial", "file:%s" % a.log,
             "-vnc", ":9",
@@ -89,6 +107,27 @@ def main():
             "-no-reboot", "-rtc", "base=utc,clock=host"]
     p = subprocess.Popen(qemu, stdout=subprocess.DEVNULL, env=env)
     time.sleep(a.bootwait)
+    if a.mode == "mouse":
+        for n in range(12):
+            try:
+                qmp_rel("/tmp/qmp139.sock", 12, 9)
+                print("rel", n)
+            except Exception as e:
+                print("rel failed", e)
+            time.sleep(0.15)
+        try:
+            qmp_btn("/tmp/qmp139.sock", True)
+            time.sleep(0.15)
+            qmp_btn("/tmp/qmp139.sock", False)
+        except Exception as e:
+            print("btn failed", e)
+        time.sleep(14)
+        p.terminate()
+        try:
+            p.wait(5)
+        except subprocess.TimeoutExpired:
+            p.kill()
+        return
     for k in a.keys.split():
         try:
             qmp_no_dev("/tmp/qmp139.sock", k)

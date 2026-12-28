@@ -1598,6 +1598,28 @@ void syscall_dispatch(struct regs *r) {
         r->rax = 0;
         return;
     }
+    case 86: { /* mouse_inject(dx, dy, btn)：USB 鼠标属主把运动注入鼠标管道 */
+        if (ldev_owner(4) != sched_current()) {
+            r->rax = (uint64_t)-16;
+            return;
+        }
+        struct pipe *p = mouse_pipe();
+        if (!p) {
+            r->rax = (uint64_t)-1;
+            return;
+        }
+        int dx = (int)(int8_t)(r->rdi & 0xFF);
+        int dy = (int)(int8_t)(r->rsi & 0xFF);
+        unsigned btn = (unsigned)(r->rdx & 0x07);
+        /* PS/2 三字节包：bit3 恒 1，y 轴方向与 HID 相反 */
+        uint8_t b[3];
+        b[0] = (uint8_t)(0x08 | btn);
+        b[1] = (uint8_t)(dx & 0xFF);
+        b[2] = (uint8_t)((-dy) & 0xFF);
+        pipe_write(p, b, 3);
+        r->rax = 0;
+        return;
+    }
     case 67: { /* dev_enum(uva,max)：一行一个 PCI 设备，给 ring3 驱动的枚举用 */
         char *b = (char *)kmalloc(1400);
         if (!b) {

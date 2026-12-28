@@ -57,7 +57,15 @@ void ldev_init(void) {
     g_ld[g_n].p = 0;
     g_ld[g_n].events = 0;
     g_n++;
-    kprintf("[ldev] %d 个硬件立了所有权表（kbd irq1 / mouse irq12 / uskb 无 irq）\n", g_n);
+    g_ld[g_n].used = 1;
+    g_ld[g_n].id = 4;
+    g_ld[g_n].owner = -1;
+    g_ld[g_n].irq = -1;
+    g_ld[g_n].name = "usms";
+    g_ld[g_n].p = 0;
+    g_ld[g_n].events = 0;
+    g_n++;
+    kprintf("[ldev] %d 个硬件立了所有权表（kbd/mouse 走 irq，uskb/usms 无 irq）\n", g_n);
 }
 
 static struct ldev *find(int id) {

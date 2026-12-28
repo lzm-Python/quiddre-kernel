@@ -829,8 +829,47 @@ int main(void) {
         if (u.kind == 0) {
             continue;
         }
-        if (u.kind != 1) {
-            printf("[drvusb] 这块是鼠标，报告翻译留给下一版\n");
+        if (u.kind == 2) {
+            long mf = sys_ldev_claim(4);
+            printf("[drvusb] 认领 usms -> %d\n", (int)mf);
+            if (mf < 0) {
+                continue;
+            }
+            printf("[drvusb] 鼠标已就绪，等报告（运动会注入鼠标管道）\n");
+            int mreports = 0, moved = 0;
+            unsigned long tm = sys_uptime();
+            arm_in();
+            while (mreports < 400 && sys_uptime() - tm < 25000) {
+                struct trb ev;
+                if (!ev_poll(&ev, 8)) {
+                    sys_sleep(2);
+                    continue;
+                }
+                unsigned et = (ev.fl >> 10) & 0x3F;
+                if (et != TRB_EV_XFER || (int)((ev.fl >> 24) & 0xFF) != g_slot_cur) {
+                    continue;
+                }
+                unsigned c = (ev.st >> 24) & 0xFF;
+                if (c != 1 && c != 13) {
+                    printf("[drvusb] 鼠标报告失败码 %u\n", c);
+                    arm_in();
+                    continue;
+                }
+                mreports++;
+                int dx = (int)(signed char)g_rbuf[1];
+                int dy = (int)(signed char)g_rbuf[2];
+                unsigned btn = (unsigned)(g_rbuf[0] & 0x07);
+                if (dx || dy || btn) {
+                    sys_mouse_inject(dx, dy, btn);
+                    moved++;
+                    if (moved <= 8) {
+                        printf("[drvusb] 鼠标 dx=%d dy=%d btn=%u -> 已注入\n", dx, dy, btn);
+                    }
+                }
+                arm_in();
+            }
+            printf("[drvusb] 收到 %d 份鼠标报告，其中 %d 份有动作\n", mreports, moved);
+            devs++;
             continue;
         }
         long fd = sys_ldev_claim(3);
