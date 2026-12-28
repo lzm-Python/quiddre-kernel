@@ -183,6 +183,21 @@ int devow_claim(int task, int idx) {
         return -2;
     }
     e->owner = task;
+    /* 网卡交给 ring3 之后，总线和内存窗口得先开着，否则驱动摸不到寄存器、
+       也发不出 DMA。以前是内核驱动自己开，现在属主不在内核了，在这儿开。 */
+    if (e->cls == 0x02) {
+        uint32_t cmd = pci_cfg_read(e->bus, e->slot, e->func, 0x04);
+        pci_cfg_write(e->bus, e->slot, e->func, 0x04, (cmd & ~0u) | 0x6u);
+        /* 老网卡（8139 这一档）寄存器在 I/O 端口，ring3 没有 IOPL，
+           只能靠 TSS 的 I/O 位图放行，所以认领时顺手把那段口子给它。 */
+        if (e->bar[0] & 1u) {
+            uint16_t base = (uint16_t)(e->bar[0] & ~0x3u);
+            ioport_grant(task, base, (uint16_t)(base + 0xFF));
+            /* 位图存进 by-task 表还不够，TSS 里那份要当场换过来，
+               否则属主这次 ring3 返回时用的还是旧位图，in/out 直接捅 #GP */
+            ioport_switch(task);
+        }
+    }
     g_claim_sold++;
     /* b141：内核已经没有 usbx 了，xHCI 从认领起只有 ring3 一个属主 */
     kprintf("[devow] task %d 认领 %02x:%02x.%x %04x:%04x (class %02x)\n",

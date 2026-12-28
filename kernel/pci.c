@@ -150,7 +150,9 @@ int pci_find_nic(struct pci_dev *out) {
                 uint16_t device = (uint16_t)((v >> 16) & 0xFFFF);
                 uint32_t cls = cfg_read((uint8_t)bus, (uint8_t)slot, (uint8_t)func, 8);
                 int ethernet = (((cls >> 24) & 0xFF) == 0x02 && ((cls >> 16) & 0xFF) == 0x00);
-                int named = (vendor == 0x8086);
+                /* b144：8139 也进这张"认得的网卡"名单，否则 netd 永远看不见它，
+                   I/O 版驱动只能一直留在内核里兜底 */
+                int named = (vendor == 0x8086) || (vendor == 0x10EC && device == 0x8139);
                 if (named) {
                     for (unsigned i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
                         if (device == ids[i]) {

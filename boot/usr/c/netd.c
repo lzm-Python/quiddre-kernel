@@ -200,11 +200,25 @@ static int dev_find(unsigned char bus, unsigned char slot, unsigned char func) {
 }
 
 /* ---------- 初始化 ---------- */
+static int rtl8139_up(struct pci_dev_u *d);
+
 static int nic_up(void) {
     struct pci_dev_u d;
     if (sys_pci_nic(&d) != 1) {
         put("[netd] 没有网卡\n");
         return 0;
+    }
+    /* rtl8139 走 MMIO BAR1，跟 e1000 的 BAR0 不是一回事，先分流 */
+    if (d.vendor == 0x10EC && d.device == 0x8139) {
+        if (!rtl8139_up(&d)) {
+            return 0;
+        }
+        put("[netd] nic up: mac ");
+        put_hex(g_mac[0], 2); put(":"); put_hex(g_mac[1], 2); put(":");
+        put_hex(g_mac[2], 2); put(":"); put_hex(g_mac[3], 2); put(":");
+        put_hex(g_mac[4], 2); put(":"); put_hex(g_mac[5], 2);
+        put("  link up\n");
+        return 1;
     }
     unsigned long bar0 = d.bar[0];
     if ((bar0 & 0x1) || !bar0) {
@@ -342,8 +356,206 @@ static int nic_up(void) {
     return 1;
 }
 
+/* ---------- rtl8139（MMIO 版） ----------
+ *
+ * QK 0.3 第二刀的最后一块：rtl8139 以前只有内核那份 I/O 端口驱动能跑，
+ * netd 顶上去以后内核的 TCP 状态机才敢真删。8139 有两个 BAR，
+ * BAR0 是 I/O（ring3 没有 in/out 权限），BAR1 是内存镜像，这里走 BAR1。 */
+#define RTL_IDR0     0x00
+#define RTL_TSAD0    0x20
+#define RTL_RBSTART  0x30
+#define RTL_CR       0x37
+#define RTL_CAPR     0x38
+#define RTL_CBR      0x3A
+#define RTL_IMR      0x3C
+#define RTL_ISR      0x3E
+#define RTL_TCR      0x40
+#define RTL_RCR      0x44
+#define RTL_CONFIG1  0x51
+#define RTL_9346     0x52
+#define RTL_TSD0     0x10
+#define RTL_RXSZ     8192
+#define RTL_TXSLOTS  4
+
+static int g_rtl;
+static unsigned char *g_rtl_rx;
+static unsigned char *g_rtl_tx[RTL_TXSLOTS];
+static unsigned long g_rtl_txphys[RTL_TXSLOTS];
+static unsigned int g_rtl_off;
+static int g_rtl_txc;
+
+static unsigned short g_rtl_io;
+
+static unsigned char rb(int o) {
+    unsigned char v;
+    __asm__ volatile("inb %1, %0" : "=a"(v) : "Nd"((unsigned short)(g_rtl_io + o)));
+    return v;
+}
+static void wb(int o, unsigned char v) {
+    __asm__ volatile("outb %0, %1" ::"a"(v), "Nd"((unsigned short)(g_rtl_io + o)));
+}
+static unsigned short rw16(int o) {
+    unsigned short v;
+    __asm__ volatile("inw %1, %0" : "=a"(v) : "Nd"((unsigned short)(g_rtl_io + o)));
+    return v;
+}
+static void ww16(int o, unsigned short v) {
+    __asm__ volatile("outw %0, %1" ::"a"(v), "Nd"((unsigned short)(g_rtl_io + o)));
+}
+static unsigned int rq32(int o) {
+    unsigned int v;
+    __asm__ volatile("inl %1, %0" : "=a"(v) : "Nd"((unsigned short)(g_rtl_io + o)));
+    return v;
+}
+static void wq32(int o, unsigned int v) {
+    __asm__ volatile("outl %0, %1" ::"a"(v), "Nd"((unsigned short)(g_rtl_io + o)));
+}
+
+static int rtl8139_up(struct pci_dev_u *d) {
+    unsigned long bar = d->bar[0];
+    if (!(bar & 0x1) || !bar) {
+        put("[netd] 8139 没有 I/O BAR\n");
+        return 0;
+    }
+    g_rtl_io = (unsigned short)(bar & ~0x3ul);
+    int idx = dev_find(d->bus, d->slot, d->func);
+    if (idx >= 0 && sys_dev_claim(idx) != 0) {
+        put("[netd] 8139 认领失败\n");
+        return 0;
+    }
+
+    /* 解锁配置寄存器、把卡从省电态叫醒 */
+    wb(RTL_9346, 0xC0);
+    wb(RTL_CONFIG1, 0x00);
+    wb(RTL_9346, 0x00);
+
+    wb(RTL_CR, 0x10);
+    for (int i = 0; i < 200000; i++) {
+        if (!(rb(RTL_CR) & 0x10)) {
+            break;
+        }
+        spin_delay();
+    }
+    for (int i = 0; i < 200000; i++) {
+        if (!(rb(RTL_CR) & 0x10)) {
+            break;
+        }
+        spin_delay();
+    }
+    if (rb(RTL_CR) & 0x10) {
+        put("[netd] 8139 复位卡住\n");
+        return 0;
+    }
+
+    for (int i = 0; i < 6; i++) {
+        g_mac[i] = rb(RTL_IDR0 + i);
+    }
+
+    unsigned long rxphys = 0;
+    g_rtl_rx = (unsigned char *)sys_dma_alloc(3, &rxphys);
+    if ((long)g_rtl_rx < 0) {
+        put("[netd] 8139 收环分配失败\n");
+        return 0;
+    }
+    for (int i = 0; i < 12288; i++) {
+        g_rtl_rx[i] = 0;
+    }
+    wq32(RTL_RBSTART, (unsigned int)rxphys);
+
+    for (int i = 0; i < RTL_TXSLOTS; i++) {
+        unsigned long phys = 0;
+        g_rtl_tx[i] = (unsigned char *)sys_dma_alloc(1, &phys);
+        if ((long)g_rtl_tx[i] < 0) {
+            put("[netd] 8139 发槽分配失败\n");
+            return 0;
+        }
+        g_rtl_txphys[i] = phys;
+        for (int k = 0; k < 2048; k++) {
+            g_rtl_tx[i][k] = 0;
+        }
+    }
+
+    ww16(RTL_IMR, 0x0000);
+    ww16(RTL_ISR, 0xFFFF);
+    wq32(RTL_RCR, 0x0000000Fu);       /* 广播 + 组播 + 本机，不混杂 */
+    wq32(RTL_TCR, 0x03000700u);
+    g_rtl_off = 0;
+    ww16(RTL_CAPR, 0xFFF0u);          /* 初值 -16：芯片内部 +0x10 才是 0 */
+    wb(RTL_CR, 0x0C);                 /* 收 + 发一起开 */
+
+    g_rtl = 1;
+    g_link = 1;
+    put("[netd] 8139 up（I/O 端口）mac ");
+    put_hex(g_mac[0], 2); put(":"); put_hex(g_mac[1], 2); put(":");
+    put_hex(g_mac[2], 2); put(":"); put_hex(g_mac[3], 2); put(":");
+    put_hex(g_mac[4], 2); put(":"); put_hex(g_mac[5], 2); put("\n");
+    return 1;
+}
+
+static void rtl_capr(unsigned int off) {
+    g_rtl_off = off & 0x1FFFu;
+    ww16(RTL_CAPR, (unsigned short)((off - 0x10u) & 0x1FFFu));
+}
+
+static int rtl_tx(const unsigned char *data, int len) {
+    if (!g_rtl || len <= 0 || len > 1514) {
+        return -2;
+    }
+    int i = g_rtl_txc;
+    g_rtl_txc = (i + 1) % RTL_TXSLOTS;
+    int n = len < 60 ? 60 : len;
+    for (int k = 0; k < len; k++) {
+        g_rtl_tx[i][k] = data[k];
+    }
+    for (int k = len; k < n; k++) {
+        g_rtl_tx[i][k] = 0;
+    }
+    wq32(RTL_TSAD0 + i * 4, (unsigned int)g_rtl_txphys[i]);
+    wq32(RTL_TSD0 + i * 4, (unsigned)n);
+    for (int k = 0; k < 20000; k++) {
+        if (rq32(RTL_TSD0 + i * 4) & 0x8000u) {
+            return 0;
+        }
+        spin_delay();
+    }
+    put("[netd] 8139 tx 超时\n");
+    return -1;
+}
+
+static int rtl_rx(unsigned char *out, int max) {
+    if (!g_rtl || !g_rtl_rx) {
+        return 0;
+    }
+    unsigned int cbr = (unsigned)rw16(RTL_CBR) & 0x1FFFu;
+    if (cbr == g_rtl_off) {
+        return 0;
+    }
+    unsigned int cur = g_rtl_off;
+    if (cur >= RTL_RXSZ) {
+        cur -= RTL_RXSZ;
+    }
+    unsigned char *p = g_rtl_rx + cur;
+    unsigned short st = (unsigned short)(p[0] | ((unsigned)p[1] << 8));
+    unsigned short hlen = (unsigned short)(p[2] | ((unsigned)p[3] << 8));
+    int dlen = (int)hlen - 4;
+    if (!(st & 1u) || dlen < 14 || dlen > 1514) {
+        unsigned int skip = (dlen > 0 && dlen <= 1514) ? (unsigned)hlen : 4u;
+        rtl_capr((cur + ((skip + 4 + 3) & ~3u)) & 0x1FFFu);
+        return 0;
+    }
+    int n = dlen > max ? max : dlen;
+    for (int k = 0; k < n; k++) {
+        out[k] = p[4 + k];
+    }
+    rtl_capr((cur + (((unsigned)hlen + 4 + 3) & ~3u)) & 0x1FFFu);
+    return dlen;
+}
+
 /* ---------- 收发 ---------- */
 static int tx_frame(const unsigned char *data, int len) {
+    if (g_rtl) {
+        return rtl_tx(data, len);
+    }
     if (!g_link) {
         return -3;
     }
@@ -375,6 +587,9 @@ static int tx_frame(const unsigned char *data, int len) {
 }
 
 static int rx_frame(unsigned char *out, int max) {
+    if (g_rtl) {
+        return rtl_rx(out, max);
+    }
     struct rx_desc *d = &g_rxd[g_rx_cur];
     if (!(d->status & 1)) {
         return 0;

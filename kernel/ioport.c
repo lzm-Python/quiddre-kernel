@@ -38,6 +38,11 @@ void ioport_grant(int tid, uint16_t lo, uint16_t hi) {
     for (uint32_t p = lo; p <= hi && p < 65536; p++) {
         g_own[tid][p / 8] &= (unsigned char)~(1 << (p % 8));
     }
+    /* 属主自己正跑着在认领（网卡、键盘都是这条路）：TSS 里那份是它调度进来时
+       装的旧位图，ioport_switch 会因为 tid==g_loaded 提前返回，所以这里直接重装一次 */
+    if (tid == g_loaded) {
+        gdt_iopb_load(g_own[tid], IOPB_BYTES);
+    }
     kprintf("[ioport] task %d 拿到端口 0x%04x..0x%04x\n", tid, lo, hi);
 }
 
