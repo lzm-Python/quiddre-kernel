@@ -31,7 +31,7 @@ UCFLAGS := --target=x86_64-elf -std=gnu11 -ffreestanding \
            -Wall -Wextra -O2 -nostdlib -Iboot/usr/c -Iinclude
 UCDIR    := build/uc
 UC_OBJS  := $(UCDIR)/crt0.o $(UCDIR)/libc.o
-UC_PROGS := fsw ipc ipc-child kbtest block kbdsvc kbcli moused mousecli fsd paint hi wm fut thr kshell dsk demo qbrowser netd drvprobe cowtest tlsd fdtest mtest exchild extest drvhost drvusb
+UC_PROGS := fsw ipc ipc-child kbtest block kbdsvc kbcli moused mousecli fsd paint hi wm fut thr kshell dsk demo qbrowser netd drvprobe cowtest tlsd fdtest mtest exchild extest drvhost drvusb mono
 # b115：程序必须跟着头文件一起重编。之前只盯 .c，改了字库/接口的头文件后
 # 老二进制一直留在包里，历史调试打印就是这么混进真机镜像的。
 UC_HDRS  := $(wildcard boot/usr/c/*.h)
@@ -72,6 +72,15 @@ $(UCDIR)/ktlshim.o: boot/usr/c/ktlshim.c $(UC_HDRS) include/qknet.h
 $(UCDIR)/tlsd.qe: $(UCDIR)/tlsd.o $(UCDIR)/ktls.o $(UCDIR)/ktlshim.o $(UC_OBJS) boot/usr/usr.ld
 	$(LD) -T boot/usr/usr.ld -nostdlib -static -z max-page-size=0x1000 -m elf_x86_64 \
 		-o $@ $(UC_OBJS) $(UCDIR)/tlsd.o $(UCDIR)/ktls.o $(UCDIR)/ktlshim.o
+
+# mono.qe：PE 解析器 + 内嵌最小 PE 样本，单独编一个样本对象进去
+$(UCDIR)/mono_sample.o: boot/usr/c/mono_sample.c
+	@mkdir -p $(UCDIR)
+	$(CC) $(UCFLAGS) -c -o $@ $<
+
+$(UCDIR)/mono.qe: $(UCDIR)/mono.o $(UCDIR)/mono_sample.o $(UC_OBJS) boot/usr/usr.ld
+	$(LD) -T boot/usr/usr.ld -nostdlib -static -z max-page-size=0x1000 -m elf_x86_64 \
+		-o $@ $(UC_OBJS) $(UCDIR)/mono.o $(UCDIR)/mono_sample.o
 
 $(UCDIR)/netd.qe: $(UCDIR)/netd.o $(UCDIR)/qktcp.o $(UC_OBJS) boot/usr/usr.ld
 	$(LD) -T boot/usr/usr.ld -nostdlib -static -z max-page-size=0x1000 -m elf_x86_64 \

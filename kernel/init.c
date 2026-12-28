@@ -128,6 +128,12 @@ void init_task(void) {
     g_usb_tid = blob_task("drvusb.qe", 0, -1);
     kprintf("[init] drvusb.qe -> task %d\n", g_usb_tid);
 
+    /* b148：MONO 的 PE 解析器只在自检态拉一次，跑通了解析再谈加载 */
+    if (k_selftest()) {
+        int mono_tid = blob_task("mono.qe", 0, -1);
+        kprintf("[init] mono.qe -> task %d（PE 解析自检）\n", mono_tid);
+    }
+
     if (start_ui() != 0) {
         /* 界面拉不起来也不能崩，内核自己活着等下一次 */
         kprintf("[init] no interface, kernel keeps running headless\n");
