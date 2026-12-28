@@ -57,6 +57,8 @@ long sys_kbd_feed(const void *buf, int len) { return sc6(82, (long)buf, len, 0);
 
 long sys_ldev_stats(char *buf, int max) { return sc6(83, (long)buf, max, 0); }
 
+long sys_mouse_feed(const void *buf, int len) { return sc6(84, (long)buf, len, 0); }
+
 long sys_https(const char *url, void *buf, int cap) { return sc6(46, (long)url, (long)buf, (long)cap); }
 long sys_surface(int w, int h) { return sc6(15, w, h, 0); }
 long sys_screen_map(void *info) { return sc6(16, (long)info, 0, 0); }

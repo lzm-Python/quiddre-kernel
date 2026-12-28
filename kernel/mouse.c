@@ -44,15 +44,17 @@ static void mouse_irq(struct regs *r) {
     if (!(st & 0x21)) {
         return;
     }
-    uint8_t b = inb(0x60);
-    g_raw++;
     ldev_event(2);
     struct pipe *own = ldev_pipe(2);
     if (own) {
-        pipe_write(own, &b, 1);
+        /* 属主自己读 0x60（端口跟着所有权交出去了） */
+        uint8_t ev = 1;
+        pipe_write(own, &ev, 1);
         sched_wake((uint64_t)own);
         return;
     }
+    uint8_t b = inb(0x60);
+    g_raw++;
     if (g_pipe && pipe_readers(g_pipe) > 0) {
         pipe_write(g_pipe, &b, 1);
         sched_wake((uint64_t)g_pipe);

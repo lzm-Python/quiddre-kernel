@@ -403,6 +403,7 @@ void sched_switch_from(struct regs *r) {
     nxt->slice = SLICE_TICKS;
     g_current = next;
     g_switches++;
+    ioport_switch(next); /* b135：换任务顺手换 I/O 位图 */
     gdt_set_rsp0(nxt->kstack_top);
     uint64_t want = nxt->cr3 ? nxt->cr3 : vmm_pml4();
     if (read_cr3() != want) {

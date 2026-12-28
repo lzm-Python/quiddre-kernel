@@ -88,7 +88,8 @@ long sys_ahci(void *buf);
 long sys_https(const char *url, void *buf, int cap);
 long sys_ldev_claim(int id);
 long sys_kbd_feed(const void *buf, int len);
-long sys_ldev_stats(char *buf, int max);   /* b42：内核代取 https，返回正文字节数 */
+long sys_ldev_stats(char *buf, int max);
+long sys_mouse_feed(const void *buf, int len);   /* b42：内核代取 https，返回正文字节数 */
 
 int printf(const char *fmt, ...);
 int puts(const char *s);

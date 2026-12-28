@@ -100,6 +100,7 @@ void kmain_main(void) {
     kfile_init();
     pipe_init();
     shm_init();
+    ioport_init();
     ldev_init();
     keyboard_init();
     mouse_init();

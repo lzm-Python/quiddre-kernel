@@ -57,6 +57,22 @@ static struct tss_block g_tb;
 
 /* 只放行 ATA 主通道：0x1F0..0x1F7 命令块、0x3F6..0x3F7 控制块，
  * 其余端口对 ring3 仍然是禁区（键盘 0x60/0x64 不在这里面）。 */
+unsigned gdt_iopb_size(void) {
+    return (unsigned)sizeof(g_tb.iopb);
+}
+
+void gdt_iopb_export(unsigned char *dst, unsigned n) {
+    for (unsigned i = 0; i < n && i < sizeof(g_tb.iopb); i++) {
+        dst[i] = g_tb.iopb[i];
+    }
+}
+
+void gdt_iopb_load(const unsigned char *src, unsigned n) {
+    for (unsigned i = 0; i < n && i < sizeof(g_tb.iopb); i++) {
+        g_tb.iopb[i] = src[i];
+    }
+}
+
 static void iopb_allow(uint16_t lo, uint16_t hi) {
     for (uint32_t p = lo; p <= hi; p++) {
         g_tb.iopb[p / 8] &= (uint8_t)~(1 << (p % 8));

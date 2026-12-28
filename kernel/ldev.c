@@ -98,6 +98,7 @@ int ldev_claim(int tid, int id) {
         return -12;
     }
     e->owner = tid;
+    ioport_grant(tid, 0x60, 0x64); /* b135：端口跟着所有权一起交出去 */
     kprintf("[ldev] task %d 认领 %s（irq %d），事件走 fd %d\n", tid, e->name, e->irq, fd);
     return fd;
 }
