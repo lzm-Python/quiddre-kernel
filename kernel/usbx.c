@@ -108,6 +108,7 @@ static uint32_t g_evi;
 static uint32_t g_evc;
 static struct uslot g_slot[MAX_SLOT + 1];
 static int g_ok;
+static volatile int g_yield;   /* ring3 驱动认领控制器后置 1，内核不再碰它 */
 
 /* ---------------- 基础访问 ---------------- */
 static uint32_t op_r(uint32_t off) { return *(volatile uint32_t *)(g_op8 + off); }
@@ -854,8 +855,17 @@ static void scan_ports(void) {
     }
 }
 
+/* 把控制器让给 ring3 驱动：之后内核对 xHCI 的所有读写都停，避免两个驱动抢同一组寄存器 */
+void usb_yield_to_ring3(void) {
+    g_yield = 1;
+    kprintf("[usb] 控制器交给 ring3 驱动，内核停止驱动 xHCI\n");
+}
+
 /* ---------------- 轮询 ---------------- */
 static void usb_poll(void) {
+    if (g_yield) {
+        return;
+    }
     struct trb ev;
     for (int n = 0; n < 8; n++) {
         if (!ev_poll(&ev, 32)) {

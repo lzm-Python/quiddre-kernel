@@ -392,6 +392,7 @@ int devs_scan(void);
 int usb_probe(void);
 int usb_hid_init(void);
 void usb_task(void);
+void usb_yield_to_ring3(void);
 int devs_count(void);
 void pci_cfg_write(uint8_t bus, uint8_t slot, uint8_t func, uint8_t off, uint32_t v);
 int pci_find_nic(struct pci_dev *out);
