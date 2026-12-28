@@ -13,7 +13,8 @@ CFLAGS := --target=x86_64-elf -std=gnu11 -ffreestanding \
 
 LDFLAGS := -T linker.ld -nostdlib -static -z max-page-size=0x1000 -m elf_x86_64
 
-SRCS_C := $(wildcard kernel/*.c)
+# b145：TCP 状态机只活在 ring3（netd.qe），内核不再链接 qktcp.c，tcp.c 内核壳已删
+SRCS_C := $(filter-out kernel/qktcp.c,$(wildcard kernel/*.c))
 OBJS   := $(SRCS_C:.c=.o) kernel/isr.o
 
 # 第四批：用户态程序与 qfs 盘镜像

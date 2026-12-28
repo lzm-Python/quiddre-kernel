@@ -1,6 +1,5 @@
 #include "k.h"
 #include "io.h"
-#include "../include/qktcp.h"
 #include "../include/qknet.h"
 
 /* 第二十一批：网络栈第一段。
@@ -944,11 +943,9 @@ static void ip_in(const uint8_t *p, int n) {
         icmp_in(src, p + ihl, tot - ihl);
     } else if (proto == 17) {
         udp_in(src, p + ihl, tot - ihl);
-    } else if (proto == 6 && net_local_nic()) {
-        /* b60：退回自带驱动（e1000 / rtl8139）时，内核这份 TCP 状态机重新上岗，
-           否则 rtl8139 机器上只剩 ARP/DHCP/DNS，取页全哑 */
-        qktcp_input(src, p + ihl, tot - ihl);
     }
+    /* b145：TCP 段内核不再接。e1000 与 8139 两条网卡的路都在 netd 里，
+       TCP 状态机整段住 ring3，内核连看都不看协议号 6。 */
 }
 
 /* ---------- 初始化 ---------- */
@@ -988,7 +985,6 @@ int net_init(void) {
             g_nic = 2;
             g_link = 1;
             g_state = 1;
-            tcp_local_init();
             if (netirq_rtl_ready()) {
                 rtl8139_irq_on();   /* b64：8139 也报中断，别只靠 20 ms 一觉 */
             }
@@ -1000,7 +996,6 @@ int net_init(void) {
         return 0;
     }
     g_nic = 1;
-    tcp_local_init();
     uint32_t bar0 = g_pci.bar[0];
     if (bar0 & 1u) {
         kprintf("[net] BAR0 is IO space, driver only speaks MMIO\n");
@@ -1176,12 +1171,9 @@ void net_task(void) {
     /* b61：tlsd 一定要等地址落地再拉。以前挂在「链路 up」那一刻，
      * 它起身就去查 DNS，g_ip 还是 0.0.0.0，结果是 no arp / connect 0.0.0.0:443 失败。 */
     tls_service_start();
-    tcp_selftest();
     /* QK 0.3：TLS 自检搬去 tlsd 的自证态（run tlsd self）。
      * 内核这边不再持有 TLS 代码，也就不该再跑 TLS 自检。 */
     kprintf("[net] rx=%u tx=%u\n", (unsigned)g_rx_frames, (unsigned)g_tx_frames);
-    kprintf("[net] 本地 TCP recv：累计 %lu 轮，50 轮空转 %lu 次\n",
-            qktcp_recv_rounds, qktcp_recv_slow);
     kprintf("[net] ring: pushed=%u dropped=%u slept=%u woken=%u polls=%u irq=%u(line %d) at %llu ms\n",
             netring_pushed(), netring_dropped(), netring_slept(), netring_woken(),
             netring_polls(), netirq_count(), netirq_line(), (unsigned long long)timer_ticks());

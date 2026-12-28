@@ -1355,14 +1355,10 @@ void syscall_dispatch(struct regs *r) {
                 return;
             }
         }
-        /* b60：网卡退到内核自带驱动（e1000/rtl8139 直连）时，netd 已经不在了，
-           但 ring3 的 tlsd 还指着这条路取页。TCP 由内核那份本地状态机接住，
-           其余（ARP/DHCP/DNS/PING…）本来就是内核自己做的，直接放行。 */
-        int rc = net_local_nic()
-                     ? tcp_user_bridge((unsigned)nc.op, inb, (unsigned)nc.len, outb, (int)nc.omax,
-                                     (int)(nc.ms > 60000 ? 60000 : nc.ms))
-                     : net_call_ms((unsigned)nc.op, inb, (unsigned)nc.len, outb, (int)nc.omax,
-                                   (int)(nc.ms > 60000 ? 60000 : nc.ms));
+        /* b145：套接字只有一条路——ring3 的 netd。网卡退到内核自带驱动时
+           已经没有第二个 TCP 实现能接，宁可让调用方拿到失败，也不要并行两套。 */
+        int rc = net_call_ms((unsigned)nc.op, inb, (unsigned)nc.len, outb, (int)nc.omax,
+                             (int)(nc.ms > 60000 ? 60000 : nc.ms));
         if (rc >= 0 && outb && nc.omax) {
             int n = rc < (int)nc.omax ? rc : (int)nc.omax;
             if (vmm_copy_to_user(pml4, nc.out_uva, outb, (uint32_t)n) < 0) {
