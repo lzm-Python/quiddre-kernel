@@ -28,3 +28,12 @@ void keyboard_init(void) {
 }
 
 struct pipe *keyboard_pipe(void) { return g_pipe; }
+
+/* b133：别的输入源（现在是串口）也能往键盘管道里塞扫描码，
+ * ring3 驱动分不出、也不需要分出这只手是 PS/2 还是 COM1 */
+void kbd_inject_scancode(unsigned char sc) {
+    if (g_pipe && pipe_readers(g_pipe) > 0) {
+        pipe_write(g_pipe, &sc, 1);
+        sched_wake((uint64_t)g_pipe);
+    }
+}

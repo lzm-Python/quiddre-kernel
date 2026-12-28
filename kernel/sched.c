@@ -419,6 +419,7 @@ void sched_tick(struct regs *r) {
         late_rep = 1;
         k_late_report();
     }
+    serial_poll();
     if (g_current < 0) {
         return;
     }

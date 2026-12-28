@@ -645,6 +645,8 @@ uint64_t timer_ticks(void);
 /* keyboard.c：扫描码 -> ring3 驱动 */
 void keyboard_init(void);
 struct pipe *keyboard_pipe(void);
+void kbd_inject_scancode(unsigned char sc);
+void serial_poll(void);
 
 /* panic.c */
 void panic(const char *fmt, ...) __attribute__((noreturn));
