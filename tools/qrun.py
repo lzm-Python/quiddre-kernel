@@ -146,6 +146,8 @@ def main():
             elif op == "dclick" and len(parts) >= 2:
                 mx, my = [int(v) for v in parts[1].split(",")]
                 dbl(mx, my)
+            elif op == "mon" and len(parts) >= 2:
+                mon(" ".join(parts[1:]), 0.3)
             elif op == "wait" and len(parts) >= 2:
                 time.sleep(float(parts[1]))
             elif op == "shot" and len(parts) >= 2:
