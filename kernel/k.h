@@ -646,6 +646,13 @@ uint64_t timer_ticks(void);
 void keyboard_init(void);
 struct pipe *keyboard_pipe(void);
 void kbd_inject_scancode(unsigned char sc);
+void ldev_init(void);
+struct pipe *ldev_pipe(int id);
+int ldev_owner(int id);
+void ldev_event(int id);
+int ldev_claim(int tid, int id);
+void ldev_release_task(int tid);
+int ldev_stats(char *b, int max);
 void serial_poll(void);
 
 /* panic.c */

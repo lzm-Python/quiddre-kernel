@@ -13,6 +13,7 @@
 
 static int g_kbd_tid = -1;
 static int g_msd_tid = -1;
+static int g_drv_tid = -1;
 static int g_wm_tid = -1;
 static int g_wm_runs;
 
@@ -118,6 +119,10 @@ void init_task(void) {
     g_msd_tid = blob_task("moused.qe", mouse_pipe(), 3);
     kprintf("[init] moused.qe -> task %d\n", g_msd_tid);
 
+    /* b134：驱动宿主认领键盘。没有这个镜像就退回内核直连的老路 */
+    g_drv_tid = blob_task("drvhost.qe", 0, -1);
+    kprintf("[init] drvhost.qe -> task %d（认领键盘）\n", g_drv_tid);
+
     if (start_ui() != 0) {
         /* 界面拉不起来也不能崩，内核自己活着等下一次 */
         kprintf("[init] no interface, kernel keeps running headless\n");
@@ -134,6 +139,10 @@ void init_task(void) {
         if (dead(g_kbd_tid)) {
             g_kbd_tid = blob_task("kbdsvc.qe", keyboard_pipe(), 3);
             kprintf("[init] kbdsvc.qe restarted -> task %d\n", g_kbd_tid);
+        }
+        if (dead(g_drv_tid)) {
+            g_drv_tid = blob_task("drvhost.qe", 0, -1);
+            kprintf("[init] drvhost.qe restarted -> task %d\n", g_drv_tid);
         }
         if (dead(g_msd_tid)) {
             g_msd_tid = blob_task("moused.qe", mouse_pipe(), 3);

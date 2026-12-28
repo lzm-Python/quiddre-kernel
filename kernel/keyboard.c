@@ -8,13 +8,25 @@
 
 static struct pipe *g_pipe;
 
-static void keyboard_irq(struct regs *r) {
-    (void)r;
-    uint8_t sc = inb(0x60);
+/* b134：事件先问属主。有人认领了就只投给他，内核不再直连翻译器 */
+static void kbd_deliver(uint8_t sc) {
+    struct pipe *own = ldev_pipe(1);
+    ldev_event(1);
+    if (own) {
+        pipe_write(own, &sc, 1);
+        sched_wake((uint64_t)own);
+        return;
+    }
     if (g_pipe && pipe_readers(g_pipe) > 0) {
         pipe_write(g_pipe, &sc, 1);
         sched_wake((uint64_t)g_pipe);
     }
+}
+
+static void keyboard_irq(struct regs *r) {
+    (void)r;
+    uint8_t sc = inb(0x60);
+    kbd_deliver(sc);
 }
 
 void keyboard_init(void) {
@@ -32,8 +44,5 @@ struct pipe *keyboard_pipe(void) { return g_pipe; }
 /* b133：别的输入源（现在是串口）也能往键盘管道里塞扫描码，
  * ring3 驱动分不出、也不需要分出这只手是 PS/2 还是 COM1 */
 void kbd_inject_scancode(unsigned char sc) {
-    if (g_pipe && pipe_readers(g_pipe) > 0) {
-        pipe_write(g_pipe, &sc, 1);
-        sched_wake((uint64_t)g_pipe);
-    }
+    kbd_deliver(sc);
 }

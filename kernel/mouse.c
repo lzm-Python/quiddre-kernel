@@ -46,6 +46,13 @@ static void mouse_irq(struct regs *r) {
     }
     uint8_t b = inb(0x60);
     g_raw++;
+    ldev_event(2);
+    struct pipe *own = ldev_pipe(2);
+    if (own) {
+        pipe_write(own, &b, 1);
+        sched_wake((uint64_t)own);
+        return;
+    }
     if (g_pipe && pipe_readers(g_pipe) > 0) {
         pipe_write(g_pipe, &b, 1);
         sched_wake((uint64_t)g_pipe);

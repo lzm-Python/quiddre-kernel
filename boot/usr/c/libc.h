@@ -85,7 +85,10 @@ int sys_thread(void (*entry)(void *), void *stack_top, void *arg);
 int sys_kill(int tid, int sig);
 unsigned long sys_clock(void);
 long sys_ahci(void *buf);
-long sys_https(const char *url, void *buf, int cap);   /* b42：内核代取 https，返回正文字节数 */
+long sys_https(const char *url, void *buf, int cap);
+long sys_ldev_claim(int id);
+long sys_kbd_feed(const void *buf, int len);
+long sys_ldev_stats(char *buf, int max);   /* b42：内核代取 https，返回正文字节数 */
 
 int printf(const char *fmt, ...);
 int puts(const char *s);

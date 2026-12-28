@@ -1477,6 +1477,52 @@ void syscall_dispatch(struct regs *r) {
         r->rax = (uint64_t)n;
         return;
     }
+    case 81: { /* ldev_claim(id)：认领老硬件，返回事件管道的 fd，别人拿着 -16 */
+        int id = (int)r->rdi;
+        r->rax = (uint64_t)(int64_t)ldev_claim((int)sched_current(), id);
+        return;
+    }
+    case 82: { /* kbd_feed(buf, len)：属主把扫描码交给键盘翻译器（kbdsvc 的 fd 3） */
+        int me = (int)sched_current();
+        if (ldev_owner(1) != me) {
+            r->rax = (uint64_t)(int64_t)-13;
+            return;
+        }
+        int len = (int)r->rsi;
+        if (len <= 0 || len > 128) {
+            r->rax = (uint64_t)(int64_t)-9;
+            return;
+        }
+        unsigned char tmp[128];
+        if (vmm_copy_from_user(read_cr3(), tmp, r->rdi, (uint32_t)len) < 0) {
+            r->rax = (uint64_t)(int64_t)-2;
+            return;
+        }
+        struct pipe *p = keyboard_pipe();
+        if (p) {
+            pipe_write(p, tmp, len);
+            sched_wake((uint64_t)p);
+        }
+        r->rax = (uint64_t)(int64_t)len;
+        return;
+    }
+    case 83: { /* ldev_stats(buf, max)：念一遍老硬件的属主与事件数 */
+        int max = (int)r->rsi;
+        if (max <= 0 || max > 1024) {
+            r->rax = (uint64_t)(int64_t)-9;
+            return;
+        }
+        char *b = (char *)kmalloc((size_t)max);
+        if (!b) {
+            r->rax = (uint64_t)(int64_t)-12;
+            return;
+        }
+        int n = ldev_stats(b, max);
+        int ok = (vmm_copy_to_user(read_cr3(), r->rdi, b, (uint32_t)n) >= 0) ? n : -2;
+        kfree(b);
+        r->rax = (uint64_t)(int64_t)ok;
+        return;
+    }
     case 78: { /* uva_stats(uva,max)：统一校验的账本（检查次数 / 拒绝 / 回绕） */
         char b[160];
         int n = uva_stats_str(b, (int)sizeof(b));
