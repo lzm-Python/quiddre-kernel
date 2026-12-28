@@ -55,6 +55,7 @@ static int rtl_install_irq(void) {
         return 0;
     }
     g_rtl_io = (int)(d.bar[0] & 0xFFFCu);
+    rtl8139_bind((uint16_t)g_rtl_io);
     irq_register(line, rtl_irq);
     g_line = line;
     kprintf("[netirq] irq %d hooked for 8139 (io %x)\n", line, g_rtl_io);
