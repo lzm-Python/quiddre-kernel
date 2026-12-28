@@ -45,6 +45,7 @@
 #define TRB_CONFIG_EP   12
 #define TRB_EV_XFER     32
 #define TRB_EV_CMD      33
+#define TRB_EV_PORT     34
 #define TRB_NOOP        23
 
 struct trb {
@@ -643,6 +644,52 @@ static int bring_up(int port, int speed, unsigned long buf_phys, unsigned char *
     return 1;
 }
 
+/* 当前带的一个设备（b141：先支持单设备，多设备留给下一版） */
+static int g_kind, g_slot_active, g_port_active;
+static unsigned g_keys, g_moves;
+
+static void detach_port(void) {
+    if (!g_kind) {
+        return;
+    }
+    unsigned code = 0;
+    if (!cmd_submit(0, 0, 10, g_slot_active, &code, 0)) {
+        printf("[drvusb] slot %d 停用没有事件\n", g_slot_active);
+    } else {
+        printf("[drvusb] slot %d 已停用（设备走了）\n", g_slot_active);
+    }
+    printf("[drvusb] 这个设备在的时候，共注入按键 %u 次、鼠标动作 %u 次\n", g_keys, g_moves);
+    g_kind = 0;
+    g_slot_active = 0;
+    g_port_active = 0;
+}
+
+static void attach_port(int p, unsigned long buf_p, unsigned char *buf) {
+    int speed = 0;
+    if (!port_reset(p, &speed)) {
+        return;
+    }
+    printf("[drvusb] 端口 %d 复位完成，speed id %d\n", p, speed);
+    struct udev u;
+    for (int i = 0; i < (int)sizeof(u); i++) {
+        ((unsigned char *)&u)[i] = 0;
+    }
+    if (!bring_up(p, speed, buf_p, buf, &u) || u.kind == 0) {
+        return;
+    }
+    long fd = sys_ldev_claim(u.kind == 1 ? 3 : 4);
+    if (fd < 0) {
+        printf("[drvusb] 认领 %s 失败 %d\n", u.kind == 1 ? "uskb" : "usms", (int)fd);
+        return;
+    }
+    printf("[drvusb] 认领 %s -> fd %d，%s已就绪\n", u.kind == 1 ? "uskb" : "usms", (int)fd,
+           u.kind == 1 ? "键盘" : "鼠标");
+    g_kind = u.kind;
+    g_slot_active = u.slot;
+    g_port_active = p;
+    arm_in();
+}
+
 int main(void) {
     static char tab[2048];
     long n = sys_dev_enum(tab, (long)sizeof(tab) - 1);
@@ -793,117 +840,89 @@ int main(void) {
     }
     printf("[drvusb] No-Op 完成码 1\n");
 
-    /* ---- 枚举根端口 ---- */
+    /* ---- 端口扫描与热插拔 ---- */
     unsigned long buf_p = 0;
     unsigned char *buf = (unsigned char *)dpage(&buf_p);
     if (!buf) {
         printf("[drvusb] 报告缓冲区页不够\n");
         return 1;
     }
-    int devs = 0, plugged = 0;
-    for (int p = 1; p <= g_ports; p++) {
+    /* 初始状态：谁插着，谁就是上一帧的“有设备” */
+    unsigned char prev[64];
+    for (int p = 1; p <= g_ports && p < 64; p++) {
         unsigned sc = *(volatile unsigned *)(g_op + PORT_BASE + (unsigned)(p - 1) * PORT_STRIDE);
-        if (sc & PS_CCS) {
-            plugged++;
+        prev[p] = (sc & PS_CCS) ? 1 : 0;
+        if (prev[p]) {
+            printf("[drvusb] 端口 %d 开局就插着设备\n", p);
+            attach_port(p, buf_p, buf);
         }
     }
-    if (!plugged) {
-        printf("[drvusb] 根端口上没有设备（%d 个口全空）\n", g_ports);
-        sys_dev_release(pick.idx);
-        return 0;
-    }
-    printf("[drvusb] 有 %d 个端口插着设备，开始复位\n", plugged);
-    for (int p = 1; p <= g_ports; p++) {
-        int speed = 0;
-        if (!port_reset(p, &speed)) {
-            continue;
-        }
-        printf("[drvusb] 端口 %d 复位完成，speed id %d\n", p, speed);
-        struct udev u;
-        for (int i = 0; i < (int)sizeof(u); i++) {
-            ((unsigned char *)&u)[i] = 0;
-        }
-        if (!bring_up(p, speed, buf_p, buf, &u)) {
-            continue;
-        }
-        if (u.kind == 0) {
-            continue;
-        }
-        if (u.kind == 2) {
-            long mf = sys_ldev_claim(4);
-            printf("[drvusb] 认领 usms -> %d\n", (int)mf);
-            if (mf < 0) {
-                continue;
-            }
-            printf("[drvusb] 鼠标已就绪，等报告（运动会注入鼠标管道）\n");
-            int mreports = 0, moved = 0;
-            unsigned long tm = sys_uptime();
-            arm_in();
-            while (mreports < 400 && sys_uptime() - tm < 25000) {
-                struct trb ev;
-                if (!ev_poll(&ev, 8)) {
-                    sys_sleep(2);
-                    continue;
-                }
-                unsigned et = (ev.fl >> 10) & 0x3F;
-                if (et != TRB_EV_XFER || (int)((ev.fl >> 24) & 0xFF) != g_slot_cur) {
-                    continue;
-                }
-                unsigned c = (ev.st >> 24) & 0xFF;
-                if (c != 1 && c != 13) {
-                    printf("[drvusb] 鼠标报告失败码 %u\n", c);
-                    arm_in();
-                    continue;
-                }
-                mreports++;
-                int dx = (int)(signed char)g_rbuf[1];
-                int dy = (int)(signed char)g_rbuf[2];
-                unsigned btn = (unsigned)(g_rbuf[0] & 0x07);
-                if (dx || dy || btn) {
-                    sys_mouse_inject(dx, dy, btn);
-                    moved++;
-                    if (moved <= 8) {
-                        printf("[drvusb] 鼠标 dx=%d dy=%d btn=%u -> 已注入\n", dx, dy, btn);
-                    }
-                }
-                arm_in();
-            }
-            printf("[drvusb] 收到 %d 份鼠标报告，其中 %d 份有动作\n", mreports, moved);
-            devs++;
-            continue;
-        }
-        long fd = sys_ldev_claim(3);
-        printf("[drvusb] 认领 uskb -> fd %d\n", (int)fd);
-        if (fd < 0) {
-            continue;
-        }
-        printf("[drvusb] 键盘已就绪，等报告（按键会注入键盘管道）\n");
-        int reports = 0;
-        unsigned long t0 = sys_uptime();
-        arm_in();
-        while (reports < 40 && sys_uptime() - t0 < 25000) {
+
+    printf("[drvusb] 驱动就绪：盯端口变化 + 等报告\n");
+    unsigned long tick = sys_uptime();
+    for (;;) {
+        /* 1) 事件：中断传输完成 / 端口状态变化 */
+        for (int k = 0; k < 4; k++) {
             struct trb ev;
-            if (!ev_poll(&ev, 8)) {
-                sys_sleep(2);
-                continue;
+            if (!ev_poll(&ev, 16)) {
+                break;
             }
             unsigned et = (ev.fl >> 10) & 0x3F;
-            if (et != TRB_EV_XFER || (int)((ev.fl >> 24) & 0xFF) != g_slot_cur) {
-                continue;
+            if (et == TRB_EV_PORT) {
+                int port = (int)((ev.p0 >> 24) & 0xFF);
+                if (port >= 1 && port <= g_ports) {
+                    *(volatile unsigned *)(g_op + PORT_BASE + (unsigned)(port - 1) * PORT_STRIDE) =
+                        PS_CSC | PS_PLC | PS_PRC | PS_PEC;
+                }
+                tick = 0; /* 立刻重扫 */
+            } else if (et == TRB_EV_XFER) {
+                int slot = (int)((ev.fl >> 24) & 0xFF);
+                if (g_kind && slot == g_slot_active) {
+                    unsigned c = (ev.st >> 24) & 0xFF;
+                    if (c == 1 || c == 13) {
+                        if (g_kind == 1) {
+                            int inj = feed_report(g_rbuf, 0);
+                            g_keys += inj;
+                        } else {
+                            int dx = (int)(signed char)g_rbuf[1];
+                            int dy = (int)(signed char)g_rbuf[2];
+                            unsigned btn = (unsigned)(g_rbuf[0] & 0x07);
+                            if (dx || dy || btn) {
+                                sys_mouse_inject(dx, dy, btn);
+                                g_moves++;
+                            }
+                        }
+                        arm_in();
+                    } else {
+                        arm_in();
+                    }
+                }
             }
-            unsigned c = (ev.st >> 24) & 0xFF;
-            if (c != 1 && c != 13) {
-                printf("[drvusb] 报告传输失败码 %u\n", c);
-                continue;
-            }
-            reports++;
-            feed_report(g_rbuf, reports <= 12);
-            arm_in();
         }
-        printf("[drvusb] 收到 %d 份键盘报告\n", reports);
-        devs++;
+
+        /* 2) 每隔 60ms 看一眼端口，兜住没有事件的情况（QEMU 的拔插） */
+        if (sys_uptime() - tick >= 60) {
+            tick = sys_uptime();
+            for (int p = 1; p <= g_ports && p < 64; p++) {
+                unsigned sc = *(volatile unsigned *)(g_op + PORT_BASE + (unsigned)(p - 1) * PORT_STRIDE);
+                int now = (sc & PS_CCS) ? 1 : 0;
+                if (now && !prev[p]) {
+                    printf("[drvusb] 端口 %d 插入设备\n", p);
+                    prev[p] = 1;
+                    if (!g_kind) {
+                        attach_port(p, buf_p, buf);
+                    } else {
+                        printf("[drvusb] 已经带了一个设备，多设备支持留给下一版\n");
+                    }
+                } else if (!now && prev[p]) {
+                    printf("[drvusb] 端口 %d 设备拔掉\n", p);
+                    prev[p] = 0;
+                    if (p == g_port_active) {
+                        detach_port();
+                    }
+                }
+            }
+        }
+        sys_sleep(2);
     }
-    printf("[drvusb] 一共枚举出 %d 个设备\n", devs);
-    sys_dev_release(pick.idx);
-    return devs > 0 ? 0 : 2;
 }

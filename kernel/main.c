@@ -152,9 +152,8 @@ void kmain_main(void) {
     /* QK 0.3：把 PCI 设备登记成"可认领的资源"，内核不再替它们写驱动 */
     devow_init();
     kprintf("[boot] usb\n");
+    /* b141：xHCI 全权交给 ring3 的 drvusb.qe，内核只保留 PCI 侦察（usb_probe） */
     usb_probe();
-    int usb_devs = usb_hid_init();
-    (void)usb_devs;
 
     /* b51：网络初始化挪到调度器起来之后——netd.qe 是个 ring3 进程，
      * 调度器还没跑的时候把它拉起来，它连第一行日志都发不出去。 */
@@ -171,9 +170,7 @@ void kmain_main(void) {
     sched_boot();
 
     sched_spawn("netd", net_task);
-    if (usb_devs > 0) {
-        sched_spawn("usbh", usb_task);
-    }
+    /* b141：内核不再拉起 usbh，USB 由 drvusb.qe 在 ring3 驱动 */
     if (sched_spawn("init", init_task) < 0) {
         panic("cannot spawn init");
     }

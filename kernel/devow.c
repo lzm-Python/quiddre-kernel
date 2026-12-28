@@ -184,10 +184,7 @@ int devow_claim(int task, int idx) {
     }
     e->owner = task;
     g_claim_sold++;
-    /* USB 控制器被 ring3 认领：内核那套 usbx 停手，寄存器窗从此只有一个属主 */
-    if (e->cls == 0x0C) {
-        usb_yield_to_ring3();
-    }
+    /* b141：内核已经没有 usbx 了，xHCI 从认领起只有 ring3 一个属主 */
     kprintf("[devow] task %d 认领 %02x:%02x.%x %04x:%04x (class %02x)\n",
             task, e->bus, e->slot, e->func, e->vendor, e->device, e->cls);
     return 0;
