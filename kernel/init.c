@@ -123,6 +123,10 @@ void init_task(void) {
     g_drv_tid = blob_task("drvhost.qe", 0, -1);
     kprintf("[init] drvhost.qe -> task %d（认领键盘）\n", g_drv_tid);
 
+    /* b136：USB 控制器探针。只认领 + 读登记位，不碰运行环，跟内核那套并存 */
+    int usb_tid = blob_task("drvusb.qe", 0, -1);
+    kprintf("[init] drvusb.qe -> task %d\n", usb_tid);
+
     if (start_ui() != 0) {
         /* 界面拉不起来也不能崩，内核自己活着等下一次 */
         kprintf("[init] no interface, kernel keeps running headless\n");
