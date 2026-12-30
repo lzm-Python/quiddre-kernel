@@ -1,14 +1,16 @@
 /* mono.qe —— QK 0.3 的 MONO 兼容层
  *
- * 第一块（b148）只做"读懂"：DOS 头、PE 签名、COFF 头、PE32+ 可选头、段表。
- * 第二块（b149，本版）：真的把它装进地址空间并跳到入口——按段拷体、
- * 按 .reloc 做 DIR64 重定位、调用入口。样本自己用 int 0x80 写串口，再 ret 回来。
+ * 第一块（b148）：读懂 DOS 头、PE 签名、COFF 头、PE32+ 可选头、段表。
+ * 第二块（b149）：按段拷体、按 .reloc 做 DIR64 重定位、跳到入口执行。
+ * 第三块（b151，本版）：导入表。读数据目录第 1 项，把 IAT 槽填成 QK 自己的桩
+ *   函数——样本不再自己 int 0x80，而是像真 Windows 程序那样 call [IAT] 调
+ *   KERNEL32.dll 的 WriteFile。
  *
- * 仍然不做的：导入表、TLS 回调、异常表、Win32 调用。样本刻意不带导入表，
- * 为的是先把"装载 + 重定位 + 执行"这条链走通，再去啃真程序。
+ * 桩函数只有两个：WriteFile、ExitProcess。别的符号一律拒绝（宁可不跑，也不乱跳）。
+ * 桩走"裸函数 + Windows 调用约定寄存器"：PE 传参在 rcx/rdx/r8，桩把 rdx/r8
+ * 挪到 rsi/rdx，再把 rax 设成 QK 的 syscall 号，int 0x80。不可见的 ABI 转换全在这里。
  *
- * 注意：样本的机器码走 QK 的 int 0x80（rax=nr、rdi/rsi/rdx 三参），不是 Win32。
- * 它是"QK 里能跑的 PE"，离"Windows 程序"还差一层 API。
+ * 仍然不做的：TLS 回调、异常表、资源、重定位以外的段属性、Win32 堆。
  */
 #include "libc.h"
 
@@ -50,6 +52,41 @@ static void pdec(long v) {
 }
 
 #define MAXSEC 16
+
+/* ---------- Win32 桩 ----------
+ * PE 那边按 Windows x64 约定传参：rcx/rdx/r8/r9。桩是裸函数，第一件事就是把
+ * 寄存器搬成 QK 的写法（rax=号，rdi/rsi/rdx），再 int 0x80。中间不碰栈，
+ * 所以不会和 PE 的栈帧打架。 */
+__attribute__((naked)) static long pe_writefile(void) {
+    /* WriteFile(h, buf, n, written, ov): rcx=h rdx=buf r8=n
+     * QK: write(fd, buf, n) = rdi fd、rsi buf、rdx n
+     * 忽略 h 与 written——QK 只有标准输出一个去处。 */
+    __asm__("mov %rdx, %rsi\n\t"
+            "mov %r8, %rdx\n\t"
+            "mov $1, %edi\n\t"
+            "mov $1, %eax\n\t"
+            "int $0x80\n\t"
+            "ret");
+}
+__attribute__((naked)) static void pe_exitprocess(void) {
+    /* ExitProcess(code): rcx=code。这一版固定按 0 退——QK 的 exit 只看 rdi。 */
+    __asm__("xor %edi, %edi\n\t"
+            "mov $2, %eax\n\t"
+            "int $0x80\n\t"
+            "ret");
+}
+
+/* 不分大小写的等串 */
+static int eqi(const char *a, const char *b) {
+    while (*a && *b) {
+        char x = *a, y = *b;
+        if (x >= 'a' && x <= 'z') x = (char)(x - 32);
+        if (y >= 'a' && y <= 'z') y = (char)(y - 32);
+        if (x != y) return 0;
+        a++; b++;
+    }
+    return *a == *b;
+}
 
 static int load_image(const unsigned char *f, int len, int force_shift) {
     p("[mono] 样本 "); pdec(len); p(" 字节\n");
@@ -254,7 +291,71 @@ static int load_image(const unsigned char *f, int len, int force_shift) {
         p(delta ? "，偏差不为零——按首选地址假设跑，可能是坏的\n" : "，偏差为零，可以直接跑\n");
     }
 
-    /* ---------- 五、跳进去 ---------- */
+    /* ---------- 五、导入表 ----------
+     * 必须在重定位之后填：IAT 里要写的是桩函数的运行期地址，是绝对值，
+     * 不参与 .reloc。真 Windows 加载器也是这个顺序。 */
+    unsigned imp_rva = rd32(opt + 112 + 1 * 8);
+    unsigned imp_sz = rd32(opt + 112 + 1 * 8 + 4);
+    unsigned long imp_cnt = 0;
+    if (imp_rva && imp_sz) {
+        if (imp_rva + imp_sz > size_image) {
+            p("[mono] 导入目录越界\n");
+            return 14;
+        }
+        unsigned d = 0;
+        for (;;) {
+            if (d * 20 + 20 > imp_sz || d > 16) {
+                p("[mono] 导入描述符没收尾\n");
+                return 14;
+            }
+            const unsigned char *ds = (const unsigned char *)(actual + imp_rva + d * 20);
+            unsigned oft = rd32(ds);
+            unsigned nam = rd32(ds + 12);
+            unsigned ft = rd32(ds + 16);
+            if (!nam) break;
+            char *dll = (char *)(actual + nam);
+            p("[mono] 导入 "); p(dll);
+            if (!eqi(dll, "KERNEL32.dll")) {
+                p(" —— 这一版只认 KERNEL32.dll\n");
+                return 14;
+            }
+            p("：");
+            if (oft + 8 > size_image || ft + 8 > size_image) {
+                p("\n[mono] 导入槽越界\n");
+                return 14;
+            }
+            for (unsigned k = 0;; k++) {
+                unsigned long long e = *(unsigned long long *)(actual + oft + k * 8);
+                if (!e) break;
+                if (e & 0x8000000000000000ull) {
+                    p("\n[mono] 这是序号导入，没有名字，这一版不认\n");
+                    return 15;
+                }
+                char *fn = (char *)(actual + (unsigned)(e & 0x7FFFFFFF) + 2);
+                unsigned long long stub = 0;
+                if (eqi(fn, "WriteFile")) stub = (unsigned long long)&pe_writefile;
+                else if (eqi(fn, "ExitProcess")) stub = (unsigned long long)&pe_exitprocess;
+                else {
+                    p("\n[mono] 符号不认识："); p(fn);
+                    p("（目前只提供 WriteFile / ExitProcess）\n");
+                    return 15;
+                }
+                *(unsigned long long *)(actual + ft + k * 8) = stub;
+                if (k) p("、");
+                p(fn);
+                imp_cnt++;
+                if (k >= 63) break;
+            }
+            p("\n");
+            d++;
+        }
+        p("[mono] IAT 填好 "); pdec((long)imp_cnt); p(" 项\n");
+    } else {
+        p("[mono] 没有导入表");
+        p(delta ? "\n" : "，样本不调任何外部函数\n");
+    }
+
+    /* ---------- 六、跳进去 ---------- */
     unsigned long long ep = actual + entry;
     p("[mono] 跳到入口 "); phex(ep); p("\n");
     int (*entry_fn)(void) = (int (*)(void))ep;
@@ -264,6 +365,8 @@ static int load_image(const unsigned char *f, int len, int force_shift) {
     sys_munmap((void *)actual, (unsigned long)size_image);
     return 0;
 }
+
+static unsigned char g_mut[4096];
 
 int main(void) {
     p("[mono] === 第一轮：不占位，首选基址应当拿得到 ===\n");
@@ -278,6 +381,39 @@ int main(void) {
         p("[mono] 第二轮失败，码 "); pdec((long)r2); p("\n");
         return r2;
     }
-    p("[mono] 两轮都通过：偏差为零与偏差不为零两条路都跑到入口；下一版接导入表\n");
+
+    /* 第三轮：把 KERNEL32 里的 WriteFile 改成 WriteFilX，加载器必须拒绝，
+     * 不能"找不到就当 0 填进 IAT"——那会变成跳到空指针。 */
+    if (g_pe_sample_len > (int)sizeof(g_mut)) {
+        p("[mono] 样本太大，没法做第三轮\n");
+        return 16;
+    }
+    for (int i = 0; i < g_pe_sample_len; i++) g_mut[i] = g_pe_sample[i];
+    /* 只改 .idata 里那个 hint/name 项：它前面是两个字节的 hint（全 0）。
+     * 消息串里也有 "WriteFile" 这三个字（样本自己印的文案），不能误伤——
+     * 上一版就是这么改错的，结果改的是打印文案，导入照样成功。 */
+    int hit = 0;
+    for (int i = 0; i + 11 <= g_pe_sample_len; i++) {
+        if (g_mut[i] || g_mut[i + 1]) continue;
+        const char *w = "WriteFile";
+        int k = 0;
+        while (k < 9 && (char)g_mut[i + 2 + k] == w[k]) k++;
+        if (k == 9 && g_mut[i + 11] == 0) {
+            g_mut[i + 10] = 'X'; /* WriteFile -> WriteFilX */
+            hit = 1;
+            break;
+        }
+    }
+    if (!hit) {
+        p("[mono] 样本里找不到 WriteFile，第三轮做不了\n");
+        return 16;
+    }
+    p("[mono] === 第三轮：导入名改成 WriteFilX，应当被拒 ===\n");
+    int r3 = load_image(g_mut, g_pe_sample_len, 0);
+    if (r3 != 15) {
+        p("[mono] 第三轮没被拒，码 "); pdec((long)r3); p("\n");
+        return 17;
+    }
+    p("[mono] 三轮都通过：搬地址、按偏差重定位、导入表填 IAT；不认识的符号被拒\n");
     return 0;
 }
