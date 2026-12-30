@@ -174,6 +174,7 @@ static int svc_serve(void) {
      * 自检撤掉之后退化路径就彻底哑了）。所以服务一起来，自己先取一次页。 */
     {
         static char zh[96];
+        static int g_self_ip_only = 0;   /* 解析不通时，改用字面地址验握手 */
         int zn = -1;
         unsigned long t0 = 0, dt = 0;
         extern void rpc_stats_reset(void);
@@ -189,6 +190,10 @@ static int svc_serve(void) {
                         dip[0], dip[1], dip[2], dip[3], dd);
             } else {
                 kprintf("[tlsd] 自证解析失败，%lu ms\n", dd);
+                /* b151：这台机器的局域网把外部 UDP 53 掐了，域名解析必然失败。
+                 * 自证要分得清「TCP/TLS 不通」和「域名解析不通」，所以解析失败时
+                 * 退到 example.com 的一个字面地址，只验握手与取页这一截。 */
+                g_self_ip_only = 1;
             }
         }
         /* b62：一次不成就退避再试。开机那几秒 DNS/ARP 都可能还没热，
@@ -196,7 +201,8 @@ static int svc_serve(void) {
         rpc_stats_reset();
         for (int attempt = 1; attempt <= 3; attempt++) {
             t0 = sys_uptime();
-            zn = tls_https_get("example.com", "/", zh, (int)sizeof(zh) - 1);
+            zn = tls_https_get(g_self_ip_only ? "104.20.23.154" : "example.com", "/",
+                               zh, (int)sizeof(zh) - 1);
             dt = sys_uptime() - t0;
             if (zn > 0) {
                 zh[zn] = 0;

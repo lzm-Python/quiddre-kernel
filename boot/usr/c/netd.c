@@ -1200,9 +1200,47 @@ static int dns_ask(const unsigned char srv[4], const char *name, unsigned char i
 /* 备用解析器：DHCP 给的服务器不答时按顺序试这两家 */
 static const unsigned char g_dns_alt[2][4] = { { 8, 8, 8, 8 }, { 223, 5, 5, 5 } };
 
+/* b151：名字本身就是点分四段（如 1.1.1.1），就不必去问 DNS。
+ * 有些网络把外部 UDP 53 全掐了（实测这台机器的局域网就是这样：宿主
+ * 自己 dig 223.5.5.5 也拿不到回复），这时只有走字面地址还能连出去。 */
+static int ip4_literal(const char *s, unsigned char ip[4]) {
+    int part = 0;
+    int v = 0;
+    int digits = 0;
+    while (*s) {
+        if (*s >= '0' && *s <= '9') {
+            v = v * 10 + (*s - '0');
+            if (++digits > 3 || v > 255) {
+                return 0;
+            }
+        } else if (*s == '.') {
+            if (digits == 0 || part >= 3) {
+                return 0;
+            }
+            ip[part++] = (unsigned char)v;
+            v = 0;
+            digits = 0;
+        } else {
+            return 0;
+        }
+        s++;
+    }
+    if (part != 3 || digits == 0) {
+        return 0;
+    }
+    ip[3] = (unsigned char)v;
+    return 1;
+}
+
 static int netd_dns(const char *name, unsigned char ip[4]) {
     unsigned char srv[3][4];
     int n = 0;
+    if (ip4_literal(name, ip)) {
+        put("[netd] dns: 名字就是地址 ");
+        put_ip4(ip);
+        put("，不问 DNS\n");
+        return 1;
+    }
     if (g_dns[0] || g_dns[1] || g_dns[2] || g_dns[3]) {
         mcopy(srv[n], g_dns, 4);
         n++;
