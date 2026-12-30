@@ -1011,6 +1011,13 @@ static int netd_dhcp(void) {
 static volatile int g_dns_done;
 static unsigned short g_dns_id;
 static unsigned char g_dns_a[4];
+/* b150：问题段的线上字节，用来认「这封是不是回给我的」，不再只靠事务号 */
+static unsigned char g_dns_wire[64];
+static int g_dns_wire_len;
+static int g_dns_rcode;   /* 服务器给的 rcode，0 = 没有差错 */
+static int g_dns_empty;   /* 服务器答了但一条 A 记录都没给 */
+
+static int g_dns_trace;   /* 定义在后头，dns_in 要先用 */
 
 static int dns_skip_name(const unsigned char *p, int n, int i) {
     while (i < n) {
@@ -1027,11 +1034,48 @@ static int dns_skip_name(const unsigned char *p, int n, int i) {
 }
 
 static void dns_in(const unsigned char *p, int n) {
-    if (n < 12 || rd16(p) != g_dns_id || !(p[2] & 0x80)) {
+    if (g_dns_trace) {
+        put("[netd] dns-in ");
+        put_dec(n);
+        put(" 字节");
+        if (n >= 12) {
+            put(" id ");
+            put_dec(rd16(p));
+            put("/");
+            put_dec(g_dns_id);
+            put(" qr ");
+            put_dec(p[2] >> 7);
+            put(" an ");
+            put_dec(rd16(p + 6));
+        }
+        put("\n");
+    }
+    if (n < 12 || !(p[2] & 0x80)) {
         return;
     }
+    /* 认包的规矩：事务号对上，或者问题段跟刚发出去的一模一样。
+     * 有些 NAT 的 DNS 代理会改事务号、回得还晚，只认号会把真答复丢掉。 */
+    int mine = rd16(p) == g_dns_id;
+    if (!mine && g_dns_wire_len > 0 && n >= 12 + g_dns_wire_len) {
+        int same = 1;
+        for (int k = 0; k < g_dns_wire_len; k++) {
+            if (p[12 + k] != g_dns_wire[k]) {
+                same = 0;
+                break;
+            }
+        }
+        mine = same;
+    }
+    if (!mine) {
+        return;
+    }
+    g_dns_rcode = p[3] & 0x0F;
     int qd = rd16(p + 4);
     int an = rd16(p + 6);
+    if (an == 0) {
+        g_dns_empty = 1;   /* 服务器答了，但没有 A 记录，别在这儿干等 */
+        return;
+    }
     int i = 12;
     for (int k = 0; k < qd; k++) {
         i = dns_skip_name(p, n, i);
@@ -1083,13 +1127,25 @@ static int dns_build(unsigned char *p, int max, const char *name) {
     return i;
 }
 
-static int g_dns_trace = 0; /* 排障开关：看 DNS 分项（arp / 第几次应答）就把这里改 1 */
+static int g_dns_trace = 0; /* 排障开关：看 DNS 分项（arp / 收包 / 第几次应答）就把这里改 1 */
 
-static int netd_dns(const char *name, unsigned char ip[4]) {
+static void put_ip4(const unsigned char a[4]) {
+    for (int i = 0; i < 4; i++) {
+        put_dec(a[i]);
+        if (i != 3) {
+            put(".");
+        }
+    }
+}
+
+/* b150：换成"一次只问一台服务器"，per_ms 是每一发的等应答窗口。
+ * 真机上 DHCP 给的解析器可能压根不应答（VMware NAT 的 192.168.x.2 就这样），
+ * 所以换服务器这件事交给 netd_dns 决定。 */
+static int dns_ask(const unsigned char srv[4], const char *name, unsigned char ip[4], int per_ms) {
     unsigned char pkt[512];
     unsigned char mac[6];
     unsigned long ta = now_ms();
-    int ok_arp = arp_wait(next_hop(g_dns), mac, 1000);
+    int ok_arp = arp_wait(next_hop(srv), mac, 1000);
     if (g_dns_trace) {
         put("[netd] dns: arp ");
         put_dec((int)(now_ms() - ta));
@@ -1097,7 +1153,6 @@ static int netd_dns(const char *name, unsigned char ip[4]) {
         put(ok_arp ? "ok\n" : "failed\n");
     }
     if (!ok_arp) {
-        put("[netd] dns: no arp for server\n");
         return 0;
     }
     g_dns_id = (unsigned short)(g_ip_id * 40503u + 0x1234);
@@ -1106,12 +1161,21 @@ static int netd_dns(const char *name, unsigned char ip[4]) {
     if (l < 0) {
         return 0;
     }
+    /* 记下问题段（名字 + 末尾 0），后面 4 字节是类型与类，不用进比对 */
+    g_dns_wire_len = l - 12 - 4;
+    if (g_dns_wire_len > 0 && g_dns_wire_len <= (int)sizeof(g_dns_wire)) {
+        mcopy(g_dns_wire, pkt + 12, g_dns_wire_len);
+    } else {
+        g_dns_wire_len = 0;
+    }
+    g_dns_empty = 0;
+    g_dns_rcode = 0;
     unsigned short id = g_dns_id;
     for (int attempt = 0; attempt < 2; attempt++) {
         g_dns_id = id;
-        udp_send(mac, g_dns, (unsigned short)(40000 + (id & 0x3FF)), 53, pkt, l);
+        udp_send(mac, srv, (unsigned short)(40000 + (id & 0x3FF)), 53, pkt, l);
         unsigned long t0 = now_ms();
-        while (ms_left(t0, 3000) > 0) {
+        while (ms_left(t0, per_ms) > 0) {
             rx_once();
             if (g_dns_done) {
                 if (g_dns_trace) {
@@ -1124,9 +1188,67 @@ static int netd_dns(const char *name, unsigned char ip[4]) {
                 mcopy(ip, g_dns_a, 4);
                 return 1;
             }
+            if (g_dns_empty) {
+                return 2;   /* 服务器答了，但没给 A 记录 */
+            }
             sys_net_ring_wait(2);
         }
     }
+    return 0;
+}
+
+/* 备用解析器：DHCP 给的服务器不答时按顺序试这两家 */
+static const unsigned char g_dns_alt[2][4] = { { 8, 8, 8, 8 }, { 223, 5, 5, 5 } };
+
+static int netd_dns(const char *name, unsigned char ip[4]) {
+    unsigned char srv[3][4];
+    int n = 0;
+    if (g_dns[0] || g_dns[1] || g_dns[2] || g_dns[3]) {
+        mcopy(srv[n], g_dns, 4);
+        n++;
+    }
+    for (int i = 0; i < 2; i++) {
+        int same = 0;
+        for (int j = 0; j < n; j++) {
+            if (srv[j][0] == g_dns_alt[i][0] && srv[j][1] == g_dns_alt[i][1] &&
+                srv[j][2] == g_dns_alt[i][2] && srv[j][3] == g_dns_alt[i][3]) {
+                same = 1;
+            }
+        }
+        if (!same) {
+            mcopy(srv[n], g_dns_alt[i], 4);
+            n++;
+        }
+    }
+    /* 预算：每台 2 发 × 1200 ms，最多 3 台 = 7.2 s，压在内核 9 s 的账上 */
+    for (int i = 0; i < n; i++) {
+        if (g_dns_trace) {
+            put("[netd] dns: 问第 ");
+            put_dec(i + 1);
+            put("/");
+            put_dec(n);
+            put(" 台 ");
+            put_ip4(srv[i]);
+            put("\n");
+        }
+        int rc = dns_ask(srv[i], name, ip, 1200);
+        if (rc == 1) {
+            if (i > 0) {
+                put("[netd] dns: 换成备用服务器 ");
+                put_ip4(srv[i]);
+                put(" 才答\n");
+            }
+            return 1;
+        }
+        if (rc == 2) {
+            put("[netd] dns: ");
+            put_ip4(srv[i]);
+            put(" 回了 rcode=");
+            put_dec(g_dns_rcode);
+            put("，没有答案\n");
+        }
+    }
+    put("[netd] dns: 三台服务器都没答，放弃\n");
     return 0;
 }
 

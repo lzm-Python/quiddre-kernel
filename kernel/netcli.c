@@ -259,7 +259,9 @@ int net_service_dns(const char *name, unsigned char ip[4]) {
     if (len == 0 || len > 127) {
         return -2;
     }
-    int rc = net_call(QK_NET_DNS, (const uint8_t *)name, len, ip, 4);
+    /* b150：netd 那边最多问三台解析器（每台 2 发 × 1200 ms），
+     * 4 s 的老上限会让"第二台才答"被误判成超时，这里按 9 s 结账。 */
+    int rc = net_call_ms(QK_NET_DNS, (const uint8_t *)name, len, ip, 4, 9000);
     return rc == 4 ? 0 : -1;
 }
 
