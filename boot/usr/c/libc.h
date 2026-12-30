@@ -25,6 +25,7 @@ long sys_net_ring_wait(int ms);
 void sys_sleep(int ms);
 unsigned long sys_uptime(void);
 long sys_surface(int w, int h);
+long sys_surface_grab(void *uva, int cap, void *info);
 long sys_screen_map(void *info);
 long sys_screen_release(void);
 long sys_display(void *info);

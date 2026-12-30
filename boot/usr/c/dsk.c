@@ -5747,6 +5747,81 @@ static int pd_bounds(int *bx0, int *by0, int *bx1, int *by1) {
     return 1;
 }
 
+/* ---------------- 画布浮层（配合 B.L. 1.9.7） ----------------
+ * QK 0.3 的屏幕归 dsk.qe，内核不再合成旧内核 GUI 里的 App 窗口，
+ * 于是 .qe 里开了画布、画了东西，桌面上一片空白。内核新增 sys 87
+ * 让屏幕属主把别人的画布整块抄出来，这里再贴成浮在桌面的卡片。 */
+#define SV_MAXW 640
+#define SV_MAXH 400
+static unsigned g_sv_px[SV_MAXW * SV_MAXH]; /* 1.0 MB */
+static int g_sv_tid = -1;                   /* 上一帧贴的是谁的画布 */
+static int g_sv_rows;
+
+static void blit_surface_px(const unsigned *px, int w, int h, int dx, int dy) {
+    for (int j = 0; j < h; j++) {
+        int sy = dy + j;
+        if (sy < gcy0 || sy >= gcy1) {
+            continue;
+        }
+        unsigned *row = cv + (unsigned long)sy * W;
+        const unsigned *src = px + (unsigned long)j * w;
+        for (int i = 0; i < w; i++) {
+            int sx = dx + i;
+            if (sx < gcx0 || sx >= gcx1) {
+                continue;
+            }
+            row[sx] = src[i];
+        }
+    }
+}
+
+static void draw_surfaces(void) {
+    int info[4];
+    info[0] = -1;
+    int rows = (int)sys_surface_grab(g_sv_px, (int)sizeof(g_sv_px), info);
+    if (info[0] < 0 || rows <= 0) {
+        g_sv_tid = -1;
+        g_sv_rows = 0;
+        return;
+    }
+    int w = info[1];
+    int h = info[2];
+    if (w <= 0 || h <= 0 || w > SV_MAXW || h > SV_MAXH) {
+        return;
+    }
+    g_sv_tid = info[0];
+    g_sv_rows = rows;
+    int pad = 10;
+    int bar = 30;
+    /* 摆位：桌面左侧一块空地，避开终端默认位置（右）和中间的核心轨道 */
+    int bx = 64;
+    int by = 96;
+    if (by + h + bar + pad > H - TASKBAR - 12) {
+        by = H - TASKBAR - 12 - h - bar - pad;
+    }
+    if (by < 56) {
+        by = 56;
+    }
+    round_fill(bx - pad, by - bar - pad, w + pad * 2, h + bar + pad * 2, 14, 0xF4F7FB);
+    round_fill(bx - pad, by - bar - pad, w + pad * 2, bar, 14, 0xE6EEF7);
+    round_stroke(bx - pad, by - bar - pad, w + pad * 2, h + bar + pad * 2, 14, 0xC6D4E3, 1);
+    char num[16];
+    char sz[16];
+    utoa10((unsigned)info[0], num);
+    utoa10((unsigned)w, sz);
+    int ty = by - bar - pad + 7;
+    int tx = draw_text(bx, ty, "画布 任务 ", 0x30414F);
+    tx = draw_text(tx, ty, num, 0x30414F);
+    tx = draw_text(tx, ty, "  ", 0x30414F);
+    tx = draw_text(tx, ty, sz, 0x30414F);
+    tx = draw_text(tx, ty, "x", 0x30414F);
+    char sz2[16];
+    utoa10((unsigned)h, sz2);
+    draw_text(tx, ty, sz2, 0x30414F);
+    /* 画布本体：程序画的像素原样贴，不跟桌面主题混 */
+    blit_surface_px(g_sv_px, w, rows, bx, by);
+}
+
 static void render(void) {
     if (g_cur_force >= 0 && --g_cur_hold <= 0) {
         g_cur_force = -1;
@@ -5785,6 +5860,7 @@ static void render(void) {
             draw_syswin(&wins[i]);
         }
     }
+    draw_surfaces(); /* 别人开的画布贴在最上面一层 */
     draw_topbar();
     draw_dock();
     draw_orbit();

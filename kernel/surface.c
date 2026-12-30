@@ -108,6 +108,58 @@ int surface_first(void) {
     return -1;
 }
 
+/* 桌面用：把一块画布的像素抄进调用者的缓冲区。
+ * QK 0.3 里屏幕归 ring3 的 dsk.qe，内核不再合成画面；dsk 要显示别人的画布，
+ * 只能由内核代抄（不共享映射，免得对方退出后留悬空页）。
+ * uva/cap 是调用者的缓冲，cap 是字节数；info 收 {tid,w,h,拷贝行数} 四个 int。
+ * 返回拷贝到的行数，0 表示成功但一行都没抄，负数表示错。 */
+int surface_grab(int caller, uint64_t uva, int cap, int *info) {
+    info[0] = -1;
+    info[1] = 0;
+    info[2] = 0;
+    info[3] = 0;
+    int tid = surface_first();
+    if (tid < 0) {
+        return 0;
+    }
+    int w = 0, h = 0;
+    if (!surface_size(tid, &w, &h) || w <= 0 || h <= 0) {
+        return 0;
+    }
+    int rowb = w * 4;
+    int rows = cap / rowb;
+    if (rows > h) {
+        rows = h;
+    }
+    if (rows <= 0) {
+        info[0] = tid;
+        info[1] = w;
+        info[2] = h;
+        return 0;
+    }
+    uint64_t pml4 = sched_cr3(caller);
+    if (!pml4) {
+        return -1;
+    }
+    int done = 0;
+    for (int y = 0; y < rows; y++) {
+        int ww = 0;
+        uint32_t *src = surface_row(tid, y, &ww);
+        if (!src) {
+            break;
+        }
+        if (vmm_copy_to_user(pml4, uva + (uint64_t)y * (uint64_t)rowb, src, (uint32_t)rowb) < 0) {
+            break;
+        }
+        done++;
+    }
+    info[0] = tid;
+    info[1] = w;
+    info[2] = h;
+    info[3] = done;
+    return done;
+}
+
 void surface_drop(int tid) {
     if (tid < 0 || tid >= SCHED_TASKS) {
         return;

@@ -1618,6 +1618,29 @@ void syscall_dispatch(struct regs *r) {
         r->rax = 0;
         return;
     }
+    case 87: { /* surface_grab(uva, cap, info_uva)：桌面把一块画布的像素抄出来
+                 QK 0.3 屏幕归 ring3 的 dsk.qe，内核不再合成；dsk 要显示 .qe 的画布
+                 只能走这里。权限只给屏幕属主（dsk）和 admin，别人拿 -13。
+                 info 是四个 int：{tid, w, h, 抄到的行数}。返回抄到的行数。 */
+        int me = (int)sched_current();
+        if (screen_owner() != me && !cap_admin_allowed(me)) {
+            r->rax = (uint64_t)(int64_t)-13;
+            return;
+        }
+        int cap = (int)r->rsi;
+        if (cap <= 0 || cap > (4 << 20)) {
+            r->rax = (uint64_t)(int64_t)-9;
+            return;
+        }
+        int info[4];
+        int n = surface_grab(me, r->rdi, cap, info);
+        if (user_mem_out(r->rdx, info, (uint32_t)sizeof(info)) != 0) {
+            r->rax = (uint64_t)(int64_t)-12;
+            return;
+        }
+        r->rax = (uint64_t)(int64_t)n;
+        return;
+    }
     case 67: { /* dev_enum(uva,max)：一行一个 PCI 设备，给 ring3 驱动的枚举用 */
         char *b = (char *)kmalloc(1400);
         if (!b) {
