@@ -1623,7 +1623,7 @@ void syscall_dispatch(struct regs *r) {
                  QK 0.3 屏幕归 ring3 的 dsk.qe，内核不再合成；dsk 要显示 .qe 的画布
                  只能走这里。权限只给屏幕属主（dsk）和 admin，别人拿 -13。
                  tid < 0 表示第一块活着的画布。
-                 返回 (h<<32)|(w<<16)|行数；0 表示没有画布，负数表示错。 */
+                 返回 (h<<32)|(w<<16)|行数，0 表示没有画布，负数表示错。 */
         int me = (int)sched_current();
         if (screen_owner() != me && !cap_admin_allowed(me)) {
             r->rax = (uint64_t)(int64_t)-13;

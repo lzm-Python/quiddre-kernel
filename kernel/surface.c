@@ -111,15 +111,20 @@ int surface_first(void) {
 /* 桌面用：把一块画布的像素抄进调用者的缓冲区。
  * QK 0.3 里屏幕归 ring3 的 dsk.qe，内核不再合成画面；dsk 要显示别人的画布，
  * 只能由内核代抄（不共享映射，免得对方退出后留悬空页）。
+ * tid < 0 表示「第一块活着的画布」；tid >= 0 指定任务。
  * uva/cap 是调用者的缓冲，cap 是字节数；info 收 {tid,w,h,拷贝行数} 四个 int。
  * 返回拷贝到的行数，0 表示成功但一行都没抄，负数表示错。 */
-int surface_grab(int caller, uint64_t uva, int cap, int *info) {
+int surface_grab(int caller, int tid, uint64_t uva, int cap, int *info) {
     info[0] = -1;
     info[1] = 0;
     info[2] = 0;
     info[3] = 0;
-    int tid = surface_first();
     if (tid < 0) {
+        tid = surface_first();
+        if (tid < 0) {
+            return 0;
+        }
+    } else if (tid >= SCHED_TASKS || !g_surf[tid].used || sched_state(tid) == 0) {
         return 0;
     }
     int w = 0, h = 0;
@@ -158,6 +163,69 @@ int surface_grab(int caller, uint64_t uva, int cap, int *info) {
     info[2] = h;
     info[3] = done;
     return done;
+}
+
+/* 桌面用：把「谁开着画布、多大」列成文本，一行一个 "tid w h"。
+ * buf 必须是**内核**缓冲（caller 传它自己那张也就越界了，所以这里只填内核内存，
+ * 由 proc.c 再用 user_mem_out 抄给用户）。返回写进去的字节数。 */
+int surface_list(int caller, char *buf, int max) {
+    (void)caller;
+    if (max <= 0 || !buf) {
+        return -1;
+    }
+    char *tmp = buf;
+    int n = 0;
+    for (int i = 0; i < SCHED_TASKS && n < max - 24; i++) {
+        if (!g_surf[i].used || sched_state(i) == 0) {
+            continue;
+        }
+        char num[12];
+        /* tid */
+        int v = i, k = 0;
+        if (v == 0) {
+            num[k++] = '0';
+        }
+        while (v > 0) {
+            num[k++] = (char)('0' + v % 10);
+            v /= 10;
+        }
+        for (int j = k - 1; j >= 0; j--) {
+            tmp[n++] = num[j];
+        }
+        tmp[n++] = ' ';
+        /* w */
+        int wv = g_surf[i].w;
+        k = 0;
+        if (wv == 0) {
+            num[k++] = '0';
+        }
+        while (wv > 0) {
+            num[k++] = (char)('0' + wv % 10);
+            wv /= 10;
+        }
+        for (int j = k - 1; j >= 0; j--) {
+            tmp[n++] = num[j];
+        }
+        tmp[n++] = ' ';
+        /* h */
+        int hv = g_surf[i].h;
+        k = 0;
+        if (hv == 0) {
+            num[k++] = '0';
+        }
+        while (hv > 0) {
+            num[k++] = (char)('0' + hv % 10);
+            hv /= 10;
+        }
+        for (int j = k - 1; j >= 0; j--) {
+            tmp[n++] = num[j];
+        }
+        tmp[n++] = '\n';
+    }
+    if (n > max) {
+        n = max;
+    }
+    return n;
 }
 
 void surface_drop(int tid) {
