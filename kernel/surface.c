@@ -11,7 +11,7 @@
  */
 
 #define SURF_VA      0x7000000ull
-#define SURF_MAX_PGS 256 /* 1 MiB，够浏览器 640x400 */
+#define SURF_MAX_PGS 512 /* 2 MiB：1024x512 或 800x600 都能开；映射区 0x7000000 到 0x8000000 有 16 MiB，够 */
 
 struct surface {
     int used;

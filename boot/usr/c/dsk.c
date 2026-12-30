@@ -5753,8 +5753,8 @@ static int pd_bounds(int *bx0, int *by0, int *bx1, int *by1) {
  * 把别人的画布整块抄出来、88 号把「谁开着画布」列出来，这里贴成卡片。
  * 最多同时贴 SV_MAX 块，标题条能按住拖。 */
 #define SV_MAX 3
-#define SV_MAXW 320
-#define SV_MAXH 240
+#define SV_MAXW 1280  /* 一行最多的像素 */
+#define SV_BUF 524288 /* 每块缓冲 2 MiB 像素（524288 × 4 B），跟内核 SURF_MAX_PGS=512 对齐 */
 #define SV_POSN 24
 
 struct svcard {
@@ -5764,7 +5764,7 @@ struct svcard {
     int x, y;    /* 画布像素左上角 */
 };
 
-static unsigned g_sv_px[SV_MAX][SV_MAXW * SV_MAXH]; /* 3 × 300 KB */
+static unsigned g_sv_px[SV_MAX][SV_BUF]; /* 3 × 2 MiB */
 static struct svcard g_sv[SV_MAX];
 static int g_sv_n;
 static int g_sv_tick;
@@ -5850,28 +5850,53 @@ static void sv_pos_set(int tid, int x, int y) {
     }
 }
 
-/* 新卡片往下排；碰到桌面底就换一列 */
+/* 宽卡片别跑出屏幕、别钻到 Dock 底下 */
+static void sv_clamp_card(struct svcard *c) {
+    if (c->x + c->w > W - 24) {
+        c->x = W - 24 - c->w;
+    }
+    if (c->x < 8) {
+        c->x = 8;
+    }
+    if (c->y + c->h + 40 > H - TASKBAR - 12) {
+        c->y = H - TASKBAR - 12 - c->h;
+    }
+    if (c->y < TB + 46) {
+        c->y = TB + 46;
+    }
+}
+
+/* 新卡片从左往右排，一行放不下就换行；拖过的按记录位置还原 */
 static void sv_place(struct svcard *c, int idx) {
     int x, y;
     if (sv_pos_get(c->tid, &x, &y)) {
         c->x = x;
         c->y = y;
+        sv_clamp_card(c); /* 屏幕缩放改过以后，记下的位置也要重新收进可视区 */
         return;
     }
-    int col = idx % 2;
-    int bx = 64 + col * 360;
-    int by = 96;
+    int bx = 40;
+    int by = TB + 46;
     for (int i = 0; i < idx; i++) {
-        if (g_sv[i].x == bx) {
-            by = g_sv[i].y + g_sv[i].h + 60;
+        int right = g_sv[i].x + g_sv[i].w + 30;
+        if (right + c->w > W - 24) {
+            int maxb = 0;
+            for (int j = 0; j <= i; j++) {
+                if (g_sv[j].y + g_sv[j].h > maxb) {
+                    maxb = g_sv[j].y + g_sv[j].h;
+                }
+            }
+            by = maxb + 40;
+            bx = 40;
+            break;
         }
-    }
-    if (by + c->h + 40 > H - TASKBAR - 12) {
-        by = 96;
+        bx = right;
+        by = g_sv[i].y;
     }
     c->x = bx;
     c->y = by;
-    sv_pos_set(c->tid, bx, by);
+    sv_clamp_card(c);
+    sv_pos_set(c->tid, c->x, c->y);
 }
 
 static void draw_one_surface(int idx) {
@@ -5895,12 +5920,35 @@ static void draw_one_surface(int idx) {
     int ty = c->y - bar - pad + 7;
     int tx = draw_text(c->x, ty, "画布 任务 ", 0x30414F);
     tx = draw_text(tx, ty, num, 0x30414F);
-    tx = draw_text(tx, ty, "  ", 0x30414F);
-    tx = draw_text(tx, ty, sz, 0x30414F);
-    tx = draw_text(tx, ty, "x", 0x30414F);
-    tx = draw_text(tx, ty, sz2, 0x30414F);
-    if (c->rows < c->h) {
-        draw_text(tx, ty, "  (只贴了上边)", 0x7A8896);
+    if (w + pad * 2 >= 250) {
+        tx = draw_text(tx, ty, "  ", 0x30414F);
+        tx = draw_text(tx, ty, sz, 0x30414F);
+        tx = draw_text(tx, ty, "x", 0x30414F);
+        tx = draw_text(tx, ty, sz2, 0x30414F);
+        if (c->rows > 0 && c->rows < c->h) {
+            char rn[16];
+            char hn[16];
+            utoa10((unsigned)c->rows, rn);
+            utoa10((unsigned)c->h, hn);
+            tx = draw_text(tx, ty, "  (只贴 ", 0x7A8896);
+            tx = draw_text(tx, ty, rn, 0x7A8896);
+            tx = draw_text(tx, ty, "/", 0x7A8896);
+            tx = draw_text(tx, ty, hn, 0x7A8896);
+            draw_text(tx, ty, "行)", 0x7A8896);
+        }
+    }
+    /* 标题条右端一个 × ：点它就把这块画布关掉（先杀任务，杀不掉也只隐藏） */
+    {
+        int bw = 20;
+        int bx = c->x + c->w + pad - bw - 4;
+        int byy = c->y - bar - pad + 5;
+        if (bx > tx + 6) {
+            round_fill(bx, byy, bw, bw, 6, 0xE8B4B4);
+            for (int k = 0; k < 9; k++) {
+                fill_rect(bx + 6 + k, byy + 6 + k, 2, 2, 0xFFFFFF);
+                fill_rect(bx + 13 - k, byy + 6 + k, 2, 2, 0xFFFFFF);
+            }
+        }
     }
     /* 画布本体：程序画的像素原样贴，不跟桌面主题混 */
     if (c->rows > 0) {
@@ -5952,9 +6000,12 @@ static void draw_surfaces(void) {
             int rows = (int)(r & 0xFFFF);
             int gw = (int)((r >> 16) & 0xFFFF);
             int gh = (int)((r >> 32) & 0xFFFF);
-            if (rows > 0 && gw == g_sv[i].w) {
+            if (rows > 0) {
                 g_sv[i].rows = rows;
-                if (gh != g_sv[i].h) {
+                if (gw > 0 && gw != g_sv[i].w) {
+                    g_sv[i].w = gw; /* 内核说的宽才是真宽，行宽按它算 */
+                }
+                if (gh > 0 && gh != g_sv[i].h) {
                     g_sv[i].h = gh;
                 }
             }
@@ -5964,6 +6015,42 @@ static void draw_surfaces(void) {
         draw_one_surface(i);
     }
     g_sv_n = used;
+}
+
+/* 点 ×：把这张卡片关掉 —— 先 sys_kill 对应任务，杀不动（权限/已退出）就只在本端隐藏 */
+static void sv_close_card(int idx) {
+    struct svcard *c = &g_sv[idx];
+    int tid = c->tid;
+    if (tid >= 0) {
+        (void)sys_kill(tid, 9);
+    }
+    for (int i = 0; i < SV_POSN; i++) {
+        if (g_svpos[i][0] == tid + 1) {
+            g_svpos[i][0] = 0;
+        }
+    }
+    c->tid = -1;
+    c->rows = 0;
+    if (g_svdrag == idx) {
+        g_svdrag = -1;
+    }
+    g_sv_tick = 0;
+    pd_rect(c->x - 24, c->y - 48, c->x + c->w + 24, c->y + c->h + 24);
+}
+
+static int sv_hit_close(int x, int y) {
+    for (int i = 0; i < g_sv_n; i++) {
+        struct svcard *c = &g_sv[i];
+        if (c->tid < 0) {
+            continue;
+        }
+        /* 按钮本身 20x20，命中区放到标题条右端一小块 —— 鼠标在 QEMU 里差几像素也点得中 */
+        if (x >= c->x + c->w - 40 && x <= c->x + c->w + 24 &&
+            y >= c->y - 44 && y <= c->y + 4) {
+            return i;
+        }
+    }
+    return -1;
 }
 
 /* 鼠标按下：点在某张卡片的标题条上就开始拖 */
@@ -6160,8 +6247,13 @@ static void handle_click(int x, int y) {
         }
         g_cal = 0;
     }
-    /* 画布卡片：按住标题条就开始拖（浮层在窗口之上，先判它） */
+    /* 画布卡片：× 关掉，标题条开始拖（浮层在窗口之上，先判它） */
     {
+        int ci = sv_hit_close(x, y);
+        if (ci >= 0) {
+            sv_close_card(ci);
+            return;
+        }
         int hi = sv_hit_title(x, y);
         if (hi >= 0) {
             g_svdrag = hi;
