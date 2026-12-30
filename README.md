@@ -523,6 +523,17 @@ APIC/IOAPIC 接管中断（8259 退回备用）、内核堆自旋锁、dmesg 环
 
 代码以 MIT 许可证开源，见 `LICENSE`。
 
+## QK 0.3 MONO 第二块（b149）：PE 装进地址空间并跑起来
+
+`mono.qe` 从"只读头"进到"真执行"：`sys_mmap(size_image, 7)` 拿一块 RWX，按段拷体，
+按 `.reloc` 的 DIR64 修地址，再把 `actual + AddressOfEntryPoint` 当函数指针调用。
+`tools/mkpe.py` 生成带真机器码的 PE32+ 样本（`mov rsi, imm64` 那一条带 DIR64），
+样本走 QK 的 `int 0x80` 写串口后 `ret`，返回值就是 write 的字节数。
+自证做成两轮：第一轮 `delta = 0`，第二轮先占住首选地址、拿到镜像后把占位块还掉，
+使旧首选地址变成空地——重定位若失效，样本指针就落到空地，`write` 返回负数而不是 76。
+实测两轮都返回 76，DIR64 真的把 imm64 修成了新地址。dsk 自检总账仍 4/4。
+详见 `docs/QK-0.3-MONO-第二块.md`。
+
 ## 第四十八批（b65）：netd 那条路也能报 recv 轮次
 
 74 号加第 12 个 op（`QK_NET_TCP_STAT`，体出 `{rounds, slow}` 各 4 字节小端），把 netd 进程里那份

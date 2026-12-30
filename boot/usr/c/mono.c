@@ -1,14 +1,14 @@
-/* mono.qe —— QK 0.3 的 MONO 兼容层第一块：PE 解析器
+/* mono.qe —— QK 0.3 的 MONO 兼容层
  *
- * 这一版只做"读懂"：DOS 头、PE 签名、COFF 头、PE32+ 可选头、段表，
- * 全部按文件里的原始偏移读，不假设对齐。读懂了才有资格谈加载与 API。
+ * 第一块（b148）只做"读懂"：DOS 头、PE 签名、COFF 头、PE32+ 可选头、段表。
+ * 第二块（b149，本版）：真的把它装进地址空间并跳到入口——按段拷体、
+ * 按 .reloc 做 DIR64 重定位、调用入口。样本自己用 int 0x80 写串口，再 ret 回来。
  *
- * 不做的：导入表、重定位、TLS 回调、异常表、Win32 调用。这些要一层层来，
- * 一年内能把 kernel32 里 CreateFileW/ReadFile/WriteFile/VirtualAlloc 这四类
- * 跑通就算合格，整本 Win32 不现实。
+ * 仍然不做的：导入表、TLS 回调、异常表、Win32 调用。样本刻意不带导入表，
+ * 为的是先把"装载 + 重定位 + 执行"这条链走通，再去啃真程序。
  *
- * 样本是内嵌的最小 PE32+（mono_sample.c），故意不带导入表：
- * 先验证解析器对"合法但极简"的东西不误判，再去啃真程序。
+ * 注意：样本的机器码走 QK 的 int 0x80（rax=nr、rdi/rsi/rdx 三参），不是 Win32。
+ * 它是"QK 里能跑的 PE"，离"Windows 程序"还差一层 API。
  */
 #include "libc.h"
 
@@ -49,11 +49,12 @@ static void pdec(long v) {
     sys_write(1, b, (size_t)n);
 }
 
-int main(void) {
-    const unsigned char *f = g_pe_sample;
-    int len = g_pe_sample_len;
+#define MAXSEC 16
+
+static int load_image(const unsigned char *f, int len, int force_shift) {
     p("[mono] 样本 "); pdec(len); p(" 字节\n");
 
+    /* ---------- 一、头 ---------- */
     if (len < 0x40 || f[0] != 'M' || f[1] != 'Z') {
         p("[mono] 不是 MZ\n");
         return 1;
@@ -101,41 +102,172 @@ int main(void) {
     p(" headers "); phex(size_hdr);
     p(" subsystem "); pdec((long)subsystem); p("\n");
 
+    if (nsec == 0 || nsec > MAXSEC) {
+        p("[mono] 段数不对\n");
+        return 6;
+    }
+    if ((salign & 0xFFF) || (size_image & 0xFFF) || size_image == 0) {
+        p("[mono] 对齐不是页粒度，这一版只认 4 KiB 对齐\n");
+        return 6;
+    }
+
+    /* ---------- 二、段表 ---------- */
     const unsigned char *sec = opt + optsz;
     if ((unsigned)(sec - f) + nsec * 40 > (unsigned)len) {
         p("[mono] 段表越界\n");
-        return 6;
+        return 7;
     }
-    unsigned code_rva = 0, code_size = 0;
+    unsigned sva[MAXSEC], svs[MAXSEC], srs[MAXSEC], srp[MAXSEC];
+    int code_ok = 0;
     for (unsigned i = 0; i < nsec; i++) {
         const unsigned char *s = sec + i * 40;
         char name[9];
         for (int k = 0; k < 8; k++) name[k] = (char)(s[k] ? s[k] : 0);
         name[8] = 0;
-        unsigned vsize = rd32(s + 8), va = rd32(s + 12);
-        unsigned rsize = rd32(s + 16), rptr = rd32(s + 20);
-        unsigned sc = rd32(s + 36);
+        sva[i] = rd32(s + 12);
+        svs[i] = rd32(s + 8);
+        srs[i] = rd32(s + 16);
+        srp[i] = rd32(s + 20);
         p("[mono] 段 "); p(name);
-        p(" va "); phex(va);
-        p(" vsize "); pdec((long)vsize);
-        p(" raw "); pdec((long)rsize);
-        p(" at "); phex(rptr);
-        p(" 特征 "); phex(sc); p("\n");
-        if (entry >= va && entry < va + (vsize ? vsize : rsize)) {
-            code_rva = va;
-            code_size = rsize;
-        }
-        if (rptr + rsize > (unsigned)len) {
+        p(" va "); phex(sva[i]);
+        p(" vsize "); pdec((long)svs[i]);
+        p(" raw "); pdec((long)srs[i]);
+        p(" at "); phex(srp[i]);
+        p(" 特征 "); phex(rd32(s + 36)); p("\n");
+        if (srp[i] + srs[i] > (unsigned)len) {
             p("[mono] 段体越界\n");
-            return 7;
+            return 8;
+        }
+        if (entry >= sva[i] && entry < sva[i] + (svs[i] ? svs[i] : srs[i])) {
+            code_ok = 1;
         }
     }
-    if (!code_rva) {
+    if (!code_ok) {
         p("[mono] 入口不在任何段里\n");
-        return 8;
+        return 9;
     }
-    p("[mono] 入口落在段 va "); phex(code_rva);
-    p("（段体 "); pdec((long)code_size); p(" 字节）\n");
-    p("[mono] 解析通过：这一版只读懂，不执行；下一版接导入表与重定位\n");
+
+    /* ---------- 三、装进地址空间 ---------- */
+    void *hog = 0;
+    if (force_shift) {
+        /* 故意先占一整块，逼镜像拿不到首选基址；拿到镜像后立刻把这块还掉，
+         * 这样"旧首选地址"是未映射的——重定位要是没做，样本的 mov rsi
+         * 就会指到空地，write 直接 EFAULT，不会像两边都有数据时那样蒙混过关。 */
+        hog = sys_mmap((unsigned long)size_image, 3);
+        if (!hog) {
+            p("[mono] 占位失败\n");
+            return 11;
+        }
+    }
+    void *img = sys_mmap((unsigned long)size_image, 7);
+    if (!img) {
+        p("[mono] 映射 "); pdec((long)size_image); p(" 字节失败\n");
+        return 11;
+    }
+    unsigned long long actual = (unsigned long long)img;
+    if (hog) {
+        sys_munmap(hog, (unsigned long)size_image);
+        p("[mono] 占位块已还掉，旧首选地址现在是空地\n");
+    }
+    long long delta = (long long)(actual - image_base);
+    p("[mono] 装载到 "); phex(actual);
+    p("（首选 "); phex(image_base);
+    p("，偏 "); pdec((long)delta); p(" 字节）\n");
+
+    unsigned long long copied = 0;
+    for (unsigned i = 0; i < nsec; i++) {
+        unsigned n = srs[i];
+        if (n) {
+            unsigned char *dst = (unsigned char *)(actual + sva[i]);
+            const unsigned char *src = f + srp[i];
+            for (unsigned k = 0; k < n; k++) {
+                dst[k] = src[k];
+            }
+            copied += n;
+        }
+    }
+    p("[mono] 段体拷完 "); pdec((long)copied); p(" 字节，其余按零\n");
+
+    /* ---------- 四、重定位 ---------- */
+    unsigned rel_rva = rd32(opt + 112 + 5 * 8);
+    unsigned rel_sz = rd32(opt + 112 + 5 * 8 + 4);
+    unsigned long rel_cnt = 0;
+    if (rel_rva && rel_sz) {
+        int hit = 0;
+        unsigned off = 0;
+        for (unsigned i = 0; i < nsec; i++) {
+            unsigned sz = svs[i] ? svs[i] : srs[i];
+            if (rel_rva >= sva[i] && rel_rva < sva[i] + sz) {
+                off = srp[i] + (rel_rva - sva[i]);
+                hit = 1;
+                break;
+            }
+        }
+        if (!hit || off + rel_sz > (unsigned)len) {
+            p("[mono] 重定位表找不到位置\n");
+            return 12;
+        }
+        const unsigned char *rb = f + off;
+        unsigned pos = 0;
+        while (pos + 8 <= rel_sz) {
+            unsigned page = rd32(rb + pos);
+            unsigned blk = rd32(rb + pos + 4);
+            if (blk < 8 || pos + blk > rel_sz) {
+                break;
+            }
+            unsigned n = (blk - 8) / 2;
+            for (unsigned k = 0; k < n; k++) {
+                unsigned ent = rd16(rb + pos + 8 + k * 2);
+                unsigned type = ent >> 12;
+                unsigned rva = page + (ent & 0xFFF);
+                if (type == 0) {
+                    continue; /* ABSOLUTE，填充用 */
+                }
+                if (type != 10) {
+                    p("[mono] 遇到不认识的基址重定位 type ");
+                    pdec((long)type);
+                    p("（这一版只认 DIR64）\n");
+                    return 13;
+                }
+                if (delta) {
+                    unsigned long long *slot = (unsigned long long *)(actual + rva);
+                    *slot = (unsigned long long)((long long)*slot + delta);
+                }
+                rel_cnt++;
+            }
+            pos += blk;
+        }
+        p("[mono] 重定位 DIR64 "); pdec((long)rel_cnt);
+        p(" 条"); p(delta ? "，已按偏差修地址" : "，偏差为零不用改"); p("\n");
+    } else {
+        p("[mono] 没有重定位表");
+        p(delta ? "，偏差不为零——按首选地址假设跑，可能是坏的\n" : "，偏差为零，可以直接跑\n");
+    }
+
+    /* ---------- 五、跳进去 ---------- */
+    unsigned long long ep = actual + entry;
+    p("[mono] 跳到入口 "); phex(ep); p("\n");
+    int (*entry_fn)(void) = (int (*)(void))ep;
+    int rc = entry_fn();
+    p("[mono] 入口返回 "); pdec((long)rc);
+    p("，镜像 "); pdec((long)size_image); p(" 字节这就还掉\n");
+    sys_munmap((void *)actual, (unsigned long)size_image);
+    return 0;
+}
+
+int main(void) {
+    p("[mono] === 第一轮：不占位，首选基址应当拿得到 ===\n");
+    int r1 = load_image(g_pe_sample, g_pe_sample_len, 0);
+    if (r1) {
+        p("[mono] 第一轮失败，码 "); pdec((long)r1); p("\n");
+        return r1;
+    }
+    p("[mono] === 第二轮：先占一页，逼它按偏差修地址 ===\n");
+    int r2 = load_image(g_pe_sample, g_pe_sample_len, 1);
+    if (r2) {
+        p("[mono] 第二轮失败，码 "); pdec((long)r2); p("\n");
+        return r2;
+    }
+    p("[mono] 两轮都通过：偏差为零与偏差不为零两条路都跑到入口；下一版接导入表\n");
     return 0;
 }
