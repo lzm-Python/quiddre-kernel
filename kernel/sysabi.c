@@ -96,6 +96,15 @@ static const char *const g_abi[ABI_MAX] = {
     /* 78 */ "uva_stats",
     /* 79 */ "mm_info",
     /* 80 */ "exec",
+    /* 81 */ "ldev_claim",
+    /* 82 */ "kbd_feed",
+    /* 83 */ "ldev_stats",
+    /* 84 */ "mouse_feed",
+    /* 85 */ "kbd_inject",
+    /* 86 */ "mouse_inject",
+    /* 87 */ "surface_grab",
+    /* 88 */ "surface_list",
+    /* 89 */ "map_at",
 };
 
 int abi_count(void) { return ABI_MAX; }

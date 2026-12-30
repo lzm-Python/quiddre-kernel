@@ -673,5 +673,9 @@ void panic_regs(const char *why, struct regs *r) __attribute__((noreturn));
 #define USER_MMAP_END       0x8000000ull
 #define USER_HEAP_BASE      0x3000000ull
 #define USER_HEAP_END       0x3100000ull /* b17：堆放到 1 MiB，缺页按需补 */
+/* b150：高地址段。PE 的首选基址（0x140000000 这类）落在这一带，
+ * 只能靠 map_at 按地址精确落位，不从低区 mmap 分配器里抢。 */
+#define USER_HI_BAND_BASE   0x100000000ull
+#define USER_VA_LIMIT       0x8000000000ull /* 512 GiB：再往上是内核半边（PML4[256] 起） */
 
 #endif

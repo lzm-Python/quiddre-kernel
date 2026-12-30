@@ -150,16 +150,26 @@ static int load_image(const unsigned char *f, int len, int force_shift) {
     /* ---------- 三、装进地址空间 ---------- */
     void *hog = 0;
     if (force_shift) {
-        /* 故意先占一整块，逼镜像拿不到首选基址；拿到镜像后立刻把这块还掉，
-         * 这样"旧首选地址"是未映射的——重定位要是没做，样本的 mov rsi
-         * 就会指到空地，write 直接 EFAULT，不会像两边都有数据时那样蒙混过关。 */
-        hog = sys_mmap((unsigned long)size_image, 3);
-        if (!hog) {
-            p("[mono] 占位失败\n");
+        /* 故意先用 map_at 把首选基址占住，逼加载器退回匿名映射；拿到镜像后
+         * 立刻把这块还掉，这样"旧首选地址"是未映射的——重定位要是没做，
+         * 样本的 mov rsi 就指到空地，不会像两边都有数据时那样蒙混过关。 */
+        long h = sys_map_at((void *)image_base, (unsigned long)size_image, 3);
+        if (h != (long)image_base) {
+            p("[mono] 占位失败，码 "); pdec(h); p("\n");
             return 11;
         }
+        hog = (void *)image_base;
     }
-    void *img = sys_mmap((unsigned long)size_image, 7);
+    void *img = 0;
+    long at = sys_map_at((void *)image_base, (unsigned long)size_image, 7);
+    if (at == (long)image_base) {
+        img = (void *)image_base;
+        p("[mono] 按首选基址落位\n");
+    } else {
+        p("[mono] 首选基址落不上（map_at 回 "); pdec(at);
+        p("），退回匿名映射，交给重定位\n");
+        img = sys_mmap((unsigned long)size_image, 7);
+    }
     if (!img) {
         p("[mono] 映射 "); pdec((long)size_image); p(" 字节失败\n");
         return 11;

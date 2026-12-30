@@ -141,6 +141,10 @@ void *sys_mmap(unsigned long len, int prot) {
     return r < 0 ? 0 : (void *)r;
 }
 long sys_munmap(void *addr, unsigned long len) { return sc6(37, (long)addr, (long)len, 0); }
+/* b150：按指定地址映射。成功返回起始地址，失败返回负数（-17 表示那块已经有人了） */
+long sys_map_at(void *uva, unsigned long len, int prot) {
+    return sc6(89, (long)uva, (long)len, (long)prot);
+}
 
 int sys_getuid(void) { return (int)sc6(38, 0, 0, 0); }
 int sys_setuid(int uid) { return (int)sc6(39, (long)uid, 0, 0); }

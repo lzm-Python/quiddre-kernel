@@ -89,6 +89,9 @@ static int kind_of(uint64_t va, uint32_t prot) {
     if (va >= USER_MMAP_BASE && va < USER_MMAP_END) {
         return MMK_MMAP;
     }
+    if (va >= USER_HI_BAND_BASE && va < USER_VA_LIMIT) {
+        return MMK_MMAP; /* b150：高地址段，PE 首选基址落在这 */
+    }
     if (va >= USER_ELF_STACK_TOP - MM_STACK_MAX && va < USER_ELF_STACK_TOP) {
         return MMK_STACK;
     }

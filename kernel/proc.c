@@ -989,10 +989,11 @@ void syscall_dispatch(struct regs *r) {
         r->rax = at_va;
         return;
     }
-    case 37: { /* munmap(addr, len)：归还匿名页 */
+    case 37: { /* munmap(addr, len)：归还页。b150 起不再限定匿名映射区，
+                 高地址段（map_at 落位的地方）也要能还，否则 PE 镜像卸不掉 */
         uint64_t va = r->rdi & ~0xFFFull;
         uint64_t len = (r->rsi + 0xFFF) & ~0xFFFull;
-        if (va < USER_MMAP_BASE || va + len > USER_MMAP_END) {
+        if (len == 0 || va + len < va || va < 0x1000ull || va + len > USER_VA_LIMIT) {
             r->rax = (uint64_t)-22;
             return;
         }
@@ -1618,27 +1619,107 @@ void syscall_dispatch(struct regs *r) {
         r->rax = 0;
         return;
     }
-    case 87: { /* surface_grab(uva, cap, info_uva)：桌面把一块画布的像素抄出来
+    case 87: { /* surface_grab(tid, uva, cap)：桌面把一块画布的像素抄出来
                  QK 0.3 屏幕归 ring3 的 dsk.qe，内核不再合成；dsk 要显示 .qe 的画布
                  只能走这里。权限只给屏幕属主（dsk）和 admin，别人拿 -13。
-                 info 是四个 int：{tid, w, h, 抄到的行数}。返回抄到的行数。 */
+                 tid < 0 表示第一块活着的画布。
+                 返回 (h<<32)|(w<<16)|行数；0 表示没有画布，负数表示错。 */
         int me = (int)sched_current();
         if (screen_owner() != me && !cap_admin_allowed(me)) {
             r->rax = (uint64_t)(int64_t)-13;
             return;
         }
-        int cap = (int)r->rsi;
+        int want = (int)(int64_t)r->rdi;
+        int cap = (int)r->rdx;
         if (cap <= 0 || cap > (4 << 20)) {
             r->rax = (uint64_t)(int64_t)-9;
             return;
         }
         int info[4];
-        int n = surface_grab(me, r->rdi, cap, info);
-        if (user_mem_out(r->rdx, info, (uint32_t)sizeof(info)) != 0) {
+        int n = surface_grab(me, want, r->rsi, cap, info);
+        if (n < 0) {
+            r->rax = (uint64_t)(int64_t)n;
+            return;
+        }
+        uint64_t packed = ((uint64_t)(info[2] & 0xFFFF) << 32) | ((uint64_t)(info[1] & 0xFFFF) << 16) |
+                          (uint64_t)(n & 0xFFFF);
+        r->rax = packed;
+        return;
+    }
+    case 88: { /* surface_list(uva, max)：一行一个 "tid w h"，给桌面列画布 */
+        int me = (int)sched_current();
+        if (screen_owner() != me && !cap_admin_allowed(me)) {
+            r->rax = (uint64_t)(int64_t)-13;
+            return;
+        }
+        int max = (int)r->rsi;
+        if (max <= 0 || max > 512) {
+            r->rax = (uint64_t)(int64_t)-9;
+            return;
+        }
+        char tmp[512];
+        int n = surface_list(me, tmp, max);
+        if (n < 0) {
+            r->rax = (uint64_t)(int64_t)n;
+            return;
+        }
+        if (n > 0 && user_mem_out(r->rdi, tmp, (uint32_t)n) != 0) {
             r->rax = (uint64_t)(int64_t)-12;
             return;
         }
-        r->rax = (uint64_t)(int64_t)n;
+        r->rax = (uint64_t)n;
+        return;
+    }
+    case 89: { /* map_at(uva, len, prot)：按指定地址映射。
+                 b150：PE 的首选基址是 0x140000000 这种，低区 mmap 分配器
+                 只有 64 MiB，装不下也不该让加载器去猜。只放行两条带：
+                 匿名映射区与高地址段；代码/栈/堆/网络环一律不许落。 */
+        uint64_t va = r->rdi & ~0xFFFull;
+        uint64_t len = (r->rsi + 0xFFF) & ~0xFFFull;
+        uint64_t prot = r->rdx;
+        if (len == 0 || va + len < va || va + len > USER_VA_LIMIT) {
+            r->rax = (uint64_t)(int64_t)-22;
+            return;
+        }
+        int in_lo = (va >= USER_MMAP_BASE && va + len <= USER_MMAP_END);
+        int in_hi = (va >= USER_HI_BAND_BASE && va + len <= USER_VA_LIMIT);
+        if (!in_lo && !in_hi) {
+            r->rax = (uint64_t)(int64_t)-22;
+            return;
+        }
+        uint64_t pml4 = sched_cr3(sched_current());
+        if (!pml4) {
+            r->rax = (uint64_t)(int64_t)-11;
+            return;
+        }
+        uint64_t pages = len >> 12;
+        for (uint64_t i = 0; i < pages; i++) {
+            if (vmm_user_phys_at(pml4, va + (i << 12)) != 0) {
+                r->rax = (uint64_t)(int64_t)-17; /* 这块已经有人了 */
+                return;
+            }
+        }
+        uint64_t flags = VMM_UP_NX;
+        if (prot & 2) {
+            flags |= VMM_UP_RW;
+        }
+        if (prot & 4) {
+            flags &= ~(uint64_t)VMM_UP_NX;
+            flags |= VMM_UP_X;
+        }
+        for (uint64_t i = 0; i < pages; i++) {
+            uint64_t phys = pmm_alloc_page();
+            if (!phys) {
+                r->rax = (uint64_t)(int64_t)-12;
+                return;
+            }
+            uint8_t *z = (uint8_t *)(phys + hhdm_offset());
+            for (int j = 0; j < 4096; j++) {
+                z[j] = 0;
+            }
+            vmm_map_user_flags(pml4, va + (i << 12), phys, flags);
+        }
+        r->rax = va;
         return;
     }
     case 67: { /* dev_enum(uva,max)：一行一个 PCI 设备，给 ring3 驱动的枚举用 */

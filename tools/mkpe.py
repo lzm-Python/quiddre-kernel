@@ -5,13 +5,13 @@
 重定位。机器码走的是 QK 的 int 0x80（rax=nr, rdi/rsi/rdx 三参），因为它要被
 QK 直接跳进去执行，不是被 Windows 加载。
 
-image_base 挑 0x4000000（正好是 QK 的匿名映射区起点），这样多数情况下
-mmap 拿到的就是首选地址；拿不到时加载器会按 .reloc 把 imm64 修一遍，
-样本自己也就能证明重定位是有效的。
+image_base 挑 0x140000000——真 Windows exe 的惯用首选基址，也是 QK 低区
+匿名映射区（64 MiB）装不下的那一档。加载器要先用 map_at 按地址落位；
+落不上才退回 mmap 并靠 .reloc 把 imm64 修一遍。
 """
 import struct
 
-IMAGE_BASE = 0x4000000
+IMAGE_BASE = 0x140000000
 SECTION_ALIGN = 0x1000
 FILE_ALIGN = 0x200
 
