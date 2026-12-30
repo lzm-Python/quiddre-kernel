@@ -5764,7 +5764,8 @@ struct svcard {
     int x, y;    /* 画布像素左上角 */
 };
 
-static unsigned g_sv_px[SV_MAX][SV_BUF]; /* 3 × 2 MiB */
+static unsigned *g_sv_px[SV_MAX]; /* 每块 2 MiB，用 mmap 现要：放 BSS 里 6 MiB 太占进程映像 */
+static int sv_px_fail;
 static struct svcard g_sv[SV_MAX];
 static int g_sv_n;
 static int g_sv_tick;
@@ -5772,6 +5773,21 @@ static int g_svdrag = -1;
 static int g_svdrag_dx, g_svdrag_dy;
 static int g_svpos[SV_POSN][3]; /* tid, x, y —— 摆过的位置记着，别每帧重排 */
 static char g_svlist[256];
+
+static unsigned *sv_buf(int i) {
+    if (i < 0 || i >= SV_MAX) {
+        return 0;
+    }
+    if (!g_sv_px[i] && !sv_px_fail) {
+        void *p = sys_mmap((unsigned long)(SV_BUF * 4), 3);
+        if (!p || (long)p < 0) {
+            sv_px_fail = 1;
+            return 0;
+        }
+        g_sv_px[i] = (unsigned *)p;
+    }
+    return g_sv_px[i];
+}
 
 static void blit_surface_px(const unsigned *px, int w, int h, int dx, int dy) {
     for (int j = 0; j < h; j++) {
@@ -5951,8 +5967,9 @@ static void draw_one_surface(int idx) {
         }
     }
     /* 画布本体：程序画的像素原样贴，不跟桌面主题混 */
-    if (c->rows > 0) {
-        blit_surface_px(g_sv_px[idx], c->w, c->rows, c->x, c->y);
+    unsigned *buf = sv_buf(idx);
+    if (c->rows > 0 && buf) {
+        blit_surface_px(buf, c->w, c->rows, c->x, c->y);
     }
 }
 
@@ -5996,7 +6013,11 @@ static void draw_surfaces(void) {
      * 位置先算，抓完再画，拖动的卡片当帧就能到位 */
     if (g_svdrag >= 0 || (g_sv_tick++ & 1) == 0) {
         for (int i = 0; i < used; i++) {
-            unsigned long long r = (unsigned long long)sys_surface_grab(g_sv[i].tid, g_sv_px[i], (int)sizeof(g_sv_px[i]));
+            unsigned *buf = sv_buf(i);
+            if (!buf) {
+                continue;
+            }
+            unsigned long long r = (unsigned long long)sys_surface_grab(g_sv[i].tid, buf, (int)(SV_BUF * 4u));
             int rows = (int)(r & 0xFFFF);
             int gw = (int)((r >> 16) & 0xFFFF);
             int gh = (int)((r >> 32) & 0xFFFF);
