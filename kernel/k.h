@@ -446,6 +446,7 @@ int vmm_user_pte(uint64_t pml4_phys, uint64_t uva, uint64_t *out);
 int abi_dump(char *b, int max);
 void abi_boot_report(void);
 int abi_count(void);
+int abi_find(const char *name, int len);
 
 /* 中断线的屏蔽/放开：驱动在 ring3 ack 之后才放开，电平触发不打成一团 */
 void irq_mask(int irq);

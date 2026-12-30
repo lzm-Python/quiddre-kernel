@@ -146,6 +146,8 @@ long sys_munmap(void *addr, unsigned long len) { return sc6(37, (long)addr, (lon
 long sys_map_at(void *uva, unsigned long len, int prot) {
     return sc6(89, (long)uva, (long)len, (long)prot);
 }
+/* b152：按名字反查 syscall 号。命中返回号，没有返回 -2 */
+long sys_abi_find(const char *name, int len) { return sc6(90, (long)name, (long)len, 0); }
 
 int sys_getuid(void) { return (int)sc6(38, 0, 0, 0); }
 int sys_setuid(int uid) { return (int)sc6(39, (long)uid, 0, 0); }

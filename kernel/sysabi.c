@@ -17,7 +17,7 @@ struct abi_ent {
 static const char *const g_abi[ABI_MAX] = {
     /* 0 */ "read",
     /* 1 */ "write",
-    /* 2 */ "",
+    /* 2 */ "exit",
     /* 3 */ "open",
     /* 4 */ "close",
     /* 5 */ "unlink",
@@ -28,11 +28,11 @@ static const char *const g_abi[ABI_MAX] = {
     /* 10 */ "recvfd",
     /* 11 */ "svc_register",
     /* 12 */ "svc_connect",
-    /* 13 */ "",
-    /* 14 */ "",
-    /* 15 */ "",
-    /* 16 */ "",
-    /* 17 */ "",
+    /* 13 */ "set_nonblock",
+    /* 14 */ "sleep",
+    /* 15 */ "surface",
+    /* 16 */ "screen_map",
+    /* 17 */ "screen_release",
     /* 18 */ "",
     /* 19 */ "",
     /* 20 */ "",
@@ -105,9 +105,32 @@ static const char *const g_abi[ABI_MAX] = {
     /* 87 */ "surface_grab",
     /* 88 */ "surface_list",
     /* 89 */ "map_at",
+    /* 90 */ "abi_find",
 };
 
 int abi_count(void) { return ABI_MAX; }
+
+/* 按名字反查编号。命中返回号；没这个名字返回 -2；名字本身不合法返回 -1。
+ * len 是名字长度（不含结尾 0），name 已经在内核缓冲区里，不是用户指针。 */
+int abi_find(const char *name, int len) {
+    if (!name || len <= 0 || len > 38) {
+        return -1;
+    }
+    for (int i = 0; i < ABI_MAX; i++) {
+        const char *n = g_abi[i];
+        if (!n || !n[0]) {
+            continue;
+        }
+        int k = 0;
+        while (k < len && n[k] && n[k] == name[k]) {
+            k++;
+        }
+        if (k == len && n[k] == 0) {
+            return i;
+        }
+    }
+    return -2;
+}
 
 /* 一行一个： "nr name"；空号写成 "nr -" */
 int abi_dump(char *b, int max) {

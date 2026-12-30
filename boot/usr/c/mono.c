@@ -2,9 +2,11 @@
  *
  * 第一块（b148）：读懂 DOS 头、PE 签名、COFF 头、PE32+ 可选头、段表。
  * 第二块（b149）：按段拷体、按 .reloc 做 DIR64 重定位、跳到入口执行。
- * 第三块（b151，本版）：导入表。读数据目录第 1 项，把 IAT 槽填成 QK 自己的桩
- *   函数——样本不再自己 int 0x80，而是像真 Windows 程序那样 call [IAT] 调
- *   KERNEL32.dll 的 WriteFile。
+ * 第三块（b151）：导入表。读数据目录第 1 项，把 IAT 槽填成 QK 自己的桩
+ *   函数——样本像真 Windows 程序那样 call [IAT] 调 KERNEL32.dll 的 WriteFile。
+ * 第四块（b152，本版）：符号解析走内核。桩里的 syscall 号不再写死，装载时用
+ *   90 号 abi_find 拿内核冻结表反查；QK32 那张 Win32 名 -> (QK 名, 桩, 号槽)
+ *   的表是一处一行，加函数不用碰装载逻辑。
  *
  * 桩函数只有两个：WriteFile、ExitProcess。别的符号一律拒绝（宁可不跑，也不乱跳）。
  * 桩走"裸函数 + Windows 调用约定寄存器"：PE 传参在 rcx/rdx/r8，桩把 rdx/r8
@@ -56,24 +58,54 @@ static void pdec(long v) {
 /* ---------- Win32 桩 ----------
  * PE 那边按 Windows x64 约定传参：rcx/rdx/r8/r9。桩是裸函数，第一件事就是把
  * 寄存器搬成 QK 的写法（rax=号，rdi/rsi/rdx），再 int 0x80。中间不碰栈，
- * 所以不会和 PE 的栈帧打架。 */
+ * 所以不会和 PE 的栈帧打架。
+ *
+ * b152 起，桩里的 syscall 号不再写死：从 g_*_nr 里读，那个值在装载时向内核的
+ * 冻结表（abi_find）问出来。号要是被挪了，解析那一步就失败，不会静悄悄调到
+ * 别的号上——b150 撞 88 号那次的教训。 */
+static volatile int g_write_nr __attribute__((used)) = -1;
+static volatile int g_exit_nr __attribute__((used)) = -1;
+
 __attribute__((naked)) static long pe_writefile(void) {
     /* WriteFile(h, buf, n, written, ov): rcx=h rdx=buf r8=n
      * QK: write(fd, buf, n) = rdi fd、rsi buf、rdx n
      * 忽略 h 与 written——QK 只有标准输出一个去处。 */
-    __asm__("mov %rdx, %rsi\n\t"
+    __asm__("mov g_write_nr(%rip), %eax\n\t"
+            "mov %rdx, %rsi\n\t"
             "mov %r8, %rdx\n\t"
             "mov $1, %edi\n\t"
-            "mov $1, %eax\n\t"
             "int $0x80\n\t"
             "ret");
 }
 __attribute__((naked)) static void pe_exitprocess(void) {
     /* ExitProcess(code): rcx=code。这一版固定按 0 退——QK 的 exit 只看 rdi。 */
-    __asm__("xor %edi, %edi\n\t"
-            "mov $2, %eax\n\t"
+    __asm__("mov g_exit_nr(%rip), %eax\n\t"
+            "xor %edi, %edi\n\t"
             "int $0x80\n\t"
             "ret");
+}
+
+/* ---------- QK32 名字层 ----------
+ * PE 导入表里的名字是 Win32 的，桩的形参布局也是 Win32 的；内核只认自己那套
+ * syscall 名。这张表就是两者的接缝：一行一个 Win32 名 -> (QK 名, 桩, 号槽)。
+ * 加一个新函数＝加一行，不用碰装载逻辑。 */
+struct qk32_sym {
+    const char *win;
+    const char *qk;
+    unsigned long long stub;
+    volatile int *slot;
+};
+
+static const struct qk32_sym g_qk32[] = {
+    {"WriteFile", "write", (unsigned long long)&pe_writefile, &g_write_nr},
+    {"ExitProcess", "exit", (unsigned long long)&pe_exitprocess, &g_exit_nr},
+};
+#define NQK32 ((int)(sizeof(g_qk32) / sizeof(g_qk32[0])))
+
+static int sl(const char *s) {
+    int n = 0;
+    while (s && s[n]) n++;
+    return n;
 }
 
 /* 不分大小写的等串 */
@@ -333,16 +365,42 @@ static int load_image(const unsigned char *f, int len, int force_shift) {
                 }
                 char *fn = (char *)(actual + (unsigned)(e & 0x7FFFFFFF) + 2);
                 unsigned long long stub = 0;
-                if (eqi(fn, "WriteFile")) stub = (unsigned long long)&pe_writefile;
-                else if (eqi(fn, "ExitProcess")) stub = (unsigned long long)&pe_exitprocess;
-                else {
+                volatile int *slot = 0;
+                const char *qkname = 0;
+                for (int t = 0; t < NQK32; t++) {
+                    if (eqi(fn, g_qk32[t].win)) {
+                        stub = g_qk32[t].stub;
+                        slot = g_qk32[t].slot;
+                        qkname = g_qk32[t].qk;
+                        break;
+                    }
+                }
+                if (!stub) {
                     p("\n[mono] 符号不认识："); p(fn);
-                    p("（目前只提供 WriteFile / ExitProcess）\n");
+                    p("（QK32 目前只有");
+                    for (int t = 0; t < NQK32; t++) {
+                        if (t) p("、");
+                        p(g_qk32[t].win);
+                    }
+                    p("）\n");
                     return 15;
                 }
+                /* 问内核：这个名字现在是几号。号对不上就整份拒，绝不"凑合填一个"。 */
+                long nr = sys_abi_find(qkname, sl(qkname));
+                if (nr < 0) {
+                    p("\n[mono] 内核不认 "); p(qkname);
+                    p("（abi_find 回 "); pdec(nr); p("）\n");
+                    return 15;
+                }
+                if (*slot >= 0 && *slot != (int)nr) {
+                    p("\n[mono] 同一个符号对出两个号："); p(qkname);
+                    p(" 先前 "); pdec(*slot); p("，这次 "); pdec(nr); p("\n");
+                    return 15;
+                }
+                *slot = (int)nr;
                 *(unsigned long long *)(actual + ft + k * 8) = stub;
                 if (k) p("、");
-                p(fn);
+                p(fn); p("="); p(qkname); p(" 号 "); pdec(nr);
                 imp_cnt++;
                 if (k >= 63) break;
             }
@@ -369,6 +427,16 @@ static int load_image(const unsigned char *f, int len, int force_shift) {
 static unsigned char g_mut[4096];
 
 int main(void) {
+    /* 先跟内核的冻结表对一次账：名字 -> 号。最后一个故意是没发过的名字，
+     * 内核应当回 -2，证明它不是"总能查到点什么"。 */
+    p("[mono] 内核冻结表点名：");
+    const char *probe[] = {"read", "write", "exit", "sleep", "map_at", "abi_find", "nosuch"};
+    for (int i = 0; i < (int)(sizeof(probe) / sizeof(probe[0])); i++) {
+        if (i) p("，");
+        p(probe[i]); p("="); pdec(sys_abi_find(probe[i], sl(probe[i])));
+    }
+    p("\n");
+
     p("[mono] === 第一轮：不占位，首选基址应当拿得到 ===\n");
     int r1 = load_image(g_pe_sample, g_pe_sample_len, 0);
     if (r1) {

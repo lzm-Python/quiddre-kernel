@@ -1722,6 +1722,23 @@ void syscall_dispatch(struct regs *r) {
         r->rax = va;
         return;
     }
+    case 90: { /* abi_find(name, len)：按名字反查 syscall 号。
+                 b152：MONO 的 QK32 层不再硬编号，符号解析走这张冻结表——
+                 号一旦挪了，这边立刻回 -2，而不是悄悄调到别的号上去。 */
+        char nm[40];
+        uint32_t len = (uint32_t)r->rsi;
+        if (len == 0 || len >= sizeof(nm)) {
+            r->rax = (uint64_t)(int64_t)-22;
+            return;
+        }
+        if (user_mem(r->rdi, nm, len) != 0) {
+            r->rax = (uint64_t)(int64_t)-14; /* EFAULT */
+            return;
+        }
+        nm[len] = 0;
+        r->rax = (uint64_t)(int64_t)abi_find(nm, (int)len);
+        return;
+    }
     case 67: { /* dev_enum(uva,max)：一行一个 PCI 设备，给 ring3 驱动的枚举用 */
         char *b = (char *)kmalloc(1400);
         if (!b) {

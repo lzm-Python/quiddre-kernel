@@ -523,6 +523,17 @@ APIC/IOAPIC 接管中断（8259 退回备用）、内核堆自旋锁、dmesg 环
 
 代码以 MIT 许可证开源，见 `LICENSE`。
 
+## QK 0.3 内核导出表（b152）：符号解析不再硬编号
+
+新增 90 号 `abi_find(name,len)`：按名字反查冻结表，命中返回号、没有返回 -2，
+内核缓冲区里比，名字从用户态拷进来。顺手把表里的洞补了——`2 exit`、
+`13 set_nonblock`、`14 sleep`、`15 surface`、`16 screen_map`、`17 screen_release`，
+开机自报从 78 个号变成 82 个（0..90）。`mono.c` 的 QK32 层改成一张
+`Win32 名 -> (QK 名, 桩, 号槽)` 的表，装载时向内核问号再填 IAT；桩从号槽
+读号（反汇编可见 `mov g_write_nr(%rip),%eax`），号对不上就整份拒。
+实测点名 `read=0 write=1 exit=2 sleep=14 map_at=89 abi_find=90 nosuch=-2`，
+导入链 `WriteFile=write 号 1`，三轮仍全过。详见 `docs/QK-0.3-内核导出表.md`。
+
 ## QK 0.3 导入表（b151）：PE 可以调 KERNEL32.dll 了
 
 样本不再自己 `int 0x80`，改成 `call qword ptr [rip + disp]` 走 IAT 调

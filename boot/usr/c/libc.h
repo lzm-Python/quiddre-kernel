@@ -83,6 +83,7 @@ long sys_brk(void *addr);
 long sys_klog(char *buf, int max);
 void *sys_mmap(unsigned long len, int prot);
 long sys_map_at(void *uva, unsigned long len, int prot);
+long sys_abi_find(const char *name, int len);
 long sys_munmap(void *addr, unsigned long len);
 int sys_getuid(void);
 int sys_setuid(int uid);
