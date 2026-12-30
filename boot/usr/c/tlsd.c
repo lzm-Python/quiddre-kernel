@@ -182,7 +182,7 @@ static int svc_serve(void) {
         {
             unsigned char dip[4] = {0, 0, 0, 0};
             unsigned long d0 = sys_uptime();
-            int dok = net_resolve("example.com", dip, 4000);
+            int dok = net_resolve("example.com", dip, 9000);   /* b151：netd 那边最长问三台 7.2 s，4 s 会先判死 */
             unsigned long dd = sys_uptime() - d0;
             if (dok) {
                 kprintf("[tlsd] 自证解析：example.com = %u.%u.%u.%u，%lu ms\n",
