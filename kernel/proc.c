@@ -1629,14 +1629,14 @@ void syscall_dispatch(struct regs *r) {
             r->rax = (uint64_t)(int64_t)-13;
             return;
         }
-        int want = (int)(int64_t)r->rdi;
+        (void)r->rdi;   /* 早期草案想让 ring3 指定 tid；现在 87 号只管「第一块活着的画布」 */
         int cap = (int)r->rdx;
         if (cap <= 0 || cap > (4 << 20)) {
             r->rax = (uint64_t)(int64_t)-9;
             return;
         }
         int info[4];
-        int n = surface_grab(me, want, r->rsi, cap, info);
+        int n = surface_grab(me, r->rsi, cap, info);
         if (n < 0) {
             r->rax = (uint64_t)(int64_t)n;
             return;
