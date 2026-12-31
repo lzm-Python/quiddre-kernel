@@ -88,9 +88,14 @@ $(UCDIR)/mono_sample.o: boot/usr/c/mono_sample.c
 	@mkdir -p $(UCDIR)
 	$(CC) $(UCFLAGS) -c -o $@ $<
 
-$(UCDIR)/mono.qe: $(UCDIR)/mono.o $(UCDIR)/mono_sample.o $(UC_OBJS) boot/usr/usr.ld
+# 真 PE 样本（tools/winpe/build.sh 生成）也编一个对象进 mono.qe
+$(UCDIR)/mono_win_pe.o: boot/usr/c/mono_win_pe.c
+	@mkdir -p $(UCDIR)
+	$(CC) $(UCFLAGS) -c -o $@ $<
+
+$(UCDIR)/mono.qe: $(UCDIR)/mono.o $(UCDIR)/mono_sample.o $(UCDIR)/mono_win_pe.o $(UC_OBJS) boot/usr/usr.ld
 	$(LD) -T boot/usr/usr.ld -nostdlib -static -z max-page-size=0x1000 -m elf_x86_64 \
-		-o $@ $(UC_OBJS) $(UCDIR)/mono.o $(UCDIR)/mono_sample.o
+		-o $@ $(UC_OBJS) $(UCDIR)/mono.o $(UCDIR)/mono_sample.o $(UCDIR)/mono_win_pe.o
 
 $(UCDIR)/netd.qe: $(UCDIR)/netd.o $(UCDIR)/qktcp.o $(UC_OBJS) boot/usr/usr.ld
 	$(LD) -T boot/usr/usr.ld -nostdlib -static -z max-page-size=0x1000 -m elf_x86_64 \

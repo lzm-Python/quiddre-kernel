@@ -10,12 +10,17 @@
  *      QK 的 SysV 口径（rdi/rsi/rdx/rcx），再 jmp 进 C 实现——
  *      这样 PE 里的 call [IAT] 就是真的在调函数，不是打补丁跳回去。
  *
- * 仍然不做的：TLS 回调、异常表（SEH）、user32/gdi32、DLL 依赖递归。
+ * b162 起桩表从 3 个扩到 9 个，并且拿"clang + lld-link 真编出来的 PE"做回归，
+ * 不再只跑手搓字节的样本。仍然不做的：TLS 回调、异常表（SEH）、
+ * user32/gdi32、DLL 依赖递归（只认 kernel32 一档）。
  */
 #include "libc.h"
 
 extern const unsigned char g_pe_sample[];
 extern const int g_pe_sample_len;
+/* 真 PE：tools/winpe/hello.c 用 clang+lld-link 编出来的，4 段、带 .reloc */
+extern const unsigned char g_win_pe[];
+extern const int g_win_pe_len;
 
 static unsigned rd16(const unsigned char *p) { return (unsigned)p[0] | ((unsigned)p[1] << 8); }
 static unsigned rd32(const unsigned char *p) {
@@ -87,13 +92,15 @@ long qk_k32_get_std_handle(long which) {
     return 1;
 }
 
-long qk_k32_write_file(long h, const void *buf, long n, long *written) {
+long qk_k32_write_file(long h, const void *buf, long n, unsigned *written) {
+    /* written 是 Win32 的 LPDWORD——4 字节。早先这里写成 long* 会顺手把上面
+     * 4 字节踩掉，正好落在 PE 的返回地址槽上，于是 wstr 一 ret 就跳到 0。 */
     if (n < 0) {
         n = 0;
     }
     long rc = sys_write((int)h, buf, (size_t)n);
     if (written) {
-        *written = rc < 0 ? 0 : rc;
+        *written = rc < 0 ? 0u : (unsigned)rc;
     }
     return rc < 0 ? 0 : 1;
 }
@@ -103,30 +110,201 @@ long qk_k32_exit_process(long code) {
     return 0;
 }
 
+/* 兼容层全局：模块基址（GetModuleHandleA 唯一可信来源）、最近错误码 */
+static unsigned long long g_image_base;
+static unsigned long g_last_error;
+
+/* 极简堆：只增不还。PE 里的 HeapAlloc 拿走的就是 compat 层自己这块静态区，
+ * 不碰内核、不碰别的进程——先让"能分配、不重叠"成立，回收以后再说。 */
+#define MONO_HEAP_MAX (256 * 1024)
+static unsigned char g_heap[MONO_HEAP_MAX];
+static unsigned g_heap_used;
+static int g_heap_bad;
+
+long qk_k32_get_process_heap(long unused) {
+    (void)unused;
+    return 1;   /* 句柄不校验：只有一个堆 */
+}
+
+long qk_k32_heap_alloc(long heap, long flags, long size) {
+    (void)heap; (void)flags;
+    if (size <= 0) {
+        g_heap_bad = 1;
+        return 0;
+    }
+    unsigned need = ((unsigned)size + 15u) & ~15u;
+    if (g_heap_used + need > MONO_HEAP_MAX) {
+        g_heap_bad = 1;
+        return 0;
+    }
+    unsigned long long r = (unsigned long long)(unsigned long)g_heap + g_heap_used;
+    g_heap_used += need;
+    return (long)r;
+}
+
+long qk_k32_heap_free(long heap, long flags, long p) {
+    (void)heap; (void)flags; (void)p;
+    return 1;   /* 只增不还，free 恒成功 */
+}
+
+long qk_k32_get_module_handle(long name) {
+    (void)name;
+    return (long)g_image_base;
+}
+
+long qk_k32_get_command_line(void) {
+    static char cmd[] = "mono.exe";
+    return (long)(unsigned long)cmd;
+}
+
+long qk_k32_get_command_line_w(void) {
+    static unsigned short wcmd[] = { 'm', 'o', 'n', 'o', '.', 'e', 'x', 'e', 0 };
+    return (long)(unsigned long)wcmd;
+}
+
+long qk_k32_get_last_error(long unused) {
+    (void)unused;
+    return (long)g_last_error;
+}
+
+long qk_k32_set_last_error(long code) {
+    g_last_error = (unsigned long)code;
+    return 0;
+}
+
 void k32_GetStdHandle(void);
 void k32_WriteFile(void);
 void k32_ExitProcess(void);
+void k32_GetProcessHeap(void);
+void k32_HeapAlloc(void);
+void k32_HeapFree(void);
+void k32_GetModuleHandleA(void);
+void k32_GetModuleHandleW(void);
+void k32_GetCommandLineA(void);
+void k32_GetCommandLineW(void);
+void k32_GetLastError(void);
+void k32_SetLastError(void);
 
 __asm__(
 ".text\n"
+/* 每个桩都按同一套路：
+ *   push rdi / push rsi / push rbx  ——  Win64 里这三个是"被调用方保存"，
+ *   但 QK 的 C 代码是 SysV 口径，rdi/rsi 属于调用方可用，必须由桩自己护住。
+ *   三次 push 顺带把 rsp 校到 16 字节对齐（进桩时 rsp%16==8）。
+ *   搬完参数用 call 而不是 jmp：返回前还得把三个寄存器弹回来。
+ */
+".macro K32_ENTER\n\t"
+"pushq %rdi\n\t"
+"pushq %rsi\n\t"
+"pushq %rbx\n"
+".endm\n"
+".macro K32_LEAVE\n\t"
+"popq %rbx\n\t"
+"popq %rsi\n\t"
+"popq %rdi\n\t"
+"ret\n"
+".endm\n"
+
 ".globl k32_GetStdHandle\n"
 ".type k32_GetStdHandle,@function\n"
 "k32_GetStdHandle:\n\t"
+"K32_ENTER\n\t"
 "movq %rcx, %rdi\n\t"
-"jmp qk_k32_get_std_handle\n"
+"call qk_k32_get_std_handle\n\t"
+"K32_LEAVE\n"
+
 ".globl k32_WriteFile\n"
 ".type k32_WriteFile,@function\n"
 "k32_WriteFile:\n\t"
+"K32_ENTER\n\t"
 "movq %rcx, %rdi\n\t"
 "movq %rdx, %rsi\n\t"
 "movq %r8, %rdx\n\t"
 "movq %r9, %rcx\n\t"
-"jmp qk_k32_write_file\n"
+"call qk_k32_write_file\n\t"
+"K32_LEAVE\n"
+
 ".globl k32_ExitProcess\n"
 ".type k32_ExitProcess,@function\n"
 "k32_ExitProcess:\n\t"
+"K32_ENTER\n\t"
 "movq %rcx, %rdi\n\t"
-"jmp qk_k32_exit_process\n"
+"call qk_k32_exit_process\n\t"
+"K32_LEAVE\n"
+
+".globl k32_GetProcessHeap\n"
+".type k32_GetProcessHeap,@function\n"
+"k32_GetProcessHeap:\n\t"
+"K32_ENTER\n\t"
+"xorl %edi, %edi\n\t"
+"call qk_k32_get_process_heap\n\t"
+"K32_LEAVE\n"
+
+".globl k32_HeapAlloc\n"
+".type k32_HeapAlloc,@function\n"
+"k32_HeapAlloc:\n\t"
+"K32_ENTER\n\t"
+"movq %rcx, %rdi\n\t"
+"movq %rdx, %rsi\n\t"
+"movq %r8, %rdx\n\t"
+"call qk_k32_heap_alloc\n\t"
+"K32_LEAVE\n"
+
+".globl k32_HeapFree\n"
+".type k32_HeapFree,@function\n"
+"k32_HeapFree:\n\t"
+"K32_ENTER\n\t"
+"movq %rcx, %rdi\n\t"
+"movq %rdx, %rsi\n\t"
+"movq %r8, %rdx\n\t"
+"call qk_k32_heap_free\n\t"
+"K32_LEAVE\n"
+
+".globl k32_GetModuleHandleA\n"
+".type k32_GetModuleHandleA,@function\n"
+"k32_GetModuleHandleA:\n\t"
+"K32_ENTER\n\t"
+"movq %rcx, %rdi\n\t"
+"call qk_k32_get_module_handle\n\t"
+"K32_LEAVE\n"
+
+".globl k32_GetModuleHandleW\n"
+".type k32_GetModuleHandleW,@function\n"
+"k32_GetModuleHandleW:\n\t"
+"K32_ENTER\n\t"
+"movq %rcx, %rdi\n\t"
+"call qk_k32_get_module_handle\n\t"
+"K32_LEAVE\n"
+
+".globl k32_GetCommandLineA\n"
+".type k32_GetCommandLineA,@function\n"
+"k32_GetCommandLineA:\n\t"
+"K32_ENTER\n\t"
+"call qk_k32_get_command_line\n\t"
+"K32_LEAVE\n"
+
+".globl k32_GetCommandLineW\n"
+".type k32_GetCommandLineW,@function\n"
+"k32_GetCommandLineW:\n\t"
+"K32_ENTER\n\t"
+"call qk_k32_get_command_line_w\n\t"
+"K32_LEAVE\n"
+
+".globl k32_GetLastError\n"
+".type k32_GetLastError,@function\n"
+"k32_GetLastError:\n\t"
+"K32_ENTER\n\t"
+"xorl %edi, %edi\n\t"
+"call qk_k32_get_last_error\n\t"
+"K32_LEAVE\n"
+
+".globl k32_SetLastError\n"
+".type k32_SetLastError,@function\n"
+"k32_SetLastError:\n\t"
+"K32_ENTER\n\t"
+"movq %rcx, %rdi\n\t"
+"call qk_k32_set_last_error\n\t"
+"K32_LEAVE\n"
 );
 
 struct k32_ent {
@@ -138,6 +316,15 @@ static const struct k32_ent g_k32[] = {
     { "GetStdHandle", k32_GetStdHandle },
     { "WriteFile", k32_WriteFile },
     { "ExitProcess", k32_ExitProcess },
+    { "GetProcessHeap", k32_GetProcessHeap },
+    { "HeapAlloc", k32_HeapAlloc },
+    { "HeapFree", k32_HeapFree },
+    { "GetModuleHandleA", k32_GetModuleHandleA },
+    { "GetModuleHandleW", k32_GetModuleHandleW },
+    { "GetCommandLineA", k32_GetCommandLineA },
+    { "GetCommandLineW", k32_GetCommandLineW },
+    { "GetLastError", k32_GetLastError },
+    { "SetLastError", k32_SetLastError },
 };
 
 static void *k32_lookup(const char *nm) {
@@ -354,6 +541,8 @@ static int load_image(const unsigned char *f, int len, int force_shift) {
     }
 
     /* ---------- 四点半、导入表 ---------- */
+    g_image_base = (unsigned long long)actual;   /* GetModuleHandleA 就回这个 */
+    g_heap_used = 0;
     unsigned imp_rva = rd32(opt + 112 + 1 * 8);
     unsigned imp_sz = rd32(opt + 112 + 1 * 8 + 4);
     unsigned imp_cnt = 0;
@@ -415,6 +604,8 @@ static int load_image(const unsigned char *f, int len, int force_shift) {
                 }
                 phex((unsigned long long)fn); p("\n");
                 *(unsigned long long *)(actual + slot + k * 8) = (unsigned long long)fn;
+                p("[mono]     IAT 槽 "); phex((unsigned long long)(actual + slot + k * 8));
+                p(" = "); phex((unsigned long long)fn); p("\n");
                 imp_cnt++;
             }
         }
@@ -441,8 +632,8 @@ int main(void) {
         p("[mono] 第一轮失败，码 "); pdec((long)r1); p("\n");
         return r1;
     }
-    p("[mono] === 第二轮：先占一页，逼它按偏差修地址 ===\n");
-    int r2 = load_image(g_pe_sample, g_pe_sample_len, 1);
+    p("[mono] === 第二轮：真 PE（clang + lld-link）＋先占一页逼出偏差 ===\n");
+    int r2 = load_image(g_win_pe, g_win_pe_len, 1);
     if (r2) {
         p("[mono] 第二轮失败，码 "); pdec((long)r2); p("\n");
         return r2;
