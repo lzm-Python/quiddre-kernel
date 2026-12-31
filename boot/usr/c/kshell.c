@@ -655,20 +655,12 @@ static void cmd_dmesg(void) {
     }
 }
 
-/* 把一块 ring3 画布贴到字符屏上：按比例缩放，按键返回 */
-static void draw_window(int x0, int y0, int dw, int dh, int sw, int sh, int rows) {
-    for (int j = 0; j < dh; j++) {
-        int sy = (int)((long)j * sh / dh);
-        if (sy >= rows) {
-            break;
-        }
-        const unsigned *src = g_cvpx + (unsigned long)sy * sw;
-        unsigned *dst = cv + (unsigned long)(y0 + j) * W + x0;
-        for (int i = 0; i < dw; i++) {
-            dst[i] = src[(int)((long)i * sw / dw)];
-        }
-    }
-}
+/* 把一块 ring3 画布贴到字符屏上：按比例缩放；多块可以 n/p 翻 */
+#define CANVAS_MAX 8
+
+static int sv_tid[CANVAS_MAX];
+static int sv_w[CANVAS_MAX];
+static int sv_h[CANVAS_MAX];
 
 static void out_uint(unsigned v) {
     char t[12];
@@ -685,57 +677,32 @@ static void out_uint(unsigned v) {
     }
 }
 
-static void cmd_canvas(void) {
-    char sb[512];
-    int n = (int)sys_surface_list(sb, 512);
-    if (n <= 0) {
-        outln("canvas: no surface yet - run a .qe program first");
-        return;
-    }
-    int v[3] = {0, 0, 0};
-    int m = 0;
-    int k = 0;
-    for (; k < n; k++) {
-        char c = sb[k];
-        if (c == '\n') {
+static void draw_window(int x0, int y0, int dw, int dh, int sw, int sh, int rows) {
+    for (int j = 0; j < dh; j++) {
+        int sy = (int)((long)j * sh / dh);
+        if (sy >= rows) {
             break;
         }
-        if (c >= '0' && c <= '9') {
-            if (m < 3) {
-                v[m] = v[m] * 10 + (c - '0');
-            }
-        } else if (m < 2) {
-            m++;
+        const unsigned *src = g_cvpx + (unsigned long)sy * sw;
+        unsigned *dst = cv + (unsigned long)(y0 + j) * W + x0;
+        for (int i = 0; i < dw; i++) {
+            dst[i] = src[(int)((long)i * sw / dw)];
         }
     }
-    int lines = 1;
-    for (int j = k; j < n; j++) {
-        if (sb[j] == '\n') {
-            lines++;
-        }
-    }
-    int tid = v[0], sw = v[1], sh = v[2];
-    if (sw <= 0 || sh <= 0) {
-        outln("canvas: bad surface size");
-        return;
-    }
-    if (!g_cvpx) {
-        g_cvpx = (unsigned *)sys_mmap((unsigned long)(2 * 1024 * 1024 + 4096), 3);
-        if (!g_cvpx) {
-            outln("canvas: no buffer");
-            return;
-        }
-    }
+}
+
+/* 一块画布铺满字符区，标题两行写状态 */
+static void canvas_page(int idx, int cnt) {
+    int tid = sv_tid[idx], sw = sv_w[idx], sh = sv_h[idx];
     long r = sys_surface_grab(tid, g_cvpx, 2 * 1024 * 1024);
+    int rows = 0, gw = 0, gh = 0;
     if (r < 0) {
-        out("canvas: grab failed ");
-        out_uint((unsigned)(-r));
-        outln("");
-        return;
+        rows = -1;
+    } else {
+        rows = (int)(r & 0xFFFF);
+        gw = (int)((r >> 16) & 0xFFFF);
+        gh = (int)((r >> 32) & 0xFFFF);
     }
-    int rows = (int)(r & 0xFFFF);
-    int gw = (int)((r >> 16) & 0xFFFF);
-    int gh = (int)((r >> 32) & 0xFFFF);
     if (gw > 0) {
         sw = gw;
     }
@@ -751,18 +718,32 @@ static void cmd_canvas(void) {
     out_uint((unsigned)sw);
     out("x");
     out_uint((unsigned)sh);
-    out("  rows ");
-    out_uint((unsigned)rows);
-    out("/");
-    out_uint((unsigned)sh);
-    if (lines > 1) {
-        out("   (+");
-        out_uint((unsigned)(lines - 1));
-        out(" more surface)");
+    out("   ");
+    if (rows < 0) {
+        out("grab failed");
+    } else {
+        out("rows ");
+        out_uint((unsigned)rows);
+        out("/");
+        out_uint((unsigned)sh);
     }
+    out("   [");
+    out_uint((unsigned)(idx + 1));
+    out("/");
+    out_uint((unsigned)cnt);
+    out("]");
     putc1('\n');
     g_fg = C_DIM;
-    outln("press any key to go back");
+    if (cnt > 1) {
+        outln("n next   p prev   other key back");
+    } else {
+        outln("press any key to go back");
+    }
+
+    if (rows <= 0) {
+        blit();
+        return;
+    }
 
     /* 字符区第 0、1 行留给标题，画布从这里往下 */
     int ty0 = top_px + 2 * FONT_H + 6;
@@ -790,15 +771,79 @@ static void cmd_canvas(void) {
     int y0 = ty0 + (avail_h - dh) / 2;
     draw_window(x0, y0, dw, dh, sw, sh, rows);
     blit();
+}
 
-    /* 等一个按键（最多 20 秒，别把 shell 卡死） */
+/* 等一个按键：最多 20 秒，返回字符（0 = 超时） */
+static char canvas_wait_key(void) {
     char kb[32];
     for (int i = 0; i < 2000; i++) {
         long got = g_kfd >= 0 ? (long)sys_read(g_kfd, kb, sizeof(kb)) : 0;
         if (got > 0) {
-            break;
+            return kb[0];
         }
         sys_sleep(10);
+    }
+    return 0;
+}
+
+static void cmd_canvas(void) {
+    char sb[512];
+    int n = (int)sys_surface_list(sb, 512);
+    if (n <= 0) {
+        outln("canvas: no surface yet - run a .qe program first");
+        return;
+    }
+    int cnt = 0;
+    int i = 0;
+    while (i < n && cnt < CANVAS_MAX) {
+        int v[3] = {0, 0, 0};
+        int m = 0;
+        for (; i < n; i++) {
+            char c = sb[i];
+            if (c == '\n') {
+                i++;
+                break;
+            }
+            if (c >= '0' && c <= '9') {
+                if (m < 3) {
+                    v[m] = v[m] * 10 + (c - '0');
+                }
+            } else if (m < 2) {
+                m++;
+            }
+        }
+        if (v[1] > 0 && v[2] > 0) {
+            sv_tid[cnt] = v[0];
+            sv_w[cnt] = v[1];
+            sv_h[cnt] = v[2];
+            cnt++;
+        }
+    }
+    if (cnt <= 0) {
+        outln("canvas: no usable surface");
+        return;
+    }
+    if (!g_cvpx) {
+        g_cvpx = (unsigned *)sys_mmap((unsigned long)(2 * 1024 * 1024 + 4096), 3);
+        if (!g_cvpx) {
+            outln("canvas: no buffer");
+            return;
+        }
+    }
+
+    int cur = 0;
+    for (;;) {
+        canvas_page(cur, cnt);
+        char k = canvas_wait_key();
+        if (cnt > 1 && (k == 'n' || k == ' ')) {
+            cur = (cur + 1) % cnt;
+            continue;
+        }
+        if (cnt > 1 && k == 'p') {
+            cur = (cur + cnt - 1) % cnt;
+            continue;
+        }
+        break;
     }
     clear_region();
     blit();

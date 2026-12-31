@@ -180,15 +180,17 @@ kshell 本来就有一块离屏 `cv` 自己点字符、点完 blit 整屏，画�
 
 新增内建命令 `canvas`（别名 `surf`）：
 
-1. `sys_surface_list` 拿列表，只解析第一行 `tid w h`，并把 `(+k more surface)` 报在标题里；
+1. `sys_surface_list` 拿列表，按行解析成 `{tid, w, h}` 数组（最多 8 块）；
+   标题带 `[i/n]` 页码，多块时提示 `n next  p prev  other key back`，`n`/空格往后翻、`p` 往前翻、
+   其它任意键退出；只有一块时提示照旧是 `press any key to go back`；
 2. `sys_surface_grab(tid, buf, 2 MiB)` 抓进一块 `sys_mmap` 现要的缓冲（`g_cvpx`，只申请一次）；
 3. 缩放贴图：能放大就取「宽、高两个方向限死的整数倍」做最近邻放大，放不下就用步长采样缩小，
    比例不变、居中摆在字符区（字符区第 0、1 行留给标题，画布从 `top_px + 2*FONT_H + 6` 往下）；
 4. `blit()` 上屏，然后**等一个按键**（最多 20 秒，轮询 `g_kfd` + `sys_sleep(10)`，非阻塞不会卡死），
    按键后 `clear_region()` + `blit()` 干净地回到提示符。
 
-标题行形如 `canvas  task 9   240x200   rows 200/200   (+1 more surface)` ——抓不全的行数会直说，
-和桌面上「(只贴 R/H 行)」是一个意思。
+标题行形如 `canvas  task 9   240x200   rows 200/200   [1/2]` ——抓不全的行数会直说，
+和桌面上「(只贴 R/H 行)」是一个意思；每翻一页重新抓一次像素，所以画面跟得上程序的新一帧。
 
 两个细节：
 
@@ -207,13 +209,18 @@ kshell 本来就有一块离屏 `cv` 自己点字符、点完 blit 整屏，画�
 排掉换成它，得到 `qk_shell.elf`；`build/iso_shell/`（`qfs64.img`，含 `show2.qe`）→ `qk74.iso`。
 新脚本 `run_keys.py` 把一串命令打进控制台、每条后截一张图。
 
-- `shotK42`：`run show2.qe` 后敲 `canvas` → 屏上出现 240x200 的「多画布测试」，
-  标题 `rows 200/200 (+1 more surface)`（第二块 `anim2.qe` 只报数不画）。
+- `shotK42`：`run show2.qe` 后敲 `canvas` → 屏上出现 240x200 的「多画布测试」。
 - `shotK43`：敲回车 → 画布撤掉，屏幕清干净回到 `qk: $` 提示符。
+
+翻页版（`qk75.iso` / `qfs65.img`，两块 `show2.qe` + `anim2.qe`）：
+
+- `shotP3`：`canvas` → `task 9 240x200 rows 200/200 [1/2]`，提示 `n next  p prev  other key back`。
+- `shotP4`：敲 `n` → `task 10 320x180 rows 180/180 [2/2]`，320x180 的「动画二□」+ 蓝线 + 三色圆。
+- `shotP5`：敲 `q` → 退出，回到 `qk: $`。
 
 ## 没做的事（留给后面）
 
 - 胶囊只能放回桌面，还不能从胶囊上右键「关掉」；顺序固定按槽位，不按最近使用。
 - 收起来的画布不抓像素，所以胶囊上看不到缩略图。
 - 宽过 1280 的一行像素装不下（桌面本身 1280），高过 2 MiB/w 的行数只能贴上边。
-- kshell 的 `canvas` 一次只看一块，多块要一块块看；命令行版没有鼠标，也就没有拖动和关闭按钮。
+- kshell 的 `canvas` 只能键盘左右翻，没有缩略图列表；命令行版没有鼠标，也就没有拖动和关闭按钮。
