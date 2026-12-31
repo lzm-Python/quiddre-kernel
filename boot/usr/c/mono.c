@@ -13,6 +13,11 @@
  *   再把内容搬回来，所以这三行走 QK32_CALL（桩调回 C），另两个走 QK32_SYSCALL。
  *   样本因此能读 readme.txt 并打出来：这是第一次有 PE 在 QK 里读到了盘上的东西。
  *
+ * 第六块（b154，本版）：写盘。fsd 的 QK_FS_WRITE 只认外壳手里的管理员键，
+ *   ring3 应用拿不到（直接发就是 -13）。所以写盘走桌面开的代理服务
+ *   dsk.rq / dsk.rp：mono 把内容攒进本地缓冲，CloseHandle 时一次性交给桌面代写。
+ *   WriteFile 因此也变成 QK32_CALL：句柄 1/2 是标准输出，文件句柄才进缓冲。
+ *
  * 桩函数五个：WriteFile、ExitProcess、CreateFileA、ReadFile、CloseHandle。
  * 别的符号一律拒绝（宁可不跑，也不乱跳）。
  * 桩走"裸函数 + Windows 调用约定寄存器"：PE 传参在 rcx/rdx/r8，桩把 rdx/r8
@@ -70,20 +75,8 @@ static void pdec(long v) {
  * b152 起，桩里的 syscall 号不再写死：从 g_*_nr 里读，那个值在装载时向内核的
  * 冻结表（abi_find）问出来。号要是被挪了，解析那一步就失败，不会静悄悄调到
  * 别的号上——b150 撞 88 号那次的教训。 */
-static volatile int g_write_nr __attribute__((used)) = -1;
 static volatile int g_exit_nr __attribute__((used)) = -1;
 
-__attribute__((naked)) static long pe_writefile(void) {
-    /* WriteFile(h, buf, n, written, ov): rcx=h rdx=buf r8=n
-     * QK: write(fd, buf, n) = rdi fd、rsi buf、rdx n
-     * 忽略 h 与 written——QK 只有标准输出一个去处。 */
-    __asm__("mov g_write_nr(%rip), %eax\n\t"
-            "mov %rdx, %rsi\n\t"
-            "mov %r8, %rdx\n\t"
-            "mov $1, %edi\n\t"
-            "int $0x80\n\t"
-            "ret");
-}
 __attribute__((naked)) static void pe_exitprocess(void) {
     /* ExitProcess(code): rcx=code。这一版固定按 0 退——QK 的 exit 只看 rdi。 */
     __asm__("mov g_exit_nr(%rip), %eax\n\t"
@@ -104,6 +97,67 @@ static int g_frp = -1;
 static char g_fname[QK32_FILES][40];
 static unsigned int g_foff[QK32_FILES];
 static int g_fused[QK32_FILES];
+static int g_fwr[QK32_FILES];      /* 这个句柄是写模式（CreateFileA 带 GENERIC_WRITE） */
+
+#define QK32_WBUF 4096
+static unsigned char g_wbuf[QK32_WBUF];
+static unsigned int g_wlen;        /* 攒了多少；一次只写一个文件 */
+static int g_wfd = -1;             /* 正在攒的那个下标，-1 表示没有 */
+
+/* ---------- 写盘代理：dsk.rq / dsk.rp ----------
+ * 桌面开的服务。请求 = struct qk_proxreq{op,len,name[40]} + len 字节内容，
+ * 答复 = struct qk_proxrep{status,len}。桌面把内容整份交给 fsd 用管理员键写。 */
+static int fs_wait(int fd, void *dst, int len);
+
+static int g_preq = -1;            /* 我们往这里写请求 */
+static int g_prep = -1;            /* 我们从这里读答复 */
+
+static int prox_svc(void) {
+    if (g_preq >= 0) {
+        return 0;
+    }
+    int a = (int)sys_connect(QK_PROX_SVC_REQ);
+    int b = (int)sys_connect(QK_PROX_SVC_REP);
+    if (a < 0 || b < 0) {
+        return -1;
+    }
+    g_preq = a;
+    g_prep = b;
+    sys_set_nonblock(g_prep, 1);
+    return 0;
+}
+
+/* 交给桌面写一份 name。回 0 成功，负数失败（-9 是"桌面还没起来"） */
+static int prox_write(const char *name, const unsigned char *data, unsigned int len) {
+    if (len > QK_PROX_MAX) {
+        return -7;
+    }
+    if (prox_svc() != 0) {
+        return -9;
+    }
+    struct qk_proxreq q;
+    unsigned char *qp = (unsigned char *)&q;
+    for (unsigned i = 0; i < sizeof(q); i++) {
+        qp[i] = 0;
+    }
+    q.op = QK_PROX_WRITE;
+    q.len = len;
+    for (int k = 0; k < 39; k++) {
+        q.name[k] = name[k];
+        if (!name[k]) break;
+    }
+    if (sys_write(g_preq, &q, sizeof(q)) != (long)sizeof(q)) {
+        return -8;
+    }
+    if (len && sys_write(g_preq, data, len) != (long)len) {
+        return -8;
+    }
+    struct qk_proxrep r;
+    if (fs_wait(g_prep, &r, sizeof(r)) != 0) {
+        return -7;
+    }
+    return r.status;
+}
 
 static int fs_svc(void) {
     if (g_frq >= 0) {
@@ -208,30 +262,73 @@ static int fs_read_at(const char *name, unsigned int off, unsigned int len, void
     return (int)want;
 }
 
-/* CreateFileA(name, ...)：只记名字与偏移，返回句柄（下标 + 1）；满了给 -1
- *（就是 Windows 的 INVALID_HANDLE_VALUE 那个值）。 */
-static long qk32_createfile(const char *name) {
+/* CreateFileA(name, access)：只记名字与偏移，返回伪句柄（下标 + 0x100）；满了给 -1
+ *（就是 Windows 的 INVALID_HANDLE_VALUE 那个值）。句柄不从 1 起，是因为
+ * Windows 把 1/2 留给了标准输出——b154 第一版就栽在这儿：写句柄 1 被当 stdout。 */
+static long qk32_createfile(const char *name, unsigned int access) {
     if (!name || !name[0]) {
         return -1;
+    }
+    /* 上一个写句柄没关就又开一个：先把攒着的落下去，别丢内容。 */
+    if (g_wfd >= 0) {
+        int rc = prox_write(g_fname[g_wfd], g_wbuf, g_wlen);
+        for (int t = 0; t < 600 && rc == -9; t++) {
+            sys_sleep(5);
+            rc = prox_write(g_fname[g_wfd], g_wbuf, g_wlen);
+        }
+        g_wfd = -1;
+        g_wlen = 0;
     }
     for (int i = 0; i < QK32_FILES; i++) {
         if (!g_fused[i]) {
             g_fused[i] = 1;
             g_foff[i] = 0;
+            g_fwr[i] = (access & 0x40000000u) ? 1 : 0;   /* GENERIC_WRITE */
             for (int k = 0; k < 39; k++) {
                 g_fname[i][k] = name[k];
                 if (!name[k]) break;
             }
             g_fname[i][39] = 0;
-            return i + 1;
+            if (g_fwr[i]) {
+                g_wfd = i;
+                g_wlen = 0;
+            }
+            return i + 0x100;
         }
     }
     return -1;
 }
 
+/* WriteFile(h, buf, n, &written)：h 是 1/2 就走标准输出，文件句柄且写模式就攒起来。
+ * 回 1 成功 / 0 失败（Windows 的 BOOL）。 */
+static int qk32_writefile(long h, const unsigned char *buf, unsigned int n, unsigned int *written) {
+    if (h == 1 || h == 2) {
+        long w = sys_write(1, buf, (size_t)n);
+        if (written) {
+            *written = w > 0 ? (unsigned int)w : 0;
+        }
+        return 1;
+    }
+    int i = (int)h - 0x100;
+    if (i < 0 || i >= QK32_FILES || !g_fused[i] || !g_fwr[i] || g_wfd != i) {
+        return 0;
+    }
+    if (n > QK32_WBUF - g_wlen) {
+        n = QK32_WBUF - g_wlen;
+    }
+    for (unsigned int k = 0; k < n; k++) {
+        g_wbuf[g_wlen + k] = buf[k];
+    }
+    g_wlen += n;
+    if (written) {
+        *written = n;
+    }
+    return 1;
+}
+
 /* ReadFile(h, buf, n, &got, ov)：从上次的偏移接着读，返回 1 成功 / 0 失败 */
 static int qk32_readfile(long h, unsigned char *buf, unsigned int n, unsigned int *got) {
-    int i = (int)h - 1;
+    int i = (int)h - 0x100;
     if (i < 0 || i >= QK32_FILES || !g_fused[i]) {
         return 0;
     }
@@ -251,17 +348,40 @@ static int qk32_readfile(long h, unsigned char *buf, unsigned int n, unsigned in
 }
 
 static int qk32_closehandle(long h) {
-    int i = (int)h - 1;
+    int i = (int)h - 0x100;
     if (i < 0 || i >= QK32_FILES || !g_fused[i]) {
         return 0;
     }
+    if (g_fwr[i] && g_wfd == i) {
+        /* 桌面的写代理可能还没起来（mono 比 dsk 早拉起），等它一会儿。 */
+        int rc = prox_write(g_fname[i], g_wbuf, g_wlen);
+        for (int t = 0; t < 600 && rc == -9; t++) {
+            sys_sleep(5);
+            rc = prox_write(g_fname[i], g_wbuf, g_wlen);
+        }
+        if (rc != 0) {
+            p("[mono] WriteFile 落盘失败，码 ");
+            pdec(rc);
+            p("\n");
+        } else {
+            p("[mono] 落盘 ");
+            pdec((long)g_wlen);
+            p(" 字节 -> ");
+            p(g_fname[i]);
+            p("\n");
+        }
+        g_wfd = -1;
+        g_wlen = 0;
+    }
     g_fused[i] = 0;
+    g_fwr[i] = 0;
     return 1;
 }
 
 /* 这三个不是一条 syscall 能办完的，桩得真调回 C。地址放在槽里、由链接器填，
  * 桩只从槽里取——和前面"号槽"是同一个道理：不在机器码里写死绝对地址。 */
 static volatile unsigned long long g_fn_create __attribute__((used)) = (unsigned long long)&qk32_createfile;
+static volatile unsigned long long g_fn_write __attribute__((used)) = (unsigned long long)&qk32_writefile;
 static volatile unsigned long long g_fn_read __attribute__((used)) = (unsigned long long)&qk32_readfile;
 static volatile unsigned long long g_fn_close __attribute__((used)) = (unsigned long long)&qk32_closehandle;
 
@@ -270,6 +390,18 @@ static volatile unsigned long long g_fn_close __attribute__((used)) = (unsigned 
 __attribute__((naked)) static long pe_createfile(void) {
     __asm__("mov g_fn_create(%rip), %rax\n\t"
             "mov %rcx, %rdi\n\t"
+            "mov %rdx, %rsi\n\t"
+            "sub $8, %rsp\n\t"
+            "call *%rax\n\t"
+            "add $8, %rsp\n\t"
+            "ret");
+}
+__attribute__((naked)) static int pe_writefile(void) {
+    __asm__("mov g_fn_write(%rip), %rax\n\t"
+            "mov %rcx, %rdi\n\t"
+            "mov %rdx, %rsi\n\t"
+            "mov %r8d, %edx\n\t"
+            "mov %r9, %rcx\n\t"
             "sub $8, %rsp\n\t"
             "call *%rax\n\t"
             "add $8, %rsp\n\t"
@@ -313,7 +445,7 @@ struct qk32_sym {
 };
 
 static const struct qk32_sym g_qk32[] = {
-    {"WriteFile", "write", (unsigned long long)&pe_writefile, &g_write_nr, QK32_SYSCALL},
+    {"WriteFile", "fsd:write", (unsigned long long)&pe_writefile, 0, QK32_CALL},
     {"ExitProcess", "exit", (unsigned long long)&pe_exitprocess, &g_exit_nr, QK32_SYSCALL},
     {"CreateFileA", "fsd:open", (unsigned long long)&pe_createfile, 0, QK32_CALL},
     {"ReadFile", "fsd:read", (unsigned long long)&pe_readfile, 0, QK32_CALL},

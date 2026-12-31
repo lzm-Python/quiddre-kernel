@@ -35,9 +35,15 @@ WVAR_OFF = 0x104    # WriteFile 的 lpNumberOfBytesWritten
 PPFX_OFF = 0x108    # 指向前缀串的指针（要重定位）
 PFX_OFF = 0x120     # 前缀串
 NAME_OFF = 0x160    # "readme.txt"
+PFX2_OFF = 0x1B0    # 第二段前缀串（lea 直接取，不吃重定位）
+WNAME_OFF = 0x1D0   # "mono_out.txt"
+WSRC_OFF = 0x1F0    # 要写进盘的内容
 
 PREFIX = "PE 读到了 readme.txt：\n".encode("utf-8")
+PREFIX2 = "PE 写盘并回读：\n".encode("utf-8")
 FILENAME = b"readme.txt"
+WNAME = b"mono_out.txt"
+WSRC = b"MONO WROTE THIS LINE VIA QFS\n"
 READ_MAX = 200
 
 
@@ -71,10 +77,13 @@ def build_idata():
 
 
 def build_data():
-    buf = bytearray(0x200)
+    buf = bytearray(0x240)
     struct.pack_into("<Q", buf, PPFX_OFF, IMAGE_BASE + DATA_RVA + PFX_OFF)
     buf[PFX_OFF:PFX_OFF + len(PREFIX)] = PREFIX
     buf[NAME_OFF:NAME_OFF + len(FILENAME) + 1] = FILENAME + b"\x00"
+    buf[PFX2_OFF:PFX2_OFF + len(PREFIX2)] = PREFIX2
+    buf[WNAME_OFF:WNAME_OFF + len(WNAME) + 1] = WNAME + b"\x00"
+    buf[WSRC_OFF:WSRC_OFF + len(WSRC)] = WSRC
     return bytes(buf)
 
 
@@ -128,6 +137,59 @@ def build_text(slots):
 
     # CloseHandle(h)
     code.extend(b"\x48\x89\xD9")              # mov rcx, rbx
+    call(slots["CloseHandle"])
+
+    # ---- 第二段：写盘再回读 ----
+    # h1 = CreateFileA("mono_out.txt", GENERIC_WRITE, 0, 0)
+    lea(b"\x48\x8D\x0D", DATA_RVA + WNAME_OFF)
+    code.extend(b"\xBA\x00\x00\x00\x40")     # mov edx, 0x40000000
+    code.extend(b"\x45\x31\xC0")              # xor r8d, r8d
+    code.extend(b"\x45\x31\xC9")              # xor r9d, r9d
+    call(slots["CreateFileA"])
+    code.extend(b"\x48\x89\xC3")              # mov rbx, rax
+
+    # WriteFile(h1, WSRC, len, &w)：写模式句柄，mono 先攒着
+    code.extend(b"\x48\x89\xD9")              # mov rcx, rbx
+    lea(b"\x48\x8D\x15", DATA_RVA + WSRC_OFF)
+    code.extend(b"\x41\xB8" + struct.pack("<I", len(WSRC)))
+    lea(b"\x4C\x8D\x0D", DATA_RVA + WVAR_OFF)
+    call(slots["WriteFile"])
+
+    # CloseHandle(h1)：关上才真落盘（走桌面的写代理）
+    code.extend(b"\x48\x89\xD9")
+    call(slots["CloseHandle"])
+
+    # h2 = CreateFileA("mono_out.txt", 0, 0, 0)
+    lea(b"\x48\x8D\x0D", DATA_RVA + WNAME_OFF)
+    code.extend(b"\x31\xD2")
+    code.extend(b"\x45\x31\xC0")
+    code.extend(b"\x45\x31\xC9")
+    call(slots["CreateFileA"])
+    code.extend(b"\x48\x89\xC3")
+
+    # ReadFile(h2, buf, 200, &n)
+    code.extend(b"\x48\x89\xD9")
+    lea(b"\x48\x8D\x15", DATA_RVA + BUF_OFF)
+    code.extend(b"\x41\xB8" + struct.pack("<I", READ_MAX))
+    lea(b"\x4C\x8D\x0D", DATA_RVA + NVAR_OFF)
+    call(slots["ReadFile"])
+
+    # WriteFile(1, prefix2, len(prefix2), &w)
+    code.extend(b"\xB9\x01\x00\x00\x00")
+    lea(b"\x48\x8D\x15", DATA_RVA + PFX2_OFF)
+    code.extend(b"\x41\xB8" + struct.pack("<I", len(PREFIX2)))
+    lea(b"\x4C\x8D\x0D", DATA_RVA + WVAR_OFF)
+    call(slots["WriteFile"])
+
+    # WriteFile(1, buf, n, &w)
+    code.extend(b"\xB9\x01\x00\x00\x00")
+    lea(b"\x48\x8D\x15", DATA_RVA + BUF_OFF)
+    mov_reg_rip(b"\x44\x8B\x05", DATA_RVA + NVAR_OFF)
+    lea(b"\x4C\x8D\x0D", DATA_RVA + WVAR_OFF)
+    call(slots["WriteFile"])
+
+    # CloseHandle(h2)
+    code.extend(b"\x48\x89\xD9")
     call(slots["CloseHandle"])
 
     # return n
@@ -214,8 +276,8 @@ def build():
 
 def emit_c(blob, path):
     lines = ["/* 由 tools/mkpe.py 生成，别手改。PE32+：调 KERNEL32.dll 的",
-             " * CreateFileA/ReadFile/WriteFile/CloseHandle 读 readme.txt 打出来；",
-             " * .data 里 p_prefix 有一条 DIR64 重定位。 */",
+             " * CreateFileA/ReadFile/WriteFile/CloseHandle 读 readme.txt 打出来，",
+             " * 再写一份 mono_out.txt 并回读；.data 里 p_prefix 有一条 DIR64 重定位。 */",
              "const unsigned char g_pe_sample[] = {"]
     for i in range(0, len(blob), 12):
         lines.append("  " + ",".join("0x%02x" % b for b in blob[i:i + 12]) + ",")

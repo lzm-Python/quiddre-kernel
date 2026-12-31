@@ -627,6 +627,26 @@ static void entry_set_name(struct qfs_entry *e, const char *name) {
     }
 }
 
+/* ramdisk 后端（backend 2）的表与超级块写回：ISO 上那份 qfs.img 在开机时
+ * 被 limine 读进内存（MOD_VA），那块内存是可写的，只是掉电就没。 */
+static int tbl_write_mem(void) {
+    unsigned char *base = (unsigned char *)MOD_VA;
+    for (int i = 0; i < QFS_MAX_FILES; i++) {
+        const unsigned char *src = (const unsigned char *)&g_table[i];
+        for (int k = 0; k < 64; k++) {
+            base[QFS_TABLE_SEC * 512 + i * 64 + k] = src[k];
+        }
+    }
+    for (int k = 0; k < 512; k++) {
+        base[k] = 0;
+    }
+    const unsigned char *sp = (const unsigned char *)&g_sb;
+    for (int k = 0; k < (int)sizeof(g_sb); k++) {
+        base[k] = sp[k];
+    }
+    return 0;
+}
+
 static int tbl_write(void) {
     static unsigned char buf[QFS_TABLE_LEN * 512] __attribute__((aligned(16)));
     for (int i = 0; i < QFS_MAX_FILES; i++) {
@@ -658,7 +678,7 @@ static int tbl_write(void) {
 }
 
 static int qfs_sync(void) {
-    if (g_backend != 1) {
+    if (g_backend != 1 && g_backend != 2) {
         return -1;
     }
     g_sb.file_count = 0;
@@ -666,6 +686,9 @@ static int qfs_sync(void) {
         if (g_table[i].name[0]) {
             g_sb.file_count++;
         }
+    }
+    if (g_backend == 2) {
+        return tbl_write_mem(); /* 写回 ramdisk，掉电即失 */
     }
     return tbl_write();
 }
@@ -846,10 +869,7 @@ static int qfs_read(struct qfs_entry *e, unsigned int off, unsigned char *dst,
 }
 
 static int qfs_write_file(const char *name, const unsigned char *data, unsigned int len) {
-    if (g_backend == 2) {
-        return -30; /* EROFS：ISO 内存盘只读，写不了就明确说清楚 */
-    }
-    if (g_backend != 1) {
+    if (g_backend != 1 && g_backend != 2) {
         return -1;
     }
     struct qfs_entry *e = tbl_find(name);
@@ -874,21 +894,35 @@ static int qfs_write_file(const char *name, const unsigned char *data, unsigned 
                (int)g_sb.file_count);
         return -4;
     }
-    unsigned int done = 0;
-    while (done < len) {
-        unsigned int chunk = (len - done > 512) ? 512 : (len - done);
-        for (unsigned int k = 0; k < 512; k++) {
-            g_sec[k] = (k < chunk) ? data[done + k] : 0;
+    if (g_backend == 2) {
+        unsigned char *mem = (unsigned char *)MOD_VA + (unsigned long)start * 512;
+        for (unsigned int k = 0; k < len; k++) {
+            mem[k] = data[k];
         }
-        /* 别直接走 PIO：VMware 的 SATA 没有兼容模式，PIO 写会失败。
-           ata_write 会按有没有 AHCI 端口自己挑路。 */
-        int wrc = ata_write(start + done / 512, 1, g_sec);
-        if (wrc != 0) {
-            return -5;
+        /* 尾巴补零，免得上一个文件的残字露出来 */
+        unsigned int tail = len % 512;
+        if (tail) {
+            for (unsigned int k = tail; k < 512; k++) {
+                mem[len - tail + k] = 0;
+            }
         }
-        done += chunk;
+    } else {
+        unsigned int done = 0;
+        while (done < len) {
+            unsigned int chunk = (len - done > 512) ? 512 : (len - done);
+            for (unsigned int k = 0; k < 512; k++) {
+                g_sec[k] = (k < chunk) ? data[done + k] : 0;
+            }
+            /* 别直接走 PIO：VMware 的 SATA 没有兼容模式，PIO 写会失败。
+               ata_write 会按有没有 AHCI 端口自己挑路。 */
+            int wrc = ata_write(start + done / 512, 1, g_sec);
+            if (wrc != 0) {
+                return -5;
+            }
+            done += chunk;
+        }
+        ata_flush();
     }
-    ata_flush();
     entry_set_name(e, name);
     e->start = start;
     e->size = len;
@@ -898,10 +932,7 @@ static int qfs_write_file(const char *name, const unsigned char *data, unsigned 
 }
 
 static int qfs_delete(const char *name) {
-    if (g_backend == 2) {
-        return -30; /* EROFS */
-    }
-    if (g_backend != 1) {
+    if (g_backend != 1 && g_backend != 2) {
         return -1;
     }
     struct qfs_entry *e = tbl_find(name);
@@ -1125,11 +1156,6 @@ static void serve_user(struct qk_fsreq *q) {
         /* 只改目录项名字，数据区一个字节都不搬 —— 重命名大文件也安全 */
         if (g_admin == 0 || (q->flags & 0xFFFF) != (g_admin & 0xFFFFu)) {
             r.status = -13;
-            u_send(&r, 0, 0);
-            return;
-        }
-        if (g_backend == 2) {
-            r.status = -30; /* EROFS */
             u_send(&r, 0, 0);
             return;
         }

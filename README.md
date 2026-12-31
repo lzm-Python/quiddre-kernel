@@ -523,6 +523,25 @@ APIC/IOAPIC 接管中断（8259 退回备用）、内核堆自旋锁、dmesg 环
 
 代码以 MIT 许可证开源，见 `LICENSE`。
 
+## QK 0.3 写磁盘（b154）：PE 往 QFS 里写文件并回读
+
+写盘得带管理员键，应用拿不到（直接发 `QK_FS_WRITE` 就是 `-13`），所以 mono 的
+`WriteFile` 走桌面开的代理服务 `dsk.rq / dsk.rp`：句柄 1/2 还是标准输出，文件句柄
+先攒进 4 KiB 本地缓冲，`CloseHandle` 时一次性交给桌面代写。mono 比桌面早拉起
+（task 10 对 task 11），落盘前会等代理上线。
+
+顺带把 fsd 的内存盘后端放开了：ISO 上那份 16 MiB 的 `qfs.img` 在内存里本来就是可写的，
+以前明确回 `-30 EROFS`。现在写文件就是往 `MOD_VA + start*512` 拷、表与超级块写回内存，
+掉电即失，ISO 每次启动都从干净镜像开始，自检可重复。
+
+样本第五版加第二段：`CreateFileA(mono_out.txt, GENERIC_WRITE)` → `WriteFile` →
+`CloseHandle` → 再开只读句柄读回来。踩的坑是句柄从 1 起，撞上"1 = stdout"，
+表现为 `落盘 0 字节`、内容跑去了串口；改成伪句柄 `下标 + 0x100` 才对。
+
+实测两轮都 `落盘 29 字节 -> mono_out.txt`、回读打出 `MONO WROTE THIS LINE VIA QFS`、
+入口返回 29；自检 4/4，正式包 tlsd 自证 2184 ms，ISO 23709696 字节。
+详见 `docs/QK-0.3-写磁盘.md`。
+
 ## QK 0.3 读磁盘（b153）：PE 从 QFS 里读文件
 
 `mono.qe` 这一版让 PE 按 Windows 的方式读盘：`CreateFileA` → `ReadFile` → `CloseHandle`
