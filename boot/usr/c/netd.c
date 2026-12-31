@@ -749,6 +749,17 @@ static void arp_in(const unsigned char *p, int n) {
 /* ---------- IPv4 发送 ---------- */
 static unsigned char g_frame[1600];
 
+/* b155：真机上 TCP 一律超时，ICMP/UDP 都通。要判是「我们的段写错了」
+ * 还是「网络不认」，只能把发出去的那几帧原样打出来，离线逐字节验校验和。 */
+static int g_dump6;
+static void put_hex2(unsigned char b) {
+    const char *hx = "0123456789abcdef";
+    char t[2];
+    t[0] = hx[(b >> 4) & 0xF];
+    t[1] = hx[b & 0xF];
+    sys_write(1, t, 2);
+}
+
 static int ip_send(const unsigned char dm[6], const unsigned char dip[4],
                    unsigned char proto, const void *payload, int n) {
     int total = 20 + n;
@@ -771,6 +782,16 @@ static int ip_send(const unsigned char dm[6], const unsigned char dip[4],
     mcopy(ip + 16, dip, 4);
     wr16(ip + 10, fold16(sum16(ip, 20)));
     mcopy(ip + 20, payload, n);
+    if (proto == 6 && g_dump6 < 2) {
+        g_dump6++;
+        put("[netd] tcp 帧 ");
+        put_dec(14 + total);
+        put(" 字节：");
+        for (int i = 0; i < 14 + total; i++) {
+            put_hex2(f[i]);
+        }
+        put("\n");
+    }
     return tx_frame(f, 14 + total);
 }
 
@@ -1404,6 +1425,29 @@ static void frame_in(const unsigned char *f, int n) {
     if (et != 0x0800 || n < 34) return;
     unsigned char proto = f[14 + 9];
     if (proto == 6) {
+        /* b155：真机上 TCP 一律超时。先把进来的 TCP 段打出来，看看是
+         * 「对方根本没答」还是「答了、我们没接」。 */
+        static int g_tcp_in_log;
+        if (g_tcp_in_log < 4) {
+            g_tcp_in_log++;
+            put("[netd] tcp 进 ");
+            put_dec(n);
+            put(" 字节 源 ");
+            put_dec(f[14 + 12]);
+            put(".");
+            put_dec(f[14 + 13]);
+            put(".");
+            put_dec(f[14 + 14]);
+            put(".");
+            put_dec(f[14 + 15]);
+            put(" 口 ");
+            put_dec(rd16(f + 14 + 20));
+            put("→");
+            put_dec(rd16(f + 14 + 22));
+            put(" 标志 ");
+            put_dec(f[14 + 20 + 13]);
+            put("\n");
+        }
         /* b59：TCP 状态机就在本进程里，段直接进状态机，不再往环里投 */
         int ihl = (f[14] & 0xF) * 4;
         int tot = rd16(f + 14 + 2);

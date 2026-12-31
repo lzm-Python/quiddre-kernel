@@ -196,11 +196,14 @@ static int svc_serve(void) {
                 unsigned char gw[4] = {0, 0, 0, 0};
                 if (net_gateway(gw)) {
                     kprintf("[tlsd] 网关 %u.%u.%u.%u，做个 TCP 对照\n", gw[0], gw[1], gw[2], gw[3]);
+                    net_tcp_probe(gw, 53, 0);   /* 路由器的 TCP DNS，多数 dnsmasq 都开着 */
                     net_tcp_probe(gw, 80, 0);
                     net_tcp_probe(gw, 443, 0);
                 } else {
                     kprintf("[tlsd] 网关地址也没拿到，对照实验跳过\n");
                 }
+                unsigned char dns2[4] = {223, 5, 5, 5};
+                net_tcp_probe(dns2, 53, 0);   /* 公共解析器基本都开 TCP 53 */
                 unsigned char ext[4] = {104, 20, 23, 154};
                 net_tcp_probe(ext, 443, 0);
                 /* b151：这台机器的局域网把外部 UDP 53 掐了，域名解析必然失败。
