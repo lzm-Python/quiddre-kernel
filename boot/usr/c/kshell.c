@@ -31,6 +31,8 @@ static int COLS, ROWS;
 static int top_px;
 static int cx, cy;
 static int dirty;
+static int g_kfd = -1;      /* 键盘管道，看图时靠它等按键 */
+static unsigned *g_cvpx;     /* 抓画布像素的缓冲（2 MiB，用 sys_mmap 现要） */
 
 struct cell {
     char ch;
@@ -653,6 +655,156 @@ static void cmd_dmesg(void) {
     }
 }
 
+/* 把一块 ring3 画布贴到字符屏上：按比例缩放，按键返回 */
+static void draw_window(int x0, int y0, int dw, int dh, int sw, int sh, int rows) {
+    for (int j = 0; j < dh; j++) {
+        int sy = (int)((long)j * sh / dh);
+        if (sy >= rows) {
+            break;
+        }
+        const unsigned *src = g_cvpx + (unsigned long)sy * sw;
+        unsigned *dst = cv + (unsigned long)(y0 + j) * W + x0;
+        for (int i = 0; i < dw; i++) {
+            dst[i] = src[(int)((long)i * sw / dw)];
+        }
+    }
+}
+
+static void out_uint(unsigned v) {
+    char t[12];
+    int n = 0;
+    if (v == 0) {
+        t[n++] = '0';
+    }
+    while (v > 0) {
+        t[n++] = (char)('0' + v % 10);
+        v /= 10;
+    }
+    while (n > 0) {
+        putc1(t[--n]);
+    }
+}
+
+static void cmd_canvas(void) {
+    char sb[512];
+    int n = (int)sys_surface_list(sb, 512);
+    if (n <= 0) {
+        outln("canvas: no surface yet - run a .qe program first");
+        return;
+    }
+    int v[3] = {0, 0, 0};
+    int m = 0;
+    int k = 0;
+    for (; k < n; k++) {
+        char c = sb[k];
+        if (c == '\n') {
+            break;
+        }
+        if (c >= '0' && c <= '9') {
+            if (m < 3) {
+                v[m] = v[m] * 10 + (c - '0');
+            }
+        } else if (m < 2) {
+            m++;
+        }
+    }
+    int lines = 1;
+    for (int j = k; j < n; j++) {
+        if (sb[j] == '\n') {
+            lines++;
+        }
+    }
+    int tid = v[0], sw = v[1], sh = v[2];
+    if (sw <= 0 || sh <= 0) {
+        outln("canvas: bad surface size");
+        return;
+    }
+    if (!g_cvpx) {
+        g_cvpx = (unsigned *)sys_mmap((unsigned long)(2 * 1024 * 1024 + 4096), 3);
+        if (!g_cvpx) {
+            outln("canvas: no buffer");
+            return;
+        }
+    }
+    long r = sys_surface_grab(tid, g_cvpx, 2 * 1024 * 1024);
+    if (r < 0) {
+        out("canvas: grab failed ");
+        out_uint((unsigned)(-r));
+        outln("");
+        return;
+    }
+    int rows = (int)(r & 0xFFFF);
+    int gw = (int)((r >> 16) & 0xFFFF);
+    int gh = (int)((r >> 32) & 0xFFFF);
+    if (gw > 0) {
+        sw = gw;
+    }
+    if (gh > 0) {
+        sh = gh;
+    }
+
+    clear_region();
+    g_fg = C_ACC;
+    out("canvas  task ");
+    out_uint((unsigned)tid);
+    out("   ");
+    out_uint((unsigned)sw);
+    out("x");
+    out_uint((unsigned)sh);
+    out("  rows ");
+    out_uint((unsigned)rows);
+    out("/");
+    out_uint((unsigned)sh);
+    if (lines > 1) {
+        out("   (+");
+        out_uint((unsigned)(lines - 1));
+        out(" more surface)");
+    }
+    putc1('\n');
+    g_fg = C_DIM;
+    outln("press any key to go back");
+
+    /* 字符区第 0、1 行留给标题，画布从这里往下 */
+    int ty0 = top_px + 2 * FONT_H + 6;
+    int avail_h = H - ty0 - 8;
+    int avail_w = W - 16;
+    int dw, dh;
+    if (avail_w >= sw && avail_h >= sh) {
+        int s1 = avail_w / sw;
+        int s2 = avail_h / sh;
+        int sc = s1 < s2 ? s1 : s2;
+        if (sc < 1) {
+            sc = 1;
+        }
+        dw = sw * sc;
+        dh = sh * sc;
+    } else {
+        dw = avail_w < sw ? avail_w : sw;
+        dh = (int)((long)sh * dw / sw);
+        if (dh > avail_h) {
+            dh = avail_h;
+            dw = (int)((long)sw * dh / sh);
+        }
+    }
+    int x0 = (W - dw) / 2;
+    int y0 = ty0 + (avail_h - dh) / 2;
+    draw_window(x0, y0, dw, dh, sw, sh, rows);
+    blit();
+
+    /* 等一个按键（最多 20 秒，别把 shell 卡死） */
+    char kb[32];
+    for (int i = 0; i < 2000; i++) {
+        long got = g_kfd >= 0 ? (long)sys_read(g_kfd, kb, sizeof(kb)) : 0;
+        if (got > 0) {
+            break;
+        }
+        sys_sleep(10);
+    }
+    clear_region();
+    blit();
+    g_fg = C_FG;
+}
+
 static void cmd_help(void) {
     outln("ls              list files on the qfs volume");
     outln("cat FILE        print a file");
@@ -663,6 +815,7 @@ static void cmd_help(void) {
     outln("time            read the rtc");
     outln("pci             pci device list");
     outln("dmesg           kernel log tail");
+    outln("canvas          show a ring3 surface on screen");
     outln("ver             version");
     outln("clear           clear the screen");
     outln("power off|reboot");
@@ -705,6 +858,8 @@ static void run_line(void) {
         cmd_rm(line + 3);
     } else if (starts(line, "run ")) {
         cmd_run(line + 4);
+    } else if (same(line, "canvas") || same(line, "surf")) {
+        cmd_canvas();
     } else if (same(line, "tasks") || same(line, "ps")) {
         cmd_tasks();
     } else if (same(line, "time")) {
@@ -802,15 +957,15 @@ int main(void) {
     g_admin = (unsigned int)sys_fs_key();
 
     /* 驱动是 ring3 服务，按名字连；连不上就等着 */
-    int kfd = -1;
-    for (int i = 0; i < 300 && kfd < 0; i++) {
-        kfd = (int)sys_connect("kbd");
-        if (kfd < 0) {
+    
+    for (int i = 0; i < 300 && g_kfd < 0; i++) {
+        g_kfd = (int)sys_connect("kbd");
+        if (g_kfd < 0) {
             sys_sleep(10);
         }
     }
-    if (kfd >= 0) {
-        sys_set_nonblock(kfd, 1);
+    if (g_kfd >= 0) {
+        sys_set_nonblock(g_kfd, 1);
     }
 
     /* b23：命令行版也挂一个 tty 服务。桌面壳那边是把字排进窗口，
@@ -877,9 +1032,9 @@ int main(void) {
                 did = 1;
             }
         }
-        if (kfd >= 0) {
+        if (g_kfd >= 0) {
             char buf[32];
-            long n = sys_read(kfd, buf, sizeof(buf));
+            long n = sys_read(g_kfd, buf, sizeof(buf));
             if (n > 0) {
                 cursor_erase();
                 for (long i = 0; i < n; i++) {
