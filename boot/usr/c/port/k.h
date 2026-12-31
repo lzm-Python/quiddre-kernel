@@ -96,6 +96,8 @@ struct rtc_time {
 };
 int rtc_read(struct rtc_time *t);
 int net_resolve(const char *name, uint8_t ip[4], uint32_t timeout_ms);
+int net_gateway(unsigned char gw[4]);
+int net_tcp_probe(const unsigned char ip[4], unsigned short port, int *rc_out);
 int tcp_connect(const uint8_t ip[4], uint16_t port, uint32_t timeout_ms);
 int tcp_send(int idx, const void *buf, int len);
 int tcp_recv(int idx, void *buf, int cap, uint32_t timeout_ms);

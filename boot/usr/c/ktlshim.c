@@ -241,6 +241,52 @@ static int cslot(int conn) {
     return -1;
 }
 
+/* b154：把网关问出来（DHCP 结果里带着），本地 TCP 对照实验要用。 */
+int net_gateway(unsigned char gw[4]) {
+    struct qk_netipinfo ii;
+    int rc = nc_do(QK_NET_DHCP, 0, 0, &ii, (int)sizeof(ii), 2000);
+    if (rc != (int)sizeof(ii)) {
+        return 0;
+    }
+    for (int i = 0; i < 4; i++) {
+        gw[i] = ii.gw[i];
+    }
+    return 1;
+}
+
+/* b154：只做一件事——能不能把 TCP 连到某个地址的某个端口。
+ * 这不是为了连上之后收发，是为了把「网络策略不让连」和「我们的 SYN 有问题」
+ * 分开：连网关是纯二层、不经过任何出口策略；连外网地址才要过那道门。 */
+int net_tcp_probe(const unsigned char ip[4], unsigned short port, int *rc_out) {
+    unsigned char in[8];
+    unsigned char out[4];
+    for (int i = 0; i < 4; i++) {
+        in[i] = ip[i];
+    }
+    in[4] = (unsigned char)(port >> 8);
+    in[5] = (unsigned char)(port & 0xFF);
+    in[6] = 0;
+    in[7] = 0;
+    int rc = nc_do(QK_NET_TCP_OPEN, in, 8, out, 4, 4000);
+    if (rc_out) {
+        *rc_out = rc;
+    }
+    if (rc < 0) {
+        kprintf("[probe] %u.%u.%u.%u:%u 连不上 (rc %d)\n", ip[0], ip[1], ip[2], ip[3],
+                (unsigned)port, rc);
+        return 0;
+    }
+    int conn = (int)out[0];
+    unsigned char c[4];
+    c[0] = (unsigned char)conn;
+    c[1] = 0;
+    c[2] = 0;
+    c[3] = 0;
+    nc_do(QK_NET_TCP_CLOSE, c, 4, 0, 0, 2000);
+    kprintf("[probe] %u.%u.%u.%u:%u 连得上\n", ip[0], ip[1], ip[2], ip[3], (unsigned)port);
+    return 1;
+}
+
 int tcp_connect(const uint8_t ip[4], uint16_t port, uint32_t timeout_ms) {
     unsigned char in[8];
     unsigned char out[4];

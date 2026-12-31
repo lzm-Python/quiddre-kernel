@@ -190,6 +190,19 @@ static int svc_serve(void) {
                         dip[0], dip[1], dip[2], dip[3], dd);
             } else {
                 kprintf("[tlsd] 自证解析失败，%lu ms\n", dd);
+                /* b154：解析不通不等于路不通。这里跑一次对照实验：
+                 *   连网关（纯二层，不过出口策略） vs 连外网地址（要过那道门）。
+                 * 两个结果一对照，就知道该修我们的栈还是该去找网络。 */
+                unsigned char gw[4] = {0, 0, 0, 0};
+                if (net_gateway(gw)) {
+                    kprintf("[tlsd] 网关 %u.%u.%u.%u，做个 TCP 对照\n", gw[0], gw[1], gw[2], gw[3]);
+                    net_tcp_probe(gw, 80, 0);
+                    net_tcp_probe(gw, 443, 0);
+                } else {
+                    kprintf("[tlsd] 网关地址也没拿到，对照实验跳过\n");
+                }
+                unsigned char ext[4] = {104, 20, 23, 154};
+                net_tcp_probe(ext, 443, 0);
                 /* b151：这台机器的局域网把外部 UDP 53 掐了，域名解析必然失败。
                  * 自证要分得清「TCP/TLS 不通」和「域名解析不通」，所以解析失败时
                  * 退到 example.com 的一个字面地址，只验握手与取页这一截。 */
