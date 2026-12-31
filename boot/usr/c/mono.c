@@ -1,14 +1,16 @@
 /* mono.qe —— QK 0.3 的 MONO 兼容层
  *
- * 第一块（b148）只做"读懂"：DOS 头、PE 签名、COFF 头、PE32+ 可选头、段表。
- * 第二块（b149，本版）：真的把它装进地址空间并跳到入口——按段拷体、
- * 按 .reloc 做 DIR64 重定位、调用入口。样本自己用 int 0x80 写串口，再 ret 回来。
+ * b148/b149 已经能：读头、按段拷体、按 .reloc 修 DIR64、跳到入口。
+ * 这一版（b161）补的是"导入表"——真程序不可能不调 Win32：
  *
- * 仍然不做的：导入表、TLS 回调、异常表、Win32 调用。样本刻意不带导入表，
- * 为的是先把"装载 + 重定位 + 执行"这条链走通，再去啃真程序。
+ *   1. 走 Import Directory（数据目录 1），逐条读 ILT，拿到 DLL 名与函数名
+ *   2. 按名字查 kernel32 的最小桩表，把地址写进 IAT（IAT 可以被重定位影响，
+ *      所以写地址用的是装载后的实际基址 actual + RVA）
+ *   3. 桩函数自己用一段顶层 asm 把 Win64 调用约定（rcx/rdx/r8/r9）搬成
+ *      QK 的 SysV 口径（rdi/rsi/rdx/rcx），再 jmp 进 C 实现——
+ *      这样 PE 里的 call [IAT] 就是真的在调函数，不是打补丁跳回去。
  *
- * 注意：样本的机器码走 QK 的 int 0x80（rax=nr、rdi/rsi/rdx 三参），不是 Win32。
- * 它是"QK 里能跑的 PE"，离"Windows 程序"还差一层 API。
+ * 仍然不做的：TLS 回调、异常表（SEH）、user32/gdi32、DLL 依赖递归。
  */
 #include "libc.h"
 
@@ -50,6 +52,102 @@ static void pdec(long v) {
 }
 
 #define MAXSEC 16
+
+/* 段表放全局：导入表、重定位都要按 RVA 找文件偏移，用同一份最省事 */
+static unsigned g_sva[MAXSEC], g_svs[MAXSEC], g_srs[MAXSEC], g_srp[MAXSEC];
+static unsigned g_nsec;
+
+static unsigned rva2off(unsigned rva, int *ok) {
+    for (unsigned i = 0; i < g_nsec; i++) {
+        unsigned sz = g_svs[i] ? g_svs[i] : g_srs[i];
+        if (rva >= g_sva[i] && rva < g_sva[i] + sz) {
+            if (ok) *ok = 1;
+            return g_srp[i] + (rva - g_sva[i]);
+        }
+    }
+    if (ok) *ok = 0;
+    return 0;
+}
+
+static int name_eq(const char *a, const char *b) {
+    int i = 0;
+    while (a[i] && b[i]) {
+        if (a[i] != b[i]) return 0;
+        i++;
+    }
+    return a[i] == 0 && b[i] == 0;
+}
+
+/* ---------------- kernel32 极小子集 ----------------
+ * 注意：这三支的"外面那一层"在 asm 里，接收的是 Win64 口径的 rcx/rdx/r8/r9；
+ * 进了 C 就是 QK 自己的 SysV 口径。返回 int 语义也按 Win32 来：成功 1，失败 0。
+ */
+long qk_k32_get_std_handle(long which) {
+    (void)which;   /* STD_OUTPUT_HANDLE / STD_ERROR_HANDLE 一律回 1，串口/终端是同一个 */
+    return 1;
+}
+
+long qk_k32_write_file(long h, const void *buf, long n, long *written) {
+    if (n < 0) {
+        n = 0;
+    }
+    long rc = sys_write((int)h, buf, (size_t)n);
+    if (written) {
+        *written = rc < 0 ? 0 : rc;
+    }
+    return rc < 0 ? 0 : 1;
+}
+
+long qk_k32_exit_process(long code) {
+    sys_exit((int)code);
+    return 0;
+}
+
+void k32_GetStdHandle(void);
+void k32_WriteFile(void);
+void k32_ExitProcess(void);
+
+__asm__(
+".text\n"
+".globl k32_GetStdHandle\n"
+".type k32_GetStdHandle,@function\n"
+"k32_GetStdHandle:\n\t"
+"movq %rcx, %rdi\n\t"
+"jmp qk_k32_get_std_handle\n"
+".globl k32_WriteFile\n"
+".type k32_WriteFile,@function\n"
+"k32_WriteFile:\n\t"
+"movq %rcx, %rdi\n\t"
+"movq %rdx, %rsi\n\t"
+"movq %r8, %rdx\n\t"
+"movq %r9, %rcx\n\t"
+"jmp qk_k32_write_file\n"
+".globl k32_ExitProcess\n"
+".type k32_ExitProcess,@function\n"
+"k32_ExitProcess:\n\t"
+"movq %rcx, %rdi\n\t"
+"jmp qk_k32_exit_process\n"
+);
+
+struct k32_ent {
+    const char *nm;
+    void (*fn)(void);
+};
+
+static const struct k32_ent g_k32[] = {
+    { "GetStdHandle", k32_GetStdHandle },
+    { "WriteFile", k32_WriteFile },
+    { "ExitProcess", k32_ExitProcess },
+};
+
+static void *k32_lookup(const char *nm) {
+    for (unsigned i = 0; i < sizeof(g_k32) / sizeof(g_k32[0]); i++) {
+        if (name_eq(nm, g_k32[i].nm)) {
+            return (void *)g_k32[i].fn;
+        }
+    }
+    return 0;
+}
 
 static int load_image(const unsigned char *f, int len, int force_shift) {
     p("[mono] 样本 "); pdec(len); p(" 字节\n");
@@ -117,7 +215,8 @@ static int load_image(const unsigned char *f, int len, int force_shift) {
         p("[mono] 段表越界\n");
         return 7;
     }
-    unsigned sva[MAXSEC], svs[MAXSEC], srs[MAXSEC], srp[MAXSEC];
+    unsigned *sva = g_sva, *svs = g_svs, *srs = g_srs, *srp = g_srp;
+    g_nsec = nsec;
     int code_ok = 0;
     for (unsigned i = 0; i < nsec; i++) {
         const unsigned char *s = sec + i * 40;
@@ -252,6 +351,76 @@ static int load_image(const unsigned char *f, int len, int force_shift) {
     } else {
         p("[mono] 没有重定位表");
         p(delta ? "，偏差不为零——按首选地址假设跑，可能是坏的\n" : "，偏差为零，可以直接跑\n");
+    }
+
+    /* ---------- 四点半、导入表 ---------- */
+    unsigned imp_rva = rd32(opt + 112 + 1 * 8);
+    unsigned imp_sz = rd32(opt + 112 + 1 * 8 + 4);
+    unsigned imp_cnt = 0;
+    if (imp_rva && imp_sz) {
+        int ok = 0;
+        unsigned doff = rva2off(imp_rva, &ok);
+        if (!ok) {
+            p("[mono] 导入目录找不到位置\n");
+            return 14;
+        }
+        for (unsigned di = 0;; di++) {
+            const unsigned char *d = f + doff + di * 20;
+            if (doff + di * 20 + 20 > (unsigned)len) {
+                p("[mono] 导入描述符越界\n");
+                return 14;
+            }
+            unsigned ilt_rva = rd32(d), name_rva = rd32(d + 12), iat_rva = rd32(d + 16);
+            if (!ilt_rva && !name_rva && !iat_rva) {
+                break;
+            }
+            if (!ilt_rva) {
+                ilt_rva = iat_rva;
+            }
+            int ok2 = 0;
+            unsigned noff = rva2off(name_rva, &ok2);
+            if (!ok2) {
+                p("[mono] DLL 名越界\n");
+                return 15;
+            }
+            p("[mono] 导入 "); p((const char *)(f + noff)); p("\n");
+            int ok3 = 0;
+            unsigned loff = rva2off(ilt_rva, &ok3);
+            if (!ok3) {
+                p("[mono] ILT 越界\n");
+                return 15;
+            }
+            unsigned slot = iat_rva ? iat_rva : ilt_rva;
+            for (unsigned k = 0;; k++) {
+                unsigned long long ent = rd64(f + loff + k * 8);
+                if (!ent) {
+                    break;
+                }
+                if (ent & 0x8000000000000000ull) {
+                    p("[mono] 按序号导入这一版不做\n");
+                    return 16;
+                }
+                int ok4 = 0;
+                unsigned hoff = rva2off((unsigned)ent, &ok4);
+                if (!ok4) {
+                    p("[mono] 导入名越界\n");
+                    return 15;
+                }
+                const char *nm = (const char *)(f + hoff + 2);   /* 跳过 2 字节 hint */
+                void *fn = k32_lookup(nm);
+                p("[mono]   "); p(nm); p(" -> ");
+                if (!fn) {
+                    p("没有对应的桩\n");
+                    return 17;
+                }
+                phex((unsigned long long)fn); p("\n");
+                *(unsigned long long *)(actual + slot + k * 8) = (unsigned long long)fn;
+                imp_cnt++;
+            }
+        }
+        p("[mono] 导入 "); pdec((long)imp_cnt); p(" 项，已全部写进 IAT\n");
+    } else {
+        p("[mono] 没有导入表（纯 QK 样本）\n");
     }
 
     /* ---------- 五、跳进去 ---------- */
