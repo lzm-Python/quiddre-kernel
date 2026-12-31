@@ -34,7 +34,8 @@ UC_OBJS  := $(UCDIR)/crt0.o $(UCDIR)/libc.o
 UC_PROGS := fsw ipc ipc-child kbtest block kbdsvc kbcli moused mousecli fsd paint hi wm fut thr kshell dsk demo qbrowser netd drvprobe cowtest tlsd fdtest mtest exchild extest drvhost drvusb mono
 # b115：程序必须跟着头文件一起重编。之前只盯 .c，改了字库/接口的头文件后
 # 老二进制一直留在包里，历史调试打印就是这么混进真机镜像的。
-UC_HDRS  := $(wildcard boot/usr/c/*.h)
+UC_HDRS  := $(wildcard boot/usr/c/*.h) include/qkui.h include/qkwm.h
+WM_HDRS  := include/qkui.h include/qkwm.h
 UC_QES   := $(patsubst %,$(UCDIR)/%.qe,$(UC_PROGS))
 
 # 第十七批：所有程序都内嵌进内核，sys_spawn 只按名字查内存表，不再碰盘
@@ -74,7 +75,7 @@ $(UCDIR)/tlsd.qe: $(UCDIR)/tlsd.o $(UCDIR)/ktls.o $(UCDIR)/ktlshim.o $(UC_OBJS) 
 		-o $@ $(UC_OBJS) $(UCDIR)/tlsd.o $(UCDIR)/ktls.o $(UCDIR)/ktlshim.o
 
 # QK 0.3：wmcore 是桌面壳的外壳观感层，随 dsk.qe 一起进包
-$(UCDIR)/wmcore.o: boot/usr/c/wmcore.c include/qkui.h boot/usr/c/libc.h
+$(UCDIR)/wmcore.o: boot/usr/c/wmcore.c $(WM_HDRS) boot/usr/c/libc.h
 	@mkdir -p $(UCDIR)
 	$(CC) $(UCFLAGS) -c -o $@ $<
 

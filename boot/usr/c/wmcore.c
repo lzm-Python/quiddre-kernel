@@ -78,15 +78,16 @@ int qk_shell_from_env(void) {
  * Ma 把红绿灯放左边、顺序按关/缩/放；其余三壳放右边、顺序按缩/放/关。
  */
 static const struct wm_decor g_dec[QK_SHELL_N] = {
-    { "W  直角办公",  10, 0, 22, 9, 0, 0, { 2, 1, 0 } },
-    { "Ma 红绿灯左置", 22, 1, 20, 6, 1, 1, { 1, 2, 0 } },
-    { "Ub 紫夜圆环",  13, 0, 22, 9, 0, 0, { 2, 1, 0 } },
-    { "Ho 胶囊端口",  26, 0, 22, 9, 2, 1, { 2, 1, 0 } },
+    /* shell 名字       角 左 距 径 风格 居中 槽位         标题条底色 贴边    阈值 */
+    { "W  直角办公",    10, 0, 22, 9, 0, 0, { 2, 1, 0 }, 0x16243Cu, WM_SNAP_HALF,  20 },
+    { "Ma 红绿灯左置",   22, 1, 20, 6, 1, 1, { 1, 2, 0 }, 0x16243Cu, WM_SNAP_FULL,  18 },
+    { "Ub 橙色 Yaru",   13, 0, 22, 8, 3, 0, { 2, 1, 0 }, 0x2C0F14u, WM_SNAP_GNOME, 20 },
+    { "Ho 胶囊端口",     26, 0, 22, 9, 2, 1, { 2, 1, 0 }, 0x16243Cu, WM_SNAP_CARD,  22 },
 };
 
 /* shell < 0 表示没指定壳：给一份和原来一模一样的装饰，升级不换脸 */
 static const struct wm_decor g_dec_legacy = {
-    "legacy 原样", 14, 0, 22, 9, 0, 0, { 2, 1, 0 }
+    "legacy 原样", 14, 0, 22, 9, 0, 0, { 2, 1, 0 }, 0x16243Cu, WM_SNAP_NONE, 20
 };
 
 void wm_decor_get(int shell, struct wm_decor *d) {

@@ -3057,6 +3057,20 @@ static void draw_port(struct win *w, const struct wm_decor *d, int kind, int hot
         }
         return;
     }
+    if (d->style == 3) {
+        /* Yaru：暖色底 + 强调色环，hover 才亮，关闭转红 */
+        unsigned edge = hot ? (kind == 2 ? 0xFF6E6Eu : C_ACCENT) : 0x8A5A52u;
+        for (int j = -r; j <= r; j++) {
+            for (int i = -r; i <= r; i++) {
+                if (i * i + j * j <= r * r) {
+                    blend_px(px + i, py + j, hot ? 0x3A1A16u : 0x2A1216u, 236);
+                }
+            }
+        }
+        draw_ring(px, py, r, 1, edge, hot ? 200 : 120);
+        port_glyph(px, py, kind, maxed, hot ? 0xFFEDE6u : 0xD8B8AEu);
+        return;
+    }
     if (d->style == 2) {
         int rr = r + 1;
         for (int j = -rr; j <= rr; j++) {
@@ -3071,6 +3085,72 @@ static void draw_port(struct win *w, const struct wm_decor *d, int kind, int hot
         return;
     }
     port_pill(px, py, kind, maxed, hot);
+}
+
+/* QK 0.3：贴边策略也交给壳。松手时按壳的规矩把窗口摆好，
+   不是所有系统都"拖到边上就半屏"——Ma 是顶到上边放满，Ho 是留边的卡片。 */
+static void snap_release(int i) {
+    struct wm_decor d;
+    wm_decor_get(g_shell_set ? g_shell : -1, &d);
+    if (d.snap == WM_SNAP_NONE) {
+        return;
+    }
+    struct win *w = &wins[i];
+    int top = TB;
+    int bot = H - TASKBAR;
+    int th = d.snap_px;
+    int x0 = w->x, y0 = w->y;
+    int half = (W - 12) / 2;
+    int full_h = bot - top - 8;
+
+    if (d.snap == WM_SNAP_HALF || d.snap == WM_SNAP_GNOME) {
+        if (x0 <= th) {
+            w->x = 4;
+            w->y = top;
+            w->w = half;
+            w->h = full_h;
+            w->maxed = 0;
+            return;
+        }
+        if (x0 + w->w >= W - th) {
+            w->w = half;
+            w->x = W - half - 4;
+            w->y = top;
+            w->h = full_h;
+            w->maxed = 0;
+            return;
+        }
+    }
+    if ((d.snap == WM_SNAP_FULL || d.snap == WM_SNAP_GNOME) && y0 <= top + th) {
+        w->x = 4;
+        w->y = top;
+        w->w = W - 8;
+        w->h = full_h;
+        w->maxed = 0;
+        return;
+    }
+    if (d.snap == WM_SNAP_CARD) {
+        /* 卡片式：贴边留 16，永远四周有缝，像浮在桌面上 */
+        int pad = 16;
+        if (x0 < pad) {
+            w->x = pad;
+        }
+        if (x0 + w->w > W - pad) {
+            w->x = W - pad - w->w;
+            if (w->x < pad) {
+                w->x = pad;
+            }
+        }
+        if (y0 < top + 8) {
+            w->y = top + 8;
+        }
+        if (y0 + w->h > bot - 8) {
+            w->y = bot - 8 - w->h;
+            if (w->y < top + 8) {
+                w->y = top + 8;
+            }
+        }
+    }
 }
 
 static void draw_window_frame(struct win *w, int focused) {
@@ -3088,8 +3168,8 @@ static void draw_window_frame(struct win *w, int focused) {
     /* 标题条：顶部圆角 + 直边补齐。标题条只有 28 高，圆角超过它就会咬出缺口，
        所以这里单给一个上限，窗口本体仍然按壳的大圆角走。 */
     int br = r > 26 ? 26 : r;
-    blend_round(w->x, w->y, w->w, 28, br, 0x16243Cu, 238);
-    blend_rect(w->x, w->y + 26, w->w, 12, 0x16243Cu, 238);
+    blend_round(w->x, w->y, w->w, 28, br, d.bar, 238);
+    blend_rect(w->x, w->y + 26, w->w, 12, d.bar, 238);
     blend_rect(w->x + 16, w->y + 38, w->w - 32, 1, 0x78AAFFu, focused ? 54 : 30);
 
     /* 1px 冷蓝描边 */
@@ -7207,6 +7287,17 @@ int main(void) {
             changed = 1;
         }
         if (!(cbtn & 1)) {
+            if (g_drag) {
+                int di = g_drag - 1;
+                struct win *dw = &wins[di];
+                int mo_x = dw->x, mo_y = dw->y, mo_w = dw->w, mo_h = dw->h;
+                snap_release(di);
+                if (dw->x != mo_x || dw->y != mo_y || dw->w != mo_w || dw->h != mo_h) {
+                    pd_rect(mo_x - 24, mo_y - 24, mo_x + mo_w + 24, mo_y + mo_h + 24);
+                    pd_rect(dw->x - 24, dw->y - 24, dw->x + dw->w + 24, dw->y + dw->h + 24);
+                    changed = 1;
+                }
+            }
             g_drag = 0;
             g_rsz = 0;
         }
