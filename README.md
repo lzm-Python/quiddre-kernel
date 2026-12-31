@@ -523,6 +523,26 @@ APIC/IOAPIC 接管中断（8259 退回备用）、内核堆自旋锁、dmesg 环
 
 代码以 MIT 许可证开源，见 `LICENSE`。
 
+## QK 0.3 真链接器 PE（b156）：GNU ld 链出来的东西能装能跑
+
+手写字节拼的 PE 不算"别人的编译器产物"，这版拿真工具链做了一次：gcc 编 ELF 目标，
+`ld -m i386pep` 直接链成 PE32+。mingw 装不上（apt 源被内网代理挡在 192.168.254.x），
+但 binutils 的 ld 带 PE 模拟器，所以这条路走得通，缺的只是 `dlltool` 生成的导入库。
+
+两个必须加的开关：`-mcmodel=large`（ImageBase 0x140000000 超出 32 位有符号绝对寻址，
+不然链接器报 relocation truncated），以及 `objcopy` 删掉 `.comment`/`.note.*`
+（ld 把 `.comment` 摆到 0x200000000，在 ImageBase 之外两 GiB，按段拷体会踩空）。
+成品四段：`.text 0x1000 / .rodata 0x2000 / .idata 0x3000(空) / .reloc 0x4000`，
+SizeOfImage 0x5000，4807 字节。
+
+mono 加第五轮 `run_from_disk("real.exe")`。它放在最后，因为真 PE 末尾是 `exit(0)`，
+一调 mono 任务就结束了。实测装载到 0x140000000，打出「REAL.EXE 由 GNU ld 直接链接出来，
+mono 装起来了」，然后 `[user] mono exit(0)`。
+
+顺带修了 fdtest 的误判：句柄池是全局的，mono 在这项自检跑到一半被 exit 带走时，池子从
+28 掉到 26，原判据 `leaked != before` 会当成泄漏。改成只抓"多出来"，少了打印一句说明。
+自检回到 4/4。详见 `docs/QK-0.3-真链接器-PE.md`。
+
 ## QK 0.3 从盘上装 exe（b155）：mono 不再只认内置样本
 
 盘上放了一份 `demo.exe`，`mono` 按名字把整份文件读进 1 MiB mmap 缓冲（每次 3000 字节

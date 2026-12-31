@@ -402,6 +402,33 @@ static int read_all(const char *name, unsigned char *dst, unsigned int cap) {
     return (int)off;
 }
 
+static int load_image(const unsigned char *f, int len, int force_shift);
+
+/* 从盘上按名字装一份 PE：绕过内置样本，整份读进 mmap 缓冲再交给装载器。 */
+static int run_from_disk(const char *name) {
+    unsigned char *buf = (unsigned char *)sys_mmap(1u << 20, 7);
+    if (!buf) {
+        p("[mono] 拿不到 1 MiB 缓冲\n");
+        return 18;
+    }
+    int n = read_all(name, buf, 1u << 20);
+    if (n <= 0) {
+        p("[mono] 盘上没有 ");
+        p(name);
+        p("，码 ");
+        pdec(n);
+        p("\n");
+        sys_munmap(buf, 1u << 20);
+        return 19;
+    }
+    p("[mono] 盘上读到 ");
+    pdec(n);
+    p(" 字节\n");
+    int rc = load_image(buf, n, 0);
+    sys_munmap(buf, 1u << 20);
+    return rc;
+}
+
 /* CreateFileA(name, access)：只记名字与偏移，返回伪句柄（下标 + 0x100）；满了给 -1
  *（就是 Windows 的 INVALID_HANDLE_VALUE 那个值）。句柄不从 1 起，是因为
  * Windows 把 1/2 留给了标准输出——b154 第一版就栽在这儿：写句柄 1 被当 stdout。 */
@@ -1067,22 +1094,7 @@ int main(void) {
             p(")");
         }
         p("\n");
-        unsigned char *buf = (unsigned char *)sys_mmap(1u << 20, 7);
-        if (!buf) {
-            p("[mono] 拿不到 1 MiB 缓冲\n");
-            return 18;
-        }
-        int n = read_all("demo.exe", buf, 1u << 20);
-        if (n <= 0) {
-            p("[mono] 盘上没有 demo.exe，码 ");
-            pdec(n);
-            p("\n");
-            return 19;
-        }
-        p("[mono] 盘上读到 ");
-        pdec(n);
-        p(" 字节\n");
-        int r4 = load_image(buf, n, 0);
+        int r4 = run_from_disk("demo.exe");
         if (r4 != 0) {
             p("[mono] 第四轮失败，码 ");
             pdec(r4);
@@ -1090,7 +1102,17 @@ int main(void) {
             return r4;
         }
         p("[mono] 第四轮装的是盘上那份，不是内置样本\n");
-        sys_munmap(buf, 1u << 20);
+    }
+
+    /* 第五轮：真链接器产物。gcc 编 ELF 目标，GNU ld 用 i386pep 直接链成 PE32+，
+     * 节表、对齐、.idata/.reloc 全是链接器排的。它自己 int 0x80 写串口再 exit，
+     * 所以 em 这一轮跑完 mono 就跟着结束了，是最后一件。 */
+    p("[mono] === 第五轮：GNU ld 链出来的真 PE ===\n");
+    {
+        int r5 = run_from_disk("real.exe");
+        p("[mono] 第五轮返回 ");
+        pdec(r5);
+        p("（真 PE 自己 exit 的话不会回到这里）\n");
     }
     return 0;
 }

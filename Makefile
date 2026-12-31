@@ -164,13 +164,26 @@ $(USRDIR)/%.qe: $(USRDIR)/%.o boot/usr/usr.ld
 
 usr: $(USER_QES) $(UC_QES)
 
+# 真链接器产出的 PE：gcc 编 ELF 目标，GNU ld 用 i386pep 直接链接成 PE32+。
+# 这台机器装不上 mingw（apt 源被内网代理挡），但 binutils 的 ld 带 PE 目标，
+# 所以"真编译器/真链接器产物"这条路还走得通，只是没有导入库（要 dlltool）。
+$(UCDIR)/real.exe: tools/petest/real.c
+	@mkdir -p $(UCDIR)
+	gcc -c -O1 -fno-stack-protector -fno-pic -mcmodel=large -mno-red-zone \
+		-fno-asynchronous-unwind-tables -o $(UCDIR)/real.o tools/petest/real.c
+	objcopy -R .comment -R .note.gnu.property -R .note.gnu.build-id -R .eh_frame \
+		$(UCDIR)/real.o $(UCDIR)/real2.o
+	ld -m i386pep -e entry -o $@ $(UCDIR)/real2.o 2>/dev/null || \
+		ld -m i386pep -e entry -o $@ $(UCDIR)/real2.o
+	@echo "built $@ ($$(stat -c%s $@) bytes)"
+
 $(UCDIR)/demo.exe: tools/mkpe.py
 	@mkdir -p $(UCDIR)
 	python3 tools/mkpe.py --exe $@
 
-$(QFS): usr tools/mkfs_qfs.py $(UCDIR)/demo.exe
+$(QFS): usr tools/mkfs_qfs.py $(UCDIR)/demo.exe $(UCDIR)/real.exe
 	python3 tools/mkfs_qfs.py --out $(QFS) --size-mb 16 --dir $(USRDIR) \
-		--add readme.txt:tools/qfs-readme.txt --add demo.exe:$(UCDIR)/demo.exe \
+		--add readme.txt:tools/qfs-readme.txt --add demo.exe:$(UCDIR)/demo.exe --add real.exe:$(UCDIR)/real.exe \
 		$(foreach q,$(UC_QES),--add $(notdir $(q)):$(q))
 
 qfs: $(QFS)
