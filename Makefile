@@ -198,13 +198,23 @@ $(UCDIR)/real3.exe: tools/petest/real3.c $(UCDIR)/libk32.a
 	ld -m i386pep -e entry -o $@ $(UCDIR)/real3b.o -L$(UCDIR) -lk32
 	@echo "built $@ ($$(stat -c%s $@) bytes)"
 
+# 同一个 import library，这次把一整套常用 KERNEL32 名字都用上。
+$(UCDIR)/real4.exe: tools/petest/real4.c $(UCDIR)/libk32.a
+	@mkdir -p $(UCDIR)
+	gcc -c -O1 -fno-stack-protector -fno-pic -mcmodel=large -mno-red-zone \
+		-fno-asynchronous-unwind-tables -o $(UCDIR)/real4.o tools/petest/real4.c
+	objcopy -R .comment -R .note.gnu.property -R .note.gnu.build-id -R .eh_frame \
+		$(UCDIR)/real4.o $(UCDIR)/real4b.o
+	ld -m i386pep -e entry -o $@ $(UCDIR)/real4b.o -L$(UCDIR) -lk32
+	@echo "built $@ ($$(stat -c%s $@) bytes)"
+
 $(UCDIR)/demo.exe: tools/mkpe.py
 	@mkdir -p $(UCDIR)
 	python3 tools/mkpe.py --exe $@
 
-$(QFS): usr tools/mkfs_qfs.py $(UCDIR)/demo.exe $(UCDIR)/real.exe $(UCDIR)/real3.exe
+$(QFS): usr tools/mkfs_qfs.py $(UCDIR)/demo.exe $(UCDIR)/real.exe $(UCDIR)/real3.exe $(UCDIR)/real4.exe
 	python3 tools/mkfs_qfs.py --out $(QFS) --size-mb 16 --dir $(USRDIR) \
-		--add readme.txt:tools/qfs-readme.txt --add demo.exe:$(UCDIR)/demo.exe --add real.exe:$(UCDIR)/real.exe --add real3.exe:$(UCDIR)/real3.exe \
+		--add readme.txt:tools/qfs-readme.txt --add demo.exe:$(UCDIR)/demo.exe --add real.exe:$(UCDIR)/real.exe --add real3.exe:$(UCDIR)/real3.exe --add real4.exe:$(UCDIR)/real4.exe \
 		$(foreach q,$(UC_QES),--add $(notdir $(q)):$(q))
 
 qfs: $(QFS)

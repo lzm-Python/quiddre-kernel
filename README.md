@@ -523,6 +523,27 @@ APIC/IOAPIC 接管中断（8259 退回备用）、内核堆自旋锁、dmesg 环
 
 代码以 MIT 许可证开源，见 `LICENSE`。
 
+## QK 0.3 命令行与常用桩（b158）：能点名装任意 exe
+
+`sys_args`（27 号）一直躺在内核里没接。这版接上：mono 的参数首词是 `*.exe` 就装它，
+整行原样当命令行（`GetCommandLineA` 交的就是这行）；没点名才跑自检那几轮。
+自证不靠手敲——mono 读盘上的自己再 `spawn_image(img, len, "real4.exe")`，
+子实例的 `sys_args` 真的读到 `real4.exe`，走的是内核全链路。
+
+同时补了十五个 KERNEL32 名字：`GetStdHandle`、`WriteConsoleA`、`Sleep`、`GetTickCount`、
+`VirtualAlloc`/`VirtualFree`、`GetCommandLineA`、`GetModuleHandleA`、
+`GetLastError`/`SetLastError`、`lstrlenA`、`ExitThread`、
+`GetProcessHeap`/`HeapAlloc`/`HeapFree`，全走 QK32_CALL，内核 syscall 号一个字没动。
+
+三个坑：`STD_OUTPUT_HANDLE` 是 `0xFFFFFFF5`，桩里读成 64 位 `long` 就成了 4294967285，
+比 `-11` 永远不成立、整行静默不输出；`GetCommandLineA` 起初是空串（init 拉起没参数）；
+512 字节输出缓冲被中文撑爆、`pc()` 到上限静默丢字符，把一段判据吞掉。
+
+判据：子实例打出「命令行点名装：real4.exe」，`Sleep(30)` 差 30 ms、`VirtualAlloc` 给
+`0x4100000` 且写 0x514b4d4f4e4f 读回校验过、`GetModuleHandleA(0)=0x140000000`、
+`GetCommandLineA="real4.exe"`、`lstrlenA=9`，父收尸退出码 0；自检 4/4；
+正式包 tlsd 1466 ms。细节见 `docs/QK-0.3-命令行与常用桩.md`。
+
 ## QK 0.3 导入库（b157）：gcc 代码走 IAT 调到位
 
 上一版缺的是 import library——`dlltool` 装不上，mingw 也装不上。这版反过来做：

@@ -13,6 +13,7 @@ void entry(void) {
     while (msg[n]) n++;
     unsigned w = 0;
     ((fn_writefile)__imp_WriteFile)((void *)1, msg, (unsigned)n, &w, 0);
-    ((fn_exitprocess)__imp_ExitProcess)(0);
-    for (;;) {}
+    (void)w;
+    /* 这一轮写完整就返回，把 ExitProcess 留给最后一轮（real4）收尾，
+     * 否则 mono 会被它带走，后面的轮次跑不到。 */
 }

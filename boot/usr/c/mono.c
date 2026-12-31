@@ -31,6 +31,10 @@
 extern const unsigned char g_pe_sample[];
 extern const int g_pe_sample_len;
 
+/* GetCommandLineA 交出去的那一行：命令行点名就用原行，否则退成程序名。 */
+static char g_cmdline[160] = "";
+static int g_cmdline_fixed;
+
 static unsigned rd16(const unsigned char *p) { return (unsigned)p[0] | ((unsigned)p[1] << 8); }
 static unsigned rd32(const unsigned char *p) {
     return (unsigned)p[0] | ((unsigned)p[1] << 8) | ((unsigned)p[2] << 16) | ((unsigned)p[3] << 24);
@@ -424,6 +428,16 @@ static int run_from_disk(const char *name) {
     p("[mono] 盘上读到 ");
     pdec(n);
     p(" 字节\n");
+    /* 没人在命令行上点名的时候，命令行就当成"这个名字"——真程序的
+     * GetCommandLineA 至少不该是空串。 */
+    if (!g_cmdline_fixed) {
+        int k = 0;
+        while (name[k] && k < 150) {
+            g_cmdline[k] = name[k];
+            k++;
+        }
+        g_cmdline[k] = 0;
+    }
     int rc = load_image(buf, n, 0);
     sys_munmap(buf, 1u << 20);
     return rc;
@@ -623,6 +637,135 @@ __attribute__((naked)) static int pe_findclose(void) {
             "ret");
 }
 
+/* ---------- 第二拨 KERNEL32 桩（b158） ----------
+ * 真程序一开局问的就这几样：标准输出句柄、时钟、睡眠、一页虚拟内存、命令行、
+ * 自己的模块基址、最后错误码。每样都是一句话能办完，但没有就寸步难行。
+ * 全走 QK32_CALL（回 C 里办），一个内核 syscall 号都没新增。 */
+static int sl(const char *s);
+/* 当前装着的镜像基址：GetModuleHandleA 要它，bail() 也要它，所以提前到桩前面。 */
+static unsigned long long g_img;
+static int qk32_writefile(long h, const unsigned char *buf, unsigned int n, unsigned int *written);
+
+static int g_lasterr;
+static void *g_heap;
+static unsigned long g_heap_used, g_heap_cap;
+
+static void qk32_sleep(long ms) { sys_sleep((int)ms); }
+static unsigned long qk32_tick(void) { return sys_uptime(); }
+static long qk32_stdhandle(long n) {
+    /* nStdHandle 是 DWORD：STD_OUTPUT_HANDLE 叫 0xFFFFFFF5，传进来高位是零，
+     * 看着像个正整数。先截成 32 位有符号再比，别被 4294967285 骗了。 */
+    int s = (int)n;
+    if (s == -10 || s == -12) return 1;   /* STD_OUTPUT / STD_ERROR -> 串口 */
+    if (s == -11) return 2;               /* STD_INPUT 就先当个号，本版没键盘 */
+    return 0;
+}
+static int qk32_writeconsole(long h, const unsigned char *buf, unsigned n, unsigned *w) {
+    return qk32_writefile(h, buf, n, w);
+}
+static void *qk32_valloc(unsigned long long at, unsigned long long size,
+                         unsigned long long type, unsigned long long prot) {
+    (void)at; (void)type; (void)prot;
+    if (size == 0 || size > (64ull << 20)) return 0;
+    return sys_mmap((unsigned long)((size + 4095) & ~4095ull), 3);
+}
+static long qk32_vfree(unsigned long long at, unsigned long long size, unsigned long long type) {
+    (void)type;
+    if (!at) return 0;
+    return sys_munmap((void *)at, (unsigned long)((size ? (size + 4095) & ~4095ull : 4096)));
+}
+static char *qk32_cmdline(void) { return g_cmdline; }
+static unsigned long long qk32_modhandle(const char *name) { (void)name; return g_img; }
+static int qk32_getlasterr(void) { return g_lasterr; }
+static int qk32_setlasterr(long e) { g_lasterr = (int)e; return 0; }
+static int qk32_lstrlen(const char *s) { return sl(s); }
+static int qk32_exitthread(long code) { sys_exit((int)code); return 0; }
+
+/* 进程堆：一次要 128 KiB 自己 bump，HeapFree 只当"收到了"。真程序的小分配九成
+ * 落在这里，够用；要精确回收就等后面做真堆。 */
+static long qk32_processheap(void) { return 1; }
+static void *qk32_heapalloc(long heap, long flags, unsigned long long size) {
+    (void)heap; (void)flags;
+    if (!g_heap) {
+        g_heap_cap = 131072;
+        g_heap = sys_mmap(g_heap_cap, 3);
+        if (!g_heap) return 0;
+    }
+    unsigned long long need = (size + 15) & ~15ull;
+    if (g_heap_used + need > g_heap_cap) return 0;
+    void *r = (char *)g_heap + g_heap_used;
+    g_heap_used += (unsigned long)need;
+    return r;
+}
+static int qk32_heapfree(long heap, long flags, void *ptr) { (void)heap; (void)flags; (void)ptr; return 1; }
+
+static volatile unsigned long long g_fn_sleep __attribute__((used)) = (unsigned long long)&qk32_sleep;
+static volatile unsigned long long g_fn_tick __attribute__((used)) = (unsigned long long)&qk32_tick;
+static volatile unsigned long long g_fn_std __attribute__((used)) = (unsigned long long)&qk32_stdhandle;
+static volatile unsigned long long g_fn_wc __attribute__((used)) = (unsigned long long)&qk32_writeconsole;
+static volatile unsigned long long g_fn_valloc __attribute__((used)) = (unsigned long long)&qk32_valloc;
+static volatile unsigned long long g_fn_vfree __attribute__((used)) = (unsigned long long)&qk32_vfree;
+static volatile unsigned long long g_fn_cmdline __attribute__((used)) = (unsigned long long)&qk32_cmdline;
+static volatile unsigned long long g_fn_modh __attribute__((used)) = (unsigned long long)&qk32_modhandle;
+static volatile unsigned long long g_fn_gle __attribute__((used)) = (unsigned long long)&qk32_getlasterr;
+static volatile unsigned long long g_fn_sle __attribute__((used)) = (unsigned long long)&qk32_setlasterr;
+static volatile unsigned long long g_fn_lstrlen __attribute__((used)) = (unsigned long long)&qk32_lstrlen;
+static volatile unsigned long long g_fn_exitt __attribute__((used)) = (unsigned long long)&qk32_exitthread;
+static volatile unsigned long long g_fn_pheap __attribute__((used)) = (unsigned long long)&qk32_processheap;
+static volatile unsigned long long g_fn_halloc __attribute__((used)) = (unsigned long long)&qk32_heapalloc;
+static volatile unsigned long long g_fn_hfree __attribute__((used)) = (unsigned long long)&qk32_heapfree;
+
+__attribute__((naked)) static void pe_sleep(void) {
+    __asm__("mov g_fn_sleep(%rip), %rax\n\tmov %rcx, %rdi\n\tsub $8, %rsp\n\tcall *%rax\n\tadd $8, %rsp\n\tret");
+}
+__attribute__((naked)) static void pe_tick(void) {
+    __asm__("mov g_fn_tick(%rip), %rax\n\tsub $8, %rsp\n\tcall *%rax\n\tadd $8, %rsp\n\tret");
+}
+__attribute__((naked)) static void pe_stdhandle(void) {
+    __asm__("mov g_fn_std(%rip), %rax\n\tmov %rcx, %rdi\n\tsub $8, %rsp\n\tcall *%rax\n\tadd $8, %rsp\n\tret");
+}
+__attribute__((naked)) static void pe_writeconsole(void) {
+    __asm__("mov g_fn_wc(%rip), %rax\n\tmov %rcx, %rdi\n\tmov %rdx, %rsi\n\tmov %r8d, %edx\n\tmov %r9, %rcx\n\t"
+            "sub $8, %rsp\n\tcall *%rax\n\tadd $8, %rsp\n\tret");
+}
+__attribute__((naked)) static void pe_valloc(void) {
+    __asm__("mov g_fn_valloc(%rip), %rax\n\tmov %rcx, %rdi\n\tmov %rdx, %rsi\n\tmov %r8, %rdx\n\tmov %r9, %rcx\n\t"
+            "sub $8, %rsp\n\tcall *%rax\n\tadd $8, %rsp\n\tret");
+}
+__attribute__((naked)) static void pe_vfree(void) {
+    __asm__("mov g_fn_vfree(%rip), %rax\n\tmov %rcx, %rdi\n\tmov %rdx, %rsi\n\tmov %r8, %rdx\n\t"
+            "sub $8, %rsp\n\tcall *%rax\n\tadd $8, %rsp\n\tret");
+}
+__attribute__((naked)) static void pe_cmdline(void) {
+    __asm__("mov g_fn_cmdline(%rip), %rax\n\tsub $8, %rsp\n\tcall *%rax\n\tadd $8, %rsp\n\tret");
+}
+__attribute__((naked)) static void pe_modhandle(void) {
+    __asm__("mov g_fn_modh(%rip), %rax\n\tmov %rcx, %rdi\n\tsub $8, %rsp\n\tcall *%rax\n\tadd $8, %rsp\n\tret");
+}
+__attribute__((naked)) static void pe_getlasterr(void) {
+    __asm__("mov g_fn_gle(%rip), %rax\n\tsub $8, %rsp\n\tcall *%rax\n\tadd $8, %rsp\n\tret");
+}
+__attribute__((naked)) static void pe_setlasterr(void) {
+    __asm__("mov g_fn_sle(%rip), %rax\n\tmov %rcx, %rdi\n\tsub $8, %rsp\n\tcall *%rax\n\tadd $8, %rsp\n\tret");
+}
+__attribute__((naked)) static void pe_lstrlen(void) {
+    __asm__("mov g_fn_lstrlen(%rip), %rax\n\tmov %rcx, %rdi\n\tsub $8, %rsp\n\tcall *%rax\n\tadd $8, %rsp\n\tret");
+}
+__attribute__((naked)) static void pe_exitthread(void) {
+    __asm__("mov g_fn_exitt(%rip), %rax\n\tmov %rcx, %rdi\n\tsub $8, %rsp\n\tcall *%rax\n\tadd $8, %rsp\n\tret");
+}
+__attribute__((naked)) static void pe_processheap(void) {
+    __asm__("mov g_fn_pheap(%rip), %rax\n\tsub $8, %rsp\n\tcall *%rax\n\tadd $8, %rsp\n\tret");
+}
+__attribute__((naked)) static void pe_heapalloc(void) {
+    __asm__("mov g_fn_halloc(%rip), %rax\n\tmov %rcx, %rdi\n\tmov %rdx, %rsi\n\tmov %r8, %rdx\n\t"
+            "sub $8, %rsp\n\tcall *%rax\n\tadd $8, %rsp\n\tret");
+}
+__attribute__((naked)) static void pe_heapfree(void) {
+    __asm__("mov g_fn_hfree(%rip), %rax\n\tmov %rcx, %rdi\n\tmov %rdx, %rsi\n\tmov %r8, %rdx\n\t"
+            "sub $8, %rsp\n\tcall *%rax\n\tadd $8, %rsp\n\tret");
+}
+
 /* ---------- QK32 名字层 ----------
  * PE 导入表里的名字是 Win32 的，桩的形参布局也是 Win32 的；内核只认自己那套
  * syscall 名。这张表就是两者的接缝：一行一个 Win32 名 -> (QK 名, 桩, 号槽)。
@@ -649,6 +792,21 @@ static const struct qk32_sym g_qk32[] = {
     {"FindFirstFileA", "fsd:list", (unsigned long long)&pe_findfirst, 0, QK32_CALL},
     {"FindNextFileA", "fsd:next", (unsigned long long)&pe_findnext, 0, QK32_CALL},
     {"FindClose", "fsd:end", (unsigned long long)&pe_findclose, 0, QK32_CALL},
+    {"Sleep", "mono:sleep", (unsigned long long)&pe_sleep, 0, QK32_CALL},
+    {"GetTickCount", "mono:tick", (unsigned long long)&pe_tick, 0, QK32_CALL},
+    {"GetStdHandle", "mono:std", (unsigned long long)&pe_stdhandle, 0, QK32_CALL},
+    {"WriteConsoleA", "fsd:write", (unsigned long long)&pe_writeconsole, 0, QK32_CALL},
+    {"VirtualAlloc", "mono:valloc", (unsigned long long)&pe_valloc, 0, QK32_CALL},
+    {"VirtualFree", "mono:vfree", (unsigned long long)&pe_vfree, 0, QK32_CALL},
+    {"GetCommandLineA", "mono:cmdline", (unsigned long long)&pe_cmdline, 0, QK32_CALL},
+    {"GetModuleHandleA", "mono:base", (unsigned long long)&pe_modhandle, 0, QK32_CALL},
+    {"GetLastError", "mono:lasterr", (unsigned long long)&pe_getlasterr, 0, QK32_CALL},
+    {"SetLastError", "mono:lasterr", (unsigned long long)&pe_setlasterr, 0, QK32_CALL},
+    {"lstrlenA", "mono:strlen", (unsigned long long)&pe_lstrlen, 0, QK32_CALL},
+    {"ExitThread", "mono:exitt", (unsigned long long)&pe_exitthread, 0, QK32_CALL},
+    {"GetProcessHeap", "mono:heap", (unsigned long long)&pe_processheap, 0, QK32_CALL},
+    {"HeapAlloc", "mono:heap", (unsigned long long)&pe_heapalloc, 0, QK32_CALL},
+    {"HeapFree", "mono:heap", (unsigned long long)&pe_heapfree, 0, QK32_CALL},
 };
 #define NQK32 ((int)(sizeof(g_qk32) / sizeof(g_qk32[0])))
 
@@ -672,7 +830,6 @@ static int eqi(const char *a, const char *b) {
 
 /* 装载失败的路径也要把镜像还掉：b155 第四轮撞上的就是第三轮"整份拒"没还，
  * 下一次 map_at 首选基址直接回 -17。 */
-static unsigned long long g_img;
 static unsigned long g_img_len;
 
 static int bail(int code) {
@@ -994,7 +1151,46 @@ static int load_image(const unsigned char *f, int len, int force_shift) {
 
 static unsigned char g_mut[4096];
 
+static char g_argbuf[96];
+
+static int ends_exe(const char *s) {
+    int n = sl(s);
+    if (n < 4) return 0;
+    const char *e = s + n - 4;
+    return (e[0] == '.' && (e[1] == 'e' || e[1] == 'E') && (e[2] == 'x' || e[2] == 'X') &&
+            (e[3] == 'e' || e[3] == 'E'));
+}
+
 int main(void) {
+    /* b158：先看有没有人来点名。kshell 的 run 会把 FILE [ARGS] 交给 spawn_image，
+     * 内核存在任务块里，这里 sys_args 取出来。首词是 *.exe 就直接装它，
+     * 整行原样当命令行（GetCommandLineA 拿到的就是这一行）；否则走自检那六轮。 */
+    g_argbuf[0] = 0;
+    long na = sys_args(g_argbuf, 90);
+    if (na > 0) {
+        g_argbuf[na < 90 ? na : 90] = 0;
+        char nm[41];
+        int k = 0;
+        while (g_argbuf[k] && g_argbuf[k] != ' ' && k < 40) {
+            nm[k] = g_argbuf[k];
+            k++;
+        }
+        nm[k] = 0;
+        if (ends_exe(nm)) {
+            int c = 0;
+            while (g_argbuf[c] && c < 150) {
+                g_cmdline[c] = g_argbuf[c];
+                c++;
+            }
+            g_cmdline[c] = 0;
+            g_cmdline_fixed = 1;
+            p("[mono] 命令行点名装："); p(g_cmdline); p("\n");
+            int r = run_from_disk(nm);
+            p("[mono] 点名那一轮返回 "); pdec(r); p("\n");
+            return r;
+        }
+    }
+
     /* 先跟内核的冻结表对一次账：名字 -> 号。最后一个故意是没发过的名字，
      * 内核应当回 -2，证明它不是"总能查到点什么"。 */
     p("[mono] 内核冻结表点名：");
@@ -1104,6 +1300,37 @@ int main(void) {
         p("[mono] 第四轮装的是盘上那份，不是内置样本\n");
     }
 
+    /* 第四轮半：真命令行。把盘上的 mono.qe 再拉一个，参数写 "real4.exe"；
+     * 那个实例的 sys_args 会读到这一行，走"命令行点名装"的岔路，装 real4 并
+     * 打完一整套桩再 exit。这一轮才是"带参数启动"的真凭据，不是模拟。 */
+    p("[mono] === 命令行点名自测：带参数再拉一个 mono ===\n");
+    {
+        unsigned char *img = (unsigned char *)sys_mmap(1u << 20, 7);
+        if (!img) {
+            p("[mono] 拿不到 1 MiB 缓冲\n");
+        } else {
+            int n = read_all("mono.qe", img, 1u << 20);
+            p("[mono] mono.qe 读到 "); pdec(n); p(" 字节\n");
+            if (n > 0) {
+                long t = sys_spawn_image(img, (unsigned)n, "real4.exe");
+                p("[mono] spawn_image -> "); pdec(t); p("\n");
+                if (t > 0) {
+                    int code = 0;
+                    long wr = -11;
+                    for (int w = 0; w < 500; w++) {
+                        code = 0;
+                        wr = sys_wait_nb((int)t, &code);
+                        if (wr != -11) break;
+                        sys_sleep(10);
+                    }
+                    p("[mono] 子任务 "); pdec(t); p(" 收尸结果 "); pdec(wr);
+                    p(" 退出码 "); pdec(code); p("\n");
+                }
+            }
+            sys_munmap(img, 1u << 20);
+        }
+    }
+
     /* 第五轮：真链接器产物。gcc 编 ELF 目标，GNU ld 用 i386pep 直接链成 PE32+，
      * 节表、对齐、.idata/.reloc 全是链接器排的。它写串口后返回，不 exit。 */
     p("[mono] === 第五轮：GNU ld 链出来的真 PE ===\n");
@@ -1129,7 +1356,23 @@ int main(void) {
         int r6 = run_from_disk("real3.exe");
         p("[mono] 第六轮返回 ");
         pdec(r6);
-        p("（exit 会带走 mono，正常就不会回到这里）\n");
+        p("（写完就返回，ExitProcess 留给最后一轮）\n");
+        if (r6 != 0) {
+            p("[mono] 第六轮失败，码 ");
+            pdec(r6);
+            p("\n");
+        }
+    }
+
+    /* 第七轮：一整套常用 KERNEL32 桩一起上——标准输出句柄、时钟、睡眠、
+     * 一页虚拟内存写读校验、模块基址、命令行、lstrlenA。这一轮末尾的
+     * ExitProcess 会带走 mono，所以它必须排在最后。 */
+    p("[mono] === 第七轮：一整套 KERNEL32 桩 ===\n");
+    {
+        int r7 = run_from_disk("real4.exe");
+        p("[mono] 第七轮返回 ");
+        pdec(r7);
+        p("（ExitProcess 会带走 mono，正常就不会回到这里）\n");
     }
     return 0;
 }
