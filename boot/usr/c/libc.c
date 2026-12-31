@@ -62,6 +62,10 @@ long sys_mouse_feed(const void *buf, int len) { return sc6(84, (long)buf, len, 0
 long sys_https(const char *url, void *buf, int cap) { return sc6(46, (long)url, (long)buf, (long)cap); }
 long sys_surface(int w, int h) { return sc6(15, w, h, 0); }
 long sys_surface_grab(int tid, void *uva, int cap) { return sc6(87, (long)tid, (long)uva, cap); }
+
+long sys_evt_post(int tid, int kind, int x, int y) {
+    return sc6(91, tid, kind, ((x & 0xFFFF) << 16) | (y & 0xFFFF));
+}
 long sys_surface_list(char *buf, int max) { return sc6(88, (long)buf, max, 0); }
 long sys_screen_map(void *info) { return sc6(16, (long)info, 0, 0); }
 long sys_screen_release(void) { return sc6(17, 0, 0, 0); }

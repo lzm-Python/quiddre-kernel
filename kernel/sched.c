@@ -675,6 +675,7 @@ void sched_exit(void) {
         g_tasks[me].cr3 = 0;
     }
     g_tasks[me].state = T_DEAD;
+    evt_drop(me);   /* 别让复用这个槽位的下一个任务捡到旧点击 */
     if (parent >= 0) {
         sched_wake(CHAN_CHILD(parent)); /* 叫醒在 wait 的父进程 */
     }

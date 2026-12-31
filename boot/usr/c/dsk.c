@@ -6569,6 +6569,17 @@ static void handle_click(int x, int y) {
             g_svdrag_dy = y - g_sv[hi].y;
             return;
         }
+        /* 落在卡片内容区：把点击折成画布局部坐标，投给这块画布的主人 */
+        for (int i = 0; i < g_sv_n; i++) {
+            struct svcard *c = &g_sv[i];
+            if (c->tid <= 0) {
+                continue;
+            }
+            if (x >= c->x && x < c->x + c->w && y >= c->y && y < c->y + c->h) {
+                sys_evt_post(c->tid, 1, x - c->x, y - c->y);
+                return;
+            }
+        }
     }
     /* 顶栏右半段（时间/日期/表盘）是日历按钮 */
     if (y < TB && x >= W - 170) {

@@ -1676,6 +1676,39 @@ void syscall_dispatch(struct regs *r) {
         r->rax = (uint64_t)n;
         return;
     }
+    case 91: { /* evt_post(tid, kind, xy)：桌面把点击投给某块画布的主人。
+                 只有屏幕属主（dsk）能投，免得谁都往别人队列里塞。 */
+        int me = (int)sched_current();
+        if (screen_owner() != me && !cap_admin_allowed(me)) {
+            r->rax = (uint64_t)(int64_t)-13;
+            return;
+        }
+        int tid = (int)r->rdi;
+        int kind = (int)r->rsi;
+        int xy = (int)r->rdx;
+        int x = (xy >> 16) & 0xFFFF;
+        int y = xy & 0xFFFF;
+        if (kind <= 0 || kind > 8) {
+            r->rax = (uint64_t)(int64_t)-9;
+            return;
+        }
+        r->rax = (uint64_t)(int64_t)evt_post(tid, kind, x, y);
+        return;
+    }
+    case 92: { /* evt_get(uva, max)：画布程序读自己收到的点击，一条 3 个 int */
+        int me = (int)sched_current();
+        int out[3];
+        if (evt_get(me, out) != 1) {
+            r->rax = 0;
+            return;
+        }
+        if (user_mem_out(r->rdi, out, sizeof(out)) != 0) {
+            r->rax = (uint64_t)(int64_t)-12;
+            return;
+        }
+        r->rax = 1;
+        return;
+    }
     case 89: { /* map_at(uva, len, prot)：按指定地址映射。
                  b150：PE 的首选基址是 0x140000000 这种，低区 mmap 分配器
                  只有 64 MiB，装不下也不该让加载器去猜。只放行两条带：

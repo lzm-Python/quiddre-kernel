@@ -26,6 +26,7 @@ void sys_sleep(int ms);
 unsigned long sys_uptime(void);
 long sys_surface(int w, int h);
 long sys_surface_grab(int tid, void *uva, int cap);
+long sys_evt_post(int tid, int kind, int x, int y);
 long sys_surface_list(char *buf, int max);
 long sys_screen_map(void *info);
 long sys_screen_release(void);

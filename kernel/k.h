@@ -277,6 +277,11 @@ int surface_list(int caller, char *buf, int max);
 void surface_drop(int tid);
 uint64_t surface_va(void);
 
+/* evt.c：画布浮层把点击投递给画布主人（91/92 号） */
+int evt_post(int tid, int kind, int x, int y);
+int evt_get(int tid, int *out);
+void evt_drop(int tid);
+
 /* init.c：内核只当 init/监管者 */
 void init_task(void);
 extern const void *g_ramdisk;
