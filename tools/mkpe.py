@@ -87,7 +87,7 @@ def build_data():
     return bytes(buf)
 
 
-def build_text(slots):
+def build_text(slots, ret_n=True):
     code = bytearray()
     fix = []          # (disp32 所在位置, 目标 RVA)
 
@@ -192,8 +192,11 @@ def build_text(slots):
     code.extend(b"\x48\x89\xD9")
     call(slots["CloseHandle"])
 
-    # return n
-    mov_reg_rip(b"\x8B\x05", DATA_RVA + NVAR_OFF)
+    # return n（内置样本用 n 当返回值；demo.exe 回 0）
+    if ret_n:
+        mov_reg_rip(b"\x8B\x05", DATA_RVA + NVAR_OFF)
+    else:
+        code.extend(b"\x31\xC0")              # xor eax, eax
     code.extend(b"\xC3")
 
     for pos, target in fix:
@@ -208,9 +211,9 @@ def pad_to(data, align):
     return data
 
 
-def build():
+def build(ret_n=True):
     idata, slots = build_idata()
-    text = build_text(slots)
+    text = build_text(slots, ret_n)
     data = build_data()
     text_raw = pad_to(text, FILE_ALIGN)
     idata_raw = pad_to(idata, FILE_ALIGN)
@@ -290,7 +293,20 @@ def emit_c(blob, path):
 
 if __name__ == "__main__":
     import sys
-    out = sys.argv[1] if len(sys.argv) > 1 else "boot/usr/c/mono_sample.c"
-    blob = build()
-    emit_c(blob, out)
-    print("wrote %s, %d bytes, 前缀 %d 字节" % (out, len(blob), len(PREFIX)))
+
+    if len(sys.argv) > 2 and sys.argv[1] == "--exe":
+        # 盘上的第二个 PE：跟内置样本不是同一份（串不同、写盘名字不同、返回 0），
+        # 这样"从盘上装"才看得出来装的是哪份。
+        PREFIX = "DEMO.EXE 从盘上跑起来：\n".encode("utf-8")
+        PREFIX2 = "DEMO.EXE 写盘并回读：\n".encode("utf-8")
+        WNAME = b"demo_out.txt"
+        WSRC = b"DEMO WROTE THIS FROM DISK\n"
+        blob = build(ret_n=False)
+        with open(sys.argv[2], "wb") as f:
+            f.write(blob)
+        print("wrote %s, %d bytes" % (sys.argv[2], len(blob)))
+    else:
+        out = sys.argv[1] if len(sys.argv) > 1 else "boot/usr/c/mono_sample.c"
+        blob = build()
+        emit_c(blob, out)
+        print("wrote %s, %d bytes, 前缀 %d 字节" % (out, len(blob), len(PREFIX)))

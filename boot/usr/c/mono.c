@@ -191,24 +191,12 @@ static int fs_wait(int fd, void *dst, int len) {
     return got == len ? 0 : -1;
 }
 
-/* 读 name 的 [off, off+len)，内容写进 out。回实际字节数，负数是错。 */
-static int fs_read_at(const char *name, unsigned int off, unsigned int len, void *out) {
+/* 发一条 fs 请求，把答复体收进 out。回实际字节数，负数是错。
+ * 每次自带一条答复管道（sendfd 交出去），所以桌面同时在读写盘也不抢。 */
+static int fs_req(struct qk_fsreq *q, unsigned char *out, unsigned int cap) {
     if (fs_svc() != 0) {
         return -9;
     }
-    struct qk_fsreq q;
-    unsigned char *qp = (unsigned char *)&q;
-    for (unsigned i = 0; i < sizeof(q); i++) {
-        qp[i] = 0;
-    }
-    q.op = QK_FS_READ;
-    q.off = off;
-    q.len = len;
-    for (int k = 0; name[k] && k < 39; k++) {
-        q.name[k] = name[k];
-    }
-    /* 自己开一条答复管道，把写端先交给 fsd：各答各的。桌面那边同时也在读写盘，
-     * 共用一条 fs.rep 谁手快谁把别人的答复拿走（b153 首轮 -31 就是这么来的）。 */
     int pp[2];
     pp[0] = -1;
     pp[1] = -1;
@@ -221,7 +209,7 @@ static int fs_read_at(const char *name, unsigned int off, unsigned int len, void
         sys_close(pp[0]);
         sys_close(pp[1]);
     }
-    if (sys_write(g_frq, &q, sizeof(q)) != (long)sizeof(q)) {
+    if (sys_write(g_frq, q, sizeof(*q)) != (long)sizeof(*q)) {
         if (priv) {
             sys_close(rep);
         }
@@ -240,17 +228,11 @@ static int fs_read_at(const char *name, unsigned int off, unsigned int len, void
         }
         return r.status;
     }
-    if (!r.len) {
-        if (priv) {
-            sys_close(rep);
-        }
-        return 0;
-    }
     unsigned int want = r.len;
-    if (want > len) {
-        want = len;
+    if (want > cap) {
+        want = cap;
     }
-    if (fs_wait(rep, out, (int)want) != 0) {
+    if (want && fs_wait(rep, out, (int)want) != 0) {
         if (priv) {
             sys_close(rep);
         }
@@ -260,6 +242,164 @@ static int fs_read_at(const char *name, unsigned int off, unsigned int len, void
         sys_close(rep);
     }
     return (int)want;
+}
+
+static void req_zero(struct qk_fsreq *q) {
+    unsigned char *qp = (unsigned char *)q;
+    for (unsigned i = 0; i < sizeof(*q); i++) {
+        qp[i] = 0;
+    }
+}
+
+static void req_name(struct qk_fsreq *q, const char *name) {
+    for (int k = 0; k < 39; k++) {
+        q->name[k] = name[k];
+        if (!name[k]) break;
+    }
+}
+
+/* 读 name 的 [off, off+len)，内容写进 out。回实际字节数，负数是错。 */
+static int fs_read_at(const char *name, unsigned int off, unsigned int len, void *out) {
+    struct qk_fsreq q;
+    req_zero(&q);
+    q.op = QK_FS_READ;
+    q.off = off;
+    q.len = len;
+    req_name(&q, name);
+    return fs_req(&q, (unsigned char *)out, len);
+}
+
+/* ---------- 目录：QK_FS_LIST 回来是一段文本 "名字 大小\n" ---------- */
+struct qk_list_ent {
+    char name[40];
+    unsigned int size;
+};
+
+#define QK_LIST_MAX 32
+static struct qk_list_ent g_list[QK_LIST_MAX];
+static int g_ln;
+
+static int fs_list(void) {
+    static unsigned char txt[3100];
+    struct qk_fsreq q;
+    req_zero(&q);
+    q.op = QK_FS_LIST;
+    int n = fs_req(&q, txt, sizeof(txt) - 1);
+    g_ln = 0;
+    if (n <= 0) {
+        return n < 0 ? n : 0;
+    }
+    txt[n] = 0;
+    int i = 0;
+    while (i < n && g_ln < QK_LIST_MAX) {
+        struct qk_list_ent *e = &g_list[g_ln];
+        int k = 0;
+        while (i < n && txt[i] != ' ' && k < 39) {
+            e->name[k++] = (char)txt[i++];
+        }
+        e->name[k] = 0;
+        while (i < n && txt[i] == ' ') {
+            i++;
+        }
+        unsigned int sz = 0;
+        while (i < n && txt[i] >= '0' && txt[i] <= '9') {
+            sz = sz * 10 + (unsigned int)(txt[i++] - '0');
+        }
+        e->size = sz;
+        while (i < n && txt[i] != '\n') {
+            i++;
+        }
+        if (i < n) {
+            i++;
+        }
+        if (e->name[0]) {
+            g_ln++;
+        }
+    }
+    return g_ln;
+}
+
+/* ---------- FindFirstFileA / FindNextFileA ----------
+ * Windows 的 WIN32_FIND_DATAA 是 320 字节：属性在 0、大小在 28/32、文件名在 44。 */
+#define FIND_SIZE 320
+#define FIND_HBASE 0x300L
+static int g_li;
+
+static void find_fill(unsigned char *d, const struct qk_list_ent *e) {
+    for (int i = 0; i < FIND_SIZE; i++) {
+        d[i] = 0;
+    }
+    d[0] = 0x20; /* FILE_ATTRIBUTE_ARCHIVE */
+    d[28] = 0;   /* nFileSizeHigh */
+    d[29] = 0;
+    d[30] = 0;
+    d[31] = 0;
+    d[32] = (unsigned char)(e->size & 0xFF);
+    d[33] = (unsigned char)((e->size >> 8) & 0xFF);
+    d[34] = (unsigned char)((e->size >> 16) & 0xFF);
+    d[35] = (unsigned char)((e->size >> 24) & 0xFF);
+    for (int k = 0; k < 259; k++) {
+        d[44 + k] = (unsigned char)e->name[k];
+        if (!e->name[k]) break;
+    }
+}
+
+static long qk32_findfirst(const char *pattern, unsigned char *data) {
+    (void)pattern;
+    int n = fs_list();
+    if (n <= 0) {
+        return -1;
+    }
+    g_li = 0;
+    find_fill(data, &g_list[0]);
+    return FIND_HBASE;
+}
+
+static int qk32_findnext(long h, unsigned char *data) {
+    if (h != FIND_HBASE) {
+        return 0;
+    }
+    g_li++;
+    if (g_li >= g_ln) {
+        return 0;
+    }
+    find_fill(data, &g_list[g_li]);
+    return 1;
+}
+
+static int qk32_findclose(long h) {
+    if (h != FIND_HBASE) {
+        return 0;
+    }
+    g_ln = 0;
+    g_li = 0;
+    return 1;
+}
+
+/* 把整份文件读进 dst（边读边退，fsd 单次上限 3000）。回总字节数。 */
+static int read_all(const char *name, unsigned char *dst, unsigned int cap) {
+    unsigned int off = 0;
+    for (;;) {
+        if (off >= cap) {
+            break;
+        }
+        unsigned int chunk = 3000;
+        if (off + chunk > cap) {
+            chunk = cap - off;
+        }
+        int n = fs_read_at(name, off, chunk, dst + off);
+        if (n < 0) {
+            return n;
+        }
+        if (n == 0) {
+            break;
+        }
+        off += (unsigned int)n;
+        if ((unsigned int)n < chunk) {
+            break;
+        }
+    }
+    return (int)off;
 }
 
 /* CreateFileA(name, access)：只记名字与偏移，返回伪句柄（下标 + 0x100）；满了给 -1
@@ -384,6 +524,9 @@ static volatile unsigned long long g_fn_create __attribute__((used)) = (unsigned
 static volatile unsigned long long g_fn_write __attribute__((used)) = (unsigned long long)&qk32_writefile;
 static volatile unsigned long long g_fn_read __attribute__((used)) = (unsigned long long)&qk32_readfile;
 static volatile unsigned long long g_fn_close __attribute__((used)) = (unsigned long long)&qk32_closehandle;
+static volatile unsigned long long g_fn_find1 __attribute__((used)) = (unsigned long long)&qk32_findfirst;
+static volatile unsigned long long g_fn_findn __attribute__((used)) = (unsigned long long)&qk32_findnext;
+static volatile unsigned long long g_fn_findc __attribute__((used)) = (unsigned long long)&qk32_findclose;
 
 /* 调 C 前要把 rsp 调平：进裸函数时 rsp ≡ 8 (mod 16)，call 之后 C 那边要求
  * 进来时 ≡ 8，所以先 sub 8、call、add 8。 */
@@ -426,6 +569,32 @@ __attribute__((naked)) static int pe_closehandle(void) {
             "add $8, %rsp\n\t"
             "ret");
 }
+__attribute__((naked)) static long pe_findfirst(void) {
+    __asm__("mov g_fn_find1(%rip), %rax\n\t"
+            "mov %rcx, %rdi\n\t"
+            "mov %rdx, %rsi\n\t"
+            "sub $8, %rsp\n\t"
+            "call *%rax\n\t"
+            "add $8, %rsp\n\t"
+            "ret");
+}
+__attribute__((naked)) static int pe_findnext(void) {
+    __asm__("mov g_fn_findn(%rip), %rax\n\t"
+            "mov %rcx, %rdi\n\t"
+            "mov %rdx, %rsi\n\t"
+            "sub $8, %rsp\n\t"
+            "call *%rax\n\t"
+            "add $8, %rsp\n\t"
+            "ret");
+}
+__attribute__((naked)) static int pe_findclose(void) {
+    __asm__("mov g_fn_findc(%rip), %rax\n\t"
+            "mov %rcx, %rdi\n\t"
+            "sub $8, %rsp\n\t"
+            "call *%rax\n\t"
+            "add $8, %rsp\n\t"
+            "ret");
+}
 
 /* ---------- QK32 名字层 ----------
  * PE 导入表里的名字是 Win32 的，桩的形参布局也是 Win32 的；内核只认自己那套
@@ -450,6 +619,9 @@ static const struct qk32_sym g_qk32[] = {
     {"CreateFileA", "fsd:open", (unsigned long long)&pe_createfile, 0, QK32_CALL},
     {"ReadFile", "fsd:read", (unsigned long long)&pe_readfile, 0, QK32_CALL},
     {"CloseHandle", "fsd:close", (unsigned long long)&pe_closehandle, 0, QK32_CALL},
+    {"FindFirstFileA", "fsd:list", (unsigned long long)&pe_findfirst, 0, QK32_CALL},
+    {"FindNextFileA", "fsd:next", (unsigned long long)&pe_findnext, 0, QK32_CALL},
+    {"FindClose", "fsd:end", (unsigned long long)&pe_findclose, 0, QK32_CALL},
 };
 #define NQK32 ((int)(sizeof(g_qk32) / sizeof(g_qk32[0])))
 
@@ -471,22 +643,37 @@ static int eqi(const char *a, const char *b) {
     return *a == *b;
 }
 
+/* 装载失败的路径也要把镜像还掉：b155 第四轮撞上的就是第三轮"整份拒"没还，
+ * 下一次 map_at 首选基址直接回 -17。 */
+static unsigned long long g_img;
+static unsigned long g_img_len;
+
+static int bail(int code) {
+    if (g_img) {
+        sys_munmap((void *)g_img, g_img_len);
+        g_img = 0;
+    }
+    return code;
+}
+
 static int load_image(const unsigned char *f, int len, int force_shift) {
+    g_img = 0;
+    g_img_len = 0;
     p("[mono] 样本 "); pdec(len); p(" 字节\n");
 
     /* ---------- 一、头 ---------- */
     if (len < 0x40 || f[0] != 'M' || f[1] != 'Z') {
         p("[mono] 不是 MZ\n");
-        return 1;
+        return bail(1);
     }
     unsigned lfanew = rd32(f + 0x3C);
     if (lfanew + 24 > (unsigned)len) {
         p("[mono] e_lfanew 越界\n");
-        return 2;
+        return bail(2);
     }
     if (f[lfanew] != 'P' || f[lfanew + 1] != 'E' || f[lfanew + 2] || f[lfanew + 3]) {
         p("[mono] 没有 PE 签名\n");
-        return 3;
+        return bail(3);
     }
     const unsigned char *coff = f + lfanew + 4;
     unsigned machine = rd16(coff);
@@ -501,12 +688,12 @@ static int load_image(const unsigned char *f, int len, int force_shift) {
     const unsigned char *opt = coff + 20;
     if (optsz < 112 || lfanew + 24 + optsz > (unsigned)len) {
         p("[mono] 可选头太短\n");
-        return 4;
+        return bail(4);
     }
     unsigned magic = rd16(opt);
     if (magic != 0x20B) {
         p("[mono] 不是 PE32+（magic "); phex(magic); p("），这一版只认 64 位\n");
-        return 5;
+        return bail(5);
     }
     unsigned entry = rd32(opt + 16);
     unsigned long long image_base = rd64(opt + 24);
@@ -524,18 +711,18 @@ static int load_image(const unsigned char *f, int len, int force_shift) {
 
     if (nsec == 0 || nsec > MAXSEC) {
         p("[mono] 段数不对\n");
-        return 6;
+        return bail(6);
     }
     if ((salign & 0xFFF) || (size_image & 0xFFF) || size_image == 0) {
         p("[mono] 对齐不是页粒度，这一版只认 4 KiB 对齐\n");
-        return 6;
+        return bail(6);
     }
 
     /* ---------- 二、段表 ---------- */
     const unsigned char *sec = opt + optsz;
     if ((unsigned)(sec - f) + nsec * 40 > (unsigned)len) {
         p("[mono] 段表越界\n");
-        return 7;
+        return bail(7);
     }
     unsigned sva[MAXSEC], svs[MAXSEC], srs[MAXSEC], srp[MAXSEC];
     int code_ok = 0;
@@ -556,7 +743,7 @@ static int load_image(const unsigned char *f, int len, int force_shift) {
         p(" 特征 "); phex(rd32(s + 36)); p("\n");
         if (srp[i] + srs[i] > (unsigned)len) {
             p("[mono] 段体越界\n");
-            return 8;
+            return bail(8);
         }
         if (entry >= sva[i] && entry < sva[i] + (svs[i] ? svs[i] : srs[i])) {
             code_ok = 1;
@@ -564,7 +751,7 @@ static int load_image(const unsigned char *f, int len, int force_shift) {
     }
     if (!code_ok) {
         p("[mono] 入口不在任何段里\n");
-        return 9;
+        return bail(9);
     }
 
     /* ---------- 三、装进地址空间 ---------- */
@@ -576,7 +763,7 @@ static int load_image(const unsigned char *f, int len, int force_shift) {
         long h = sys_map_at((void *)image_base, (unsigned long)size_image, 3);
         if (h != (long)image_base) {
             p("[mono] 占位失败，码 "); pdec(h); p("\n");
-            return 11;
+            return bail(11);
         }
         hog = (void *)image_base;
     }
@@ -592,7 +779,7 @@ static int load_image(const unsigned char *f, int len, int force_shift) {
     }
     if (!img) {
         p("[mono] 映射 "); pdec((long)size_image); p(" 字节失败\n");
-        return 11;
+        return bail(11);
     }
     unsigned long long actual = (unsigned long long)img;
     if (hog) {
@@ -616,6 +803,8 @@ static int load_image(const unsigned char *f, int len, int force_shift) {
             copied += n;
         }
     }
+    g_img = actual;
+    g_img_len = (unsigned long)size_image;
     p("[mono] 段体拷完 "); pdec((long)copied); p(" 字节，其余按零\n");
 
     /* ---------- 四、重定位 ---------- */
@@ -635,7 +824,7 @@ static int load_image(const unsigned char *f, int len, int force_shift) {
         }
         if (!hit || off + rel_sz > (unsigned)len) {
             p("[mono] 重定位表找不到位置\n");
-            return 12;
+            return bail(12);
         }
         const unsigned char *rb = f + off;
         unsigned pos = 0;
@@ -657,7 +846,7 @@ static int load_image(const unsigned char *f, int len, int force_shift) {
                     p("[mono] 遇到不认识的基址重定位 type ");
                     pdec((long)type);
                     p("（这一版只认 DIR64）\n");
-                    return 13;
+                    return bail(13);
                 }
                 if (delta) {
                     unsigned long long *slot = (unsigned long long *)(actual + rva);
@@ -683,13 +872,13 @@ static int load_image(const unsigned char *f, int len, int force_shift) {
     if (imp_rva && imp_sz) {
         if (imp_rva + imp_sz > size_image) {
             p("[mono] 导入目录越界\n");
-            return 14;
+            return bail(14);
         }
         unsigned d = 0;
         for (;;) {
             if (d * 20 + 20 > imp_sz || d > 16) {
                 p("[mono] 导入描述符没收尾\n");
-                return 14;
+                return bail(14);
             }
             const unsigned char *ds = (const unsigned char *)(actual + imp_rva + d * 20);
             unsigned oft = rd32(ds);
@@ -700,19 +889,19 @@ static int load_image(const unsigned char *f, int len, int force_shift) {
             p("[mono] 导入 "); p(dll);
             if (!eqi(dll, "KERNEL32.dll")) {
                 p(" —— 这一版只认 KERNEL32.dll\n");
-                return 14;
+                return bail(14);
             }
             p("：");
             if (oft + 8 > size_image || ft + 8 > size_image) {
                 p("\n[mono] 导入槽越界\n");
-                return 14;
+                return bail(14);
             }
             for (unsigned k = 0;; k++) {
                 unsigned long long e = *(unsigned long long *)(actual + oft + k * 8);
                 if (!e) break;
                 if (e & 0x8000000000000000ull) {
                     p("\n[mono] 这是序号导入，没有名字，这一版不认\n");
-                    return 15;
+                    return bail(15);
                 }
                 char *fn = (char *)(actual + (unsigned)(e & 0x7FFFFFFF) + 2);
                 const struct qk32_sym *sym = 0;
@@ -730,7 +919,7 @@ static int load_image(const unsigned char *f, int len, int force_shift) {
                         p(g_qk32[t].win);
                     }
                     p("）\n");
-                    return 15;
+                    return bail(15);
                 }
                 if (sym->kind == QK32_SYSCALL) {
                     /* 问内核：这个名字现在是几号。号对不上就整份拒，绝不"凑合填一个"。 */
@@ -738,12 +927,12 @@ static int load_image(const unsigned char *f, int len, int force_shift) {
                     if (nr < 0) {
                         p("\n[mono] 内核不认 "); p(sym->qk);
                         p("（abi_find 回 "); pdec(nr); p("）\n");
-                        return 15;
+                        return bail(15);
                     }
                     if (*sym->slot >= 0 && *sym->slot != (int)nr) {
                         p("\n[mono] 同一个符号对出两个号："); p(sym->qk);
                         p(" 先前 "); pdec(*sym->slot); p("，这次 "); pdec(nr); p("\n");
-                        return 15;
+                        return bail(15);
                     }
                     *sym->slot = (int)nr;
                     if (k) p("、");
@@ -773,8 +962,7 @@ static int load_image(const unsigned char *f, int len, int force_shift) {
     int rc = entry_fn();
     p("[mono] 入口返回 "); pdec((long)rc);
     p("，镜像 "); pdec((long)size_image); p(" 字节这就还掉\n");
-    sys_munmap((void *)actual, (unsigned long)size_image);
-    return 0;
+    return bail(0);
 }
 
 static unsigned char g_mut[4096];
@@ -859,6 +1047,50 @@ int main(void) {
             pdec(bad);
         }
         p(ok == 6 ? "，答复各走各的\n" : "，答复被抢过\n");
+    }
+
+    /* 第四轮：不装内置样本，按名字从 QFS 里读一个 exe 出来装。
+     * 顺便把目录列一遍——FindFirstFile/FindNextFile 是给 PE 用的那套。 */
+    p("[mono] === 第四轮：从盘上装 demo.exe ===\n");
+    {
+        int ln = fs_list();
+        p("[mono] 目录 ");
+        pdec(ln);
+        p(" 项：");
+        for (int i = 0; i < ln && i < 6; i++) {
+            if (i) {
+                p("、");
+            }
+            p(g_list[i].name);
+            p("(");
+            pdec((long)g_list[i].size);
+            p(")");
+        }
+        p("\n");
+        unsigned char *buf = (unsigned char *)sys_mmap(1u << 20, 7);
+        if (!buf) {
+            p("[mono] 拿不到 1 MiB 缓冲\n");
+            return 18;
+        }
+        int n = read_all("demo.exe", buf, 1u << 20);
+        if (n <= 0) {
+            p("[mono] 盘上没有 demo.exe，码 ");
+            pdec(n);
+            p("\n");
+            return 19;
+        }
+        p("[mono] 盘上读到 ");
+        pdec(n);
+        p(" 字节\n");
+        int r4 = load_image(buf, n, 0);
+        if (r4 != 0) {
+            p("[mono] 第四轮失败，码 ");
+            pdec(r4);
+            p("\n");
+            return r4;
+        }
+        p("[mono] 第四轮装的是盘上那份，不是内置样本\n");
+        sys_munmap(buf, 1u << 20);
     }
     return 0;
 }

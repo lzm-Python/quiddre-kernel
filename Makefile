@@ -164,9 +164,14 @@ $(USRDIR)/%.qe: $(USRDIR)/%.o boot/usr/usr.ld
 
 usr: $(USER_QES) $(UC_QES)
 
-$(QFS): usr tools/mkfs_qfs.py
+$(UCDIR)/demo.exe: tools/mkpe.py
+	@mkdir -p $(UCDIR)
+	python3 tools/mkpe.py --exe $@
+
+$(QFS): usr tools/mkfs_qfs.py $(UCDIR)/demo.exe
 	python3 tools/mkfs_qfs.py --out $(QFS) --size-mb 16 --dir $(USRDIR) \
-		--add readme.txt:tools/qfs-readme.txt $(foreach q,$(UC_QES),--add $(notdir $(q)):$(q))
+		--add readme.txt:tools/qfs-readme.txt --add demo.exe:$(UCDIR)/demo.exe \
+		$(foreach q,$(UC_QES),--add $(notdir $(q)):$(q))
 
 qfs: $(QFS)
 
