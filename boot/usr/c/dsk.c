@@ -5772,7 +5772,9 @@ static int g_sv_tick;
 static int g_svdrag = -1;
 static int g_svdrag_dx, g_svdrag_dy;
 static int g_svpos[SV_POSN][3]; /* tid, x, y —— 摆过的位置记着，别每帧重排 */
-static int g_svmin[SV_POSN];    /* 收进任务栏的画布 tid+1，0 表示空 */
+static int g_svmin[SV_POSN];    /* 收进任务栏的画布 tid+1，0 表示空；[0] 是最新收起来的 */
+static int g_svmin_w[SV_POSN];  /* 跟着胶囊一起记尺寸，收起后也知道它多大 */
+static int g_svmin_h[SV_POSN];
 static int g_svmin_hover = -1;  /* 鼠标停在第几个胶囊上 */
 static char g_svlist[256];
 
@@ -5785,19 +5787,24 @@ static int sv_is_min(int tid) {
     return 0;
 }
 
-static void sv_min_add(int tid) {
-    for (int i = 0; i < SV_POSN; i++) {
-        if (g_svmin[i] == 0) {
-            g_svmin[i] = tid + 1;
-            return;
-        }
+/* 新收起来的插到最前面：任务栏上按「最近动过的」排 */
+static void sv_min_add(int tid, int w, int h) {
+    for (int i = SV_POSN - 1; i > 0; i--) {
+        g_svmin[i] = g_svmin[i - 1];
+        g_svmin_w[i] = g_svmin_w[i - 1];
+        g_svmin_h[i] = g_svmin_h[i - 1];
     }
+    g_svmin[0] = tid + 1;
+    g_svmin_w[0] = w;
+    g_svmin_h[0] = h;
 }
 
 static void sv_min_del(int tid) {
     for (int i = 0; i < SV_POSN; i++) {
         if (g_svmin[i] == tid + 1) {
             g_svmin[i] = 0;
+            g_svmin_w[i] = 0;
+            g_svmin_h[i] = 0;
         }
     }
 }
@@ -5818,6 +5825,8 @@ static void sv_min_gc(const int *seen, int nseen) {
         }
         if (!ok) {
             g_svmin[i] = 0;
+            g_svmin_w[i] = 0;
+            g_svmin_h[i] = 0;
         }
     }
 }
@@ -6123,7 +6132,7 @@ static void sv_close_card(int idx) {
 }
 
 /* 任务栏上方的「收起来的画布」小胶囊：点一下放回桌面 */
-#define SV_CHIP_W 96
+#define SV_CHIP_W 168
 #define SV_CHIP_H 26
 #define SV_CHIP_GAP 8
 
@@ -6168,7 +6177,23 @@ static void draw_min_chips(void) {
         int tx = bx + 12;
         int ty = y + (hot ? -2 : 0) + 5;
         tx = draw_text(tx, ty, "画布 ", 0xBDD2E6u);
-        draw_text(tx, ty, num, 0xEAF4FFu);
+        tx = draw_text(tx, ty, num, 0xEAF4FFu);
+        if (g_svmin_w[i] > 0 && g_svmin_h[i] > 0) {
+            char dim[24];
+            int k2 = 0;
+            utoa10((unsigned)g_svmin_w[i], dim);
+            while (dim[k2]) {
+                k2++;
+            }
+            dim[k2++] = 'x';
+            char hh[16];
+            utoa10((unsigned)g_svmin_h[i], hh);
+            for (int q = 0; hh[q]; q++) {
+                dim[k2++] = hh[q];
+            }
+            dim[k2] = 0;
+            draw_text(tx + 6, ty, dim, 0x8FA6BCu);
+        }
         /* 右端一个小 × ：不用先放回桌面，直接关掉任务 */
         {
             int dx = bx + SV_CHIP_W - 21;
@@ -6265,6 +6290,8 @@ static void sv_min_restore(int slot) {
     }
     int tid = g_svmin[slot] - 1;
     g_svmin[slot] = 0;
+    g_svmin_w[slot] = 0;
+    g_svmin_h[slot] = 0;
     g_svmin_hover = -1;
     sv_min_del(tid);
     g_sv_tick = 0;
@@ -6496,6 +6523,8 @@ static void handle_click(int x, int y) {
             int tid = g_svmin[cx] - 1;
             sys_kill(tid, 9);
             g_svmin[cx] = 0;
+            g_svmin_w[cx] = 0;
+            g_svmin_h[cx] = 0;
             g_svmin_hover = -1;
             g_sv_tick = 0;
             sv_min_del(tid);
@@ -6521,7 +6550,7 @@ static void handle_click(int x, int y) {
         int mi = sv_hit_min(x, y);
         if (mi >= 0) {
             int tid = g_sv[mi].tid;
-            sv_min_add(tid);
+            sv_min_add(tid, g_sv[mi].w, g_sv[mi].h);
             g_sv[mi].tid = -1;
             g_sv_n = 0; /* 下一帧重排，卡片就收起来了 */
             g_sv_tick = 0;
