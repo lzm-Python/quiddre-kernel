@@ -634,6 +634,12 @@ void syscall_dispatch(struct regs *r) {
     case 10: { /* recvfd(pipe_read_fd)：取对面的句柄，没有就阻塞 */
         int fd = kfile_recv((int)r->rdi);
         if (fd == -1) {
+            /* b153：非阻塞的管道上"没有待收句柄"要能立刻说没有。服务端每轮先探一次
+             * 有没有客户端送来的答复端，屏在这里会把整条服务循环卡住。 */
+            if (kfile_nonblock((int)r->rdi)) {
+                r->rax = (uint64_t)(int64_t)-11;
+                return;
+            }
             block_retry(r, (uint64_t)kfile_pipe((int)r->rdi));
             return;
         }

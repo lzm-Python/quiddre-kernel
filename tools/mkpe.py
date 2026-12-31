@@ -1,21 +1,19 @@
 #!/usr/bin/env python3
 """生成一个"能真跑"的最小 PE32+ 样本，供 mono.qe 的加载器验证。
 
-第三版（b151）：带导入表。样本不再自己 `int 0x80`，而是调 `KERNEL32.dll` 的
-`WriteFile`——和真 Windows 程序一样，走 IAT 间接调用：
+第四版（b153）：会读文件。样本按真 Windows 的写法调 KERNEL32.dll：
 
-    call qword ptr [rip + disp]      ; disp 指向 IAT 里的 WriteFile 槽
+    CreateFileA("readme.txt") -> ReadFile -> WriteFile(把内容打到串口) -> CloseHandle
 
-加载器读数据目录第 1 项（Import Directory），把 IAT 槽填成 QK 自己的桩函数地址。
-IAT 槽里一开始写的是"名字 RVA"（和真 exe 一样），加载器不填就跳到这一带数据上，
-立刻能看出来。
+所有地址都用 RIP 相对（`lea` / `[rip+disp]`），只有 .data 里那个"前缀串指针"
+靠 DIR64 重定位——这样"偏差不为零"那条路仍然是活的：加载器不重定位，
+指针就指到旧首选地址上，读到的不是文案。
 
-string/代码布局：
-  .text  RVA 0x1000  机器码 + 消息串（消息地址有一条 DIR64 重定位）
-  .reloc RVA 0x2000  一条 DIR64
-  .idata RVA 0x3000  导入描述符、ILT、IAT、hint/name
-
-image_base 仍是 0x140000000——要先 map_at 按地址落位，落不上才退回 mmap 加重定位。
+段布局：
+  .text  0x1000  机器码
+  .reloc 0x2000  一条 DIR64（.data 里的 p_prefix）
+  .idata 0x3000  KERNEL32.dll 的 5 个导入
+  .data  0x4000  读缓冲 256B、两个计数、p_prefix、前缀串、文件名
 """
 import struct
 
@@ -26,20 +24,26 @@ FILE_ALIGN = 0x200
 TEXT_RVA = 0x1000
 RELOC_RVA = 0x2000
 IDATA_RVA = 0x3000
+DATA_RVA = 0x4000
 
 DLL = b"KERNEL32.dll"
-SYMS = [b"WriteFile", b"ExitProcess"]
+SYMS = [b"WriteFile", b"ExitProcess", b"CreateFileA", b"ReadFile", b"CloseHandle"]
 
-MSG = "导入表通了：WriteFile 从 KERNEL32.dll 解析进来，IAT 直接调用\n".encode("utf-8")
-MSG_RVA = TEXT_RVA + 0x40
+BUF_OFF = 0x00      # 256 字节读缓冲
+NVAR_OFF = 0x100    # ReadFile 的 lpNumberOfBytesRead
+WVAR_OFF = 0x104    # WriteFile 的 lpNumberOfBytesWritten
+PPFX_OFF = 0x108    # 指向前缀串的指针（要重定位）
+PFX_OFF = 0x120     # 前缀串
+NAME_OFF = 0x160    # "readme.txt"
+
+PREFIX = "PE 读到了 readme.txt：\n".encode("utf-8")
+FILENAME = b"readme.txt"
+READ_MAX = 200
 
 
 def build_idata():
-    """返回 (.idata 内容, IAT 首槽 RVA, WriteFile 槽 RVA)"""
-    # 描述符 20*2（一项 KERNEL32 + 一项全零收尾）
     buf = bytearray()
-    desc_off = 0
-    buf += b"\x00" * 40
+    buf += b"\x00" * 40                     # 两个描述符（一项 + 全零收尾）
     dll_off = len(buf)
     buf += DLL + b"\x00"
     while len(buf) % 8:
@@ -55,39 +59,85 @@ def build_idata():
     while len(buf) % 8:
         buf += b"\x00"
 
-    def rva(off):
-        return IDATA_RVA + off
+    def rva(o):
+        return IDATA_RVA + o
 
-    struct.pack_into("<IIIII", buf, desc_off,
-                     rva(ilt_off), 0, 0, rva(dll_off), rva(iat_off))
+    struct.pack_into("<IIIII", buf, 0, rva(ilt_off), 0, 0, rva(dll_off), rva(iat_off))
     for i, s in enumerate(SYMS):
         struct.pack_into("<Q", buf, ilt_off + i * 8, rva(name_off[s]))
         struct.pack_into("<Q", buf, iat_off + i * 8, rva(name_off[s]))
-    return bytes(buf), rva(iat_off)
+    slots = {s.decode(): rva(iat_off) + i * 8 for i, s in enumerate(SYMS)}
+    return bytes(buf), slots
 
 
-def build_text(iat_rva):
+def build_data():
+    buf = bytearray(0x200)
+    struct.pack_into("<Q", buf, PPFX_OFF, IMAGE_BASE + DATA_RVA + PFX_OFF)
+    buf[PFX_OFF:PFX_OFF + len(PREFIX)] = PREFIX
+    buf[NAME_OFF:NAME_OFF + len(FILENAME) + 1] = FILENAME + b"\x00"
+    return bytes(buf)
+
+
+def build_text(slots):
     code = bytearray()
-    code += b"\xB9\x01\x00\x00\x00"                 # mov ecx, 1        (hFile，伪句柄)
-    imm_at = len(code)                               # 这条 imm64 要重定位
-    code += b"\x48\xBA" + struct.pack("<Q", IMAGE_BASE + MSG_RVA)  # mov rdx, msg
-    code += b"\x41\xB8" + struct.pack("<I", len(MSG))  # mov r8d, len
-    disp_at = len(code) + 2
-    code += b"\xFF\x15\x00\x00\x00\x00"              # call [rip+disp]  -> IAT WriteFile
-    code += b"\xC3"                                  # ret，把 WriteFile 的 rax 交给调用方
-    code += b"\x90" * (0x40 - len(code))
-    code += MSG
-    # call 的 disp32 以"下一条指令"为基准
-    disp = iat_rva - (TEXT_RVA + disp_at + 4)
-    struct.pack_into("<i", code, disp_at, disp)
-    return bytes(code), TEXT_RVA + imm_at + 2       # imm64 紧跟 48 BA 两字节前缀
+    fix = []          # (disp32 所在位置, 目标 RVA)
 
+    def lea(rx, target):
+        code.extend(rx)                       # 48 8D 0D / 4C 8D 0D ...
+        code.extend(b"\x00\x00\x00\x00")
+        fix.append((len(code) - 4, target))
 
-def build_reloc(reloc_rva):
-    ent = (10 << 12) | (reloc_rva - TEXT_RVA)        # IMAGE_REL_BASED_DIR64
-    block = struct.pack("<II", TEXT_RVA, 8 + 2) + struct.pack("<H", ent)
-    block += b"\x00" * (FILE_ALIGN - len(block))
-    return block
+    def call(iat_rva):
+        code.extend(b"\xFF\x15")
+        code.extend(b"\x00\x00\x00\x00")
+        fix.append((len(code) - 4, iat_rva))
+
+    def mov_reg_rip(op, target):              # 48 8B 15 / 8B 05 / 44 8B 05
+        code.extend(op)
+        code.extend(b"\x00\x00\x00\x00")
+        fix.append((len(code) - 4, target))
+
+    # h = CreateFileA(name, 0, 0, 0)
+    lea(b"\x48\x8D\x0D", DATA_RVA + NAME_OFF)
+    code.extend(b"\x31\xD2")                  # xor edx, edx
+    code.extend(b"\x45\x31\xC0")              # xor r8d, r8d
+    code.extend(b"\x45\x31\xC9")              # xor r9d, r9d
+    call(slots["CreateFileA"])
+    code.extend(b"\x48\x89\xC3")              # mov rbx, rax  (h)
+
+    # ReadFile(h, buf, 200, &n, 0)
+    code.extend(b"\x48\x89\xD9")              # mov rcx, rbx
+    lea(b"\x48\x8D\x15", DATA_RVA + BUF_OFF)
+    code.extend(b"\x41\xB8" + struct.pack("<I", READ_MAX))
+    lea(b"\x4C\x8D\x0D", DATA_RVA + NVAR_OFF)
+    call(slots["ReadFile"])
+
+    # WriteFile(1, prefix, len(prefix), &w)
+    code.extend(b"\xB9\x01\x00\x00\x00")      # mov ecx, 1
+    mov_reg_rip(b"\x48\x8B\x15", DATA_RVA + PPFX_OFF)   # mov rdx, [p_prefix]
+    code.extend(b"\x41\xB8" + struct.pack("<I", len(PREFIX)))
+    lea(b"\x4C\x8D\x0D", DATA_RVA + WVAR_OFF)
+    call(slots["WriteFile"])
+
+    # WriteFile(1, buf, n, &w)
+    code.extend(b"\xB9\x01\x00\x00\x00")
+    lea(b"\x48\x8D\x15", DATA_RVA + BUF_OFF)
+    mov_reg_rip(b"\x44\x8B\x05", DATA_RVA + NVAR_OFF)   # mov r8d, [n]
+    lea(b"\x4C\x8D\x0D", DATA_RVA + WVAR_OFF)
+    call(slots["WriteFile"])
+
+    # CloseHandle(h)
+    code.extend(b"\x48\x89\xD9")              # mov rcx, rbx
+    call(slots["CloseHandle"])
+
+    # return n
+    mov_reg_rip(b"\x8B\x05", DATA_RVA + NVAR_OFF)
+    code.extend(b"\xC3")
+
+    for pos, target in fix:
+        disp = target - (TEXT_RVA + pos + 4)
+        struct.pack_into("<i", code, pos, disp)
+    return bytes(code)
 
 
 def pad_to(data, align):
@@ -97,36 +147,32 @@ def pad_to(data, align):
 
 
 def build():
-    idata, iat_rva = build_idata()
-    text, reloc_at = build_text(iat_rva)
+    idata, slots = build_idata()
+    text = build_text(slots)
+    data = build_data()
     text_raw = pad_to(text, FILE_ALIGN)
-    reloc = build_reloc(reloc_at)
     idata_raw = pad_to(idata, FILE_ALIGN)
+    data_raw = pad_to(data, FILE_ALIGN)
 
-    size_image = SECTION_ALIGN * 4
+    reloc = struct.pack("<II", DATA_RVA, 8 + 2) + struct.pack("<H", (10 << 12) | PPFX_OFF)
+    reloc = pad_to(reloc, FILE_ALIGN)
+
+    size_image = SECTION_ALIGN * 5
     headers_size = FILE_ALIGN
 
     dos = bytearray(0x40)
     dos[0:2] = b"MZ"
     struct.pack_into("<I", dos, 0x3C, 0x40)
 
-    coff = struct.pack(
-        "<HHIIIHH",
-        0x8664,   # machine
-        3,        # sections
-        0,        # timestamp
-        0, 0,     # symbols
-        0xF0,     # SizeOfOptionalHeader
-        0x0022,   # EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
-    )
+    coff = struct.pack("<HHIIIHH", 0x8664, 4, 0, 0, 0, 0xF0, 0x0022)
 
     opt = bytearray(0xF0)
     struct.pack_into("<H", opt, 0, 0x20B)
     opt[2] = 1
-    struct.pack_into("<I", opt, 4, len(text_raw))     # SizeOfCode
-    struct.pack_into("<I", opt, 8, len(reloc) + len(idata_raw))
-    struct.pack_into("<I", opt, 16, TEXT_RVA)         # AddressOfEntryPoint
-    struct.pack_into("<I", opt, 20, TEXT_RVA)         # BaseOfCode
+    struct.pack_into("<I", opt, 4, len(text_raw))
+    struct.pack_into("<I", opt, 8, len(reloc) + len(idata_raw) + len(data_raw))
+    struct.pack_into("<I", opt, 16, TEXT_RVA)
+    struct.pack_into("<I", opt, 20, TEXT_RVA)
     struct.pack_into("<Q", opt, 24, IMAGE_BASE)
     struct.pack_into("<I", opt, 32, SECTION_ALIGN)
     struct.pack_into("<I", opt, 36, FILE_ALIGN)
@@ -134,14 +180,14 @@ def build():
     struct.pack_into("<HH", opt, 48, 6, 0)
     struct.pack_into("<I", opt, 56, size_image)
     struct.pack_into("<I", opt, 60, headers_size)
-    struct.pack_into("<H", opt, 68, 3)                # CONSOLE
+    struct.pack_into("<H", opt, 68, 3)
     struct.pack_into("<Q", opt, 72, 0x100000)
     struct.pack_into("<Q", opt, 80, 0x10000)
     struct.pack_into("<Q", opt, 88, 0x100000)
     struct.pack_into("<Q", opt, 96, 0x10000)
-    struct.pack_into("<I", opt, 108, 16)              # NumberOfRvaAndSizes
-    struct.pack_into("<II", opt, 112 + 1 * 8, IDATA_RVA, 40)   # 导入目录
-    struct.pack_into("<II", opt, 112 + 5 * 8, RELOC_RVA, 8 + 2)  # 重定位目录
+    struct.pack_into("<I", opt, 108, 16)
+    struct.pack_into("<II", opt, 112 + 1 * 8, IDATA_RVA, 40)
+    struct.pack_into("<II", opt, 112 + 5 * 8, RELOC_RVA, 8 + 2)
 
     rptr = FILE_ALIGN
     sections = bytearray()
@@ -149,6 +195,7 @@ def build():
         (b".text", len(text), TEXT_RVA, text_raw, 0x60000020),
         (b".reloc", 8 + 2, RELOC_RVA, reloc, 0x42000040),
         (b".idata", len(idata), IDATA_RVA, idata_raw, 0x40000040),
+        (b".data", len(data), DATA_RVA, data_raw, 0xC0000040),
     ):
         hdr = bytearray(40)
         hdr[0:len(name)] = name
@@ -162,17 +209,16 @@ def build():
 
     head = bytes(dos) + b"PE\x00\x00" + coff + bytes(opt) + bytes(sections)
     head += b"\x00" * (FILE_ALIGN - len(head))
-    return head + text_raw + reloc + idata_raw
+    return head + text_raw + reloc + idata_raw + data_raw
 
 
 def emit_c(blob, path):
-    lines = []
-    lines.append("/* 由 tools/mkpe.py 生成，别手改。一个能真跑的 PE32+：.text 调 IAT 里的")
-    lines.append(" * WriteFile，.idata 带 KERNEL32.dll 的导入表，.reloc 一条 DIR64。 */")
-    lines.append("const unsigned char g_pe_sample[] = {")
+    lines = ["/* 由 tools/mkpe.py 生成，别手改。PE32+：调 KERNEL32.dll 的",
+             " * CreateFileA/ReadFile/WriteFile/CloseHandle 读 readme.txt 打出来；",
+             " * .data 里 p_prefix 有一条 DIR64 重定位。 */",
+             "const unsigned char g_pe_sample[] = {"]
     for i in range(0, len(blob), 12):
-        chunk = blob[i:i + 12]
-        lines.append("  " + ",".join("0x%02x" % b for b in chunk) + ",")
+        lines.append("  " + ",".join("0x%02x" % b for b in blob[i:i + 12]) + ",")
     lines.append("};")
     lines.append("const int g_pe_sample_len = %d;" % len(blob))
     lines.append("")
@@ -185,4 +231,4 @@ if __name__ == "__main__":
     out = sys.argv[1] if len(sys.argv) > 1 else "boot/usr/c/mono_sample.c"
     blob = build()
     emit_c(blob, out)
-    print("wrote %s, %d bytes, msg %d 字节" % (out, len(blob), len(MSG)))
+    print("wrote %s, %d bytes, 前缀 %d 字节" % (out, len(blob), len(PREFIX)))

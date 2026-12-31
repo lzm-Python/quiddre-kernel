@@ -978,11 +978,16 @@ static int read_exact(int fd, unsigned char *dst, unsigned int len) {
     return got == len ? (int)got : -1;
 }
 
+/* b153：这次答复往哪儿写。客户端可以在发请求前用 sendfd 送一个自己的答复端
+ * 过来，有就写它那儿（各答各的，互不抢），没有就写老的那条共享管道。 */
+static int g_rfd = -1;
+
 static void u_send(struct qk_fsrep *r, const unsigned char *payload, unsigned int len) {
-    if (g_urep < 0) {
+    int fd = g_rfd >= 0 ? g_rfd : g_urep;
+    if (fd < 0) {
         return;
     }
-    sys_write(g_urep, r, sizeof(*r));
+    sys_write(fd, r, sizeof(*r));
     if (payload && len) {
         unsigned int off = 0;
         while (off < len) {
@@ -990,7 +995,7 @@ static void u_send(struct qk_fsrep *r, const unsigned char *payload, unsigned in
             if (chunk > 3000) {
                 chunk = 3000;
             }
-            long w = sys_write(g_urep, payload + off, chunk);
+            long w = sys_write(fd, payload + off, chunk);
             if (w <= 0) {
                 break;
             }
@@ -1416,9 +1421,23 @@ int main(void) {
 
     struct qk_fsreq q;
     for (;;) {
+        /* 先看有没有客户端把"答复端"送过来了。rq[0] 是非阻塞的，没有就是 -11。 */
+        if (g_urep >= 0) {
+            long h = sys_recvfd(rq[0]);
+            if (h >= 0) {
+                if (g_rfd >= 0) {
+                    sys_close(g_rfd);
+                }
+                g_rfd = (int)h;
+            }
+        }
         long n = sys_read(rq[0], &q, sizeof(q));
         if (n == (long)sizeof(q)) {
             serve_user(&q);
+            if (g_rfd >= 0) {
+                sys_close(g_rfd);
+                g_rfd = -1;
+            }
             continue;
         }
         n = sys_read(fd3, &q, sizeof(q));

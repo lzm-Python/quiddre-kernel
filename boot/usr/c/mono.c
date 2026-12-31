@@ -8,13 +8,20 @@
  *   90 号 abi_find 拿内核冻结表反查；QK32 那张 Win32 名 -> (QK 名, 桩, 号槽)
  *   的表是一处一行，加函数不用碰装载逻辑。
  *
- * 桩函数只有两个：WriteFile、ExitProcess。别的符号一律拒绝（宁可不跑，也不乱跳）。
+ * 第五块（b153，本版）：文件。CreateFileA/ReadFile/CloseHandle 三个桩不只是一条
+ *   syscall——QK 的文件在 ring3 的 fsd.qe 后面，桩要发 qk_fsreq、等 qk_fsrep、
+ *   再把内容搬回来，所以这三行走 QK32_CALL（桩调回 C），另两个走 QK32_SYSCALL。
+ *   样本因此能读 readme.txt 并打出来：这是第一次有 PE 在 QK 里读到了盘上的东西。
+ *
+ * 桩函数五个：WriteFile、ExitProcess、CreateFileA、ReadFile、CloseHandle。
+ * 别的符号一律拒绝（宁可不跑，也不乱跳）。
  * 桩走"裸函数 + Windows 调用约定寄存器"：PE 传参在 rcx/rdx/r8，桩把 rdx/r8
  * 挪到 rsi/rdx，再把 rax 设成 QK 的 syscall 号，int 0x80。不可见的 ABI 转换全在这里。
  *
  * 仍然不做的：TLS 回调、异常表、资源、重定位以外的段属性、Win32 堆。
  */
 #include "libc.h"
+#include "qkfs.h"
 
 extern const unsigned char g_pe_sample[];
 extern const int g_pe_sample_len;
@@ -85,20 +92,232 @@ __attribute__((naked)) static void pe_exitprocess(void) {
             "ret");
 }
 
+/* ---------- 文件：走 fsd 的 fs.req / fs.rep ----------
+ * QK 里没有"文件描述符"这层东西：读文件是问 ring3 的 fsd.qe 要一段内容。
+ * 所以 CreateFileA 只是把名字记进本地表（真读在 ReadFile 里按偏移发），
+ * 句柄就是这张表的下标 + 1。fsd 单次最多回 3000 字节，多读要接着发。 */
+#define QK32_FILES 4
+#define QK32_FILE_MAX 3000
+
+static int g_frq = -1;
+static int g_frp = -1;
+static char g_fname[QK32_FILES][40];
+static unsigned int g_foff[QK32_FILES];
+static int g_fused[QK32_FILES];
+
+static int fs_svc(void) {
+    if (g_frq >= 0) {
+        return 0;
+    }
+    int a = (int)sys_connect(QK_FS_SVC_REQ);
+    int b = (int)sys_connect(QK_FS_SVC_REP);
+    if (a < 0 || b < 0) {
+        p("[mono] 连不上 fs 服务（fs.req/fs.rep）\n");
+        return -1;
+    }
+    g_frq = a;
+    g_frp = b;
+    sys_set_nonblock(g_frp, 1);
+    return 0;
+}
+
+/* 从这条管道上等够 len 字节。500 轮 × 2ms。 */
+static int fs_wait(int fd, void *dst, int len) {
+    unsigned char *q = (unsigned char *)dst;
+    int got = 0;
+    for (int t = 0; t < 500 && got < len; t++) {
+        long n = sys_read(fd, q + got, len - got);
+        if (n > 0) {
+            got += (int)n;
+            t = 0;
+        } else {
+            sys_sleep(2);
+        }
+    }
+    return got == len ? 0 : -1;
+}
+
+/* 读 name 的 [off, off+len)，内容写进 out。回实际字节数，负数是错。 */
+static int fs_read_at(const char *name, unsigned int off, unsigned int len, void *out) {
+    if (fs_svc() != 0) {
+        return -9;
+    }
+    struct qk_fsreq q;
+    unsigned char *qp = (unsigned char *)&q;
+    for (unsigned i = 0; i < sizeof(q); i++) {
+        qp[i] = 0;
+    }
+    q.op = QK_FS_READ;
+    q.off = off;
+    q.len = len;
+    for (int k = 0; name[k] && k < 39; k++) {
+        q.name[k] = name[k];
+    }
+    /* 自己开一条答复管道，把写端先交给 fsd：各答各的。桌面那边同时也在读写盘，
+     * 共用一条 fs.rep 谁手快谁把别人的答复拿走（b153 首轮 -31 就是这么来的）。 */
+    int pp[2];
+    pp[0] = -1;
+    pp[1] = -1;
+    int rep = g_frp;
+    int priv = 0;
+    if (sys_pipe(pp) == 0 && sys_sendfd(g_frq, pp[1]) == 0) {
+        rep = pp[0]; /* pp[1] 那一格已经被交出去，本进程不用再关 */
+        priv = 1;
+    } else if (pp[0] >= 0) {
+        sys_close(pp[0]);
+        sys_close(pp[1]);
+    }
+    if (sys_write(g_frq, &q, sizeof(q)) != (long)sizeof(q)) {
+        if (priv) {
+            sys_close(rep);
+        }
+        return -8;
+    }
+    struct qk_fsrep r;
+    if (fs_wait(rep, &r, sizeof(r)) != 0) {
+        if (priv) {
+            sys_close(rep);
+        }
+        return -7;
+    }
+    if (r.status != 0) {
+        if (priv) {
+            sys_close(rep);
+        }
+        return r.status;
+    }
+    if (!r.len) {
+        if (priv) {
+            sys_close(rep);
+        }
+        return 0;
+    }
+    unsigned int want = r.len;
+    if (want > len) {
+        want = len;
+    }
+    if (fs_wait(rep, out, (int)want) != 0) {
+        if (priv) {
+            sys_close(rep);
+        }
+        return -6;
+    }
+    if (priv) {
+        sys_close(rep);
+    }
+    return (int)want;
+}
+
+/* CreateFileA(name, ...)：只记名字与偏移，返回句柄（下标 + 1）；满了给 -1
+ *（就是 Windows 的 INVALID_HANDLE_VALUE 那个值）。 */
+static long qk32_createfile(const char *name) {
+    if (!name || !name[0]) {
+        return -1;
+    }
+    for (int i = 0; i < QK32_FILES; i++) {
+        if (!g_fused[i]) {
+            g_fused[i] = 1;
+            g_foff[i] = 0;
+            for (int k = 0; k < 39; k++) {
+                g_fname[i][k] = name[k];
+                if (!name[k]) break;
+            }
+            g_fname[i][39] = 0;
+            return i + 1;
+        }
+    }
+    return -1;
+}
+
+/* ReadFile(h, buf, n, &got, ov)：从上次的偏移接着读，返回 1 成功 / 0 失败 */
+static int qk32_readfile(long h, unsigned char *buf, unsigned int n, unsigned int *got) {
+    int i = (int)h - 1;
+    if (i < 0 || i >= QK32_FILES || !g_fused[i]) {
+        return 0;
+    }
+    if (n > QK32_FILE_MAX) {
+        n = QK32_FILE_MAX;
+    }
+    int r = fs_read_at(g_fname[i], g_foff[i], n, buf);
+    if (r < 0) {
+        p("[mono] ReadFile 失败，码 "); pdec(r); p("\n");
+        return 0;
+    }
+    g_foff[i] += (unsigned int)r;
+    if (got) {
+        *got = (unsigned int)r;
+    }
+    return 1;
+}
+
+static int qk32_closehandle(long h) {
+    int i = (int)h - 1;
+    if (i < 0 || i >= QK32_FILES || !g_fused[i]) {
+        return 0;
+    }
+    g_fused[i] = 0;
+    return 1;
+}
+
+/* 这三个不是一条 syscall 能办完的，桩得真调回 C。地址放在槽里、由链接器填，
+ * 桩只从槽里取——和前面"号槽"是同一个道理：不在机器码里写死绝对地址。 */
+static volatile unsigned long long g_fn_create __attribute__((used)) = (unsigned long long)&qk32_createfile;
+static volatile unsigned long long g_fn_read __attribute__((used)) = (unsigned long long)&qk32_readfile;
+static volatile unsigned long long g_fn_close __attribute__((used)) = (unsigned long long)&qk32_closehandle;
+
+/* 调 C 前要把 rsp 调平：进裸函数时 rsp ≡ 8 (mod 16)，call 之后 C 那边要求
+ * 进来时 ≡ 8，所以先 sub 8、call、add 8。 */
+__attribute__((naked)) static long pe_createfile(void) {
+    __asm__("mov g_fn_create(%rip), %rax\n\t"
+            "mov %rcx, %rdi\n\t"
+            "sub $8, %rsp\n\t"
+            "call *%rax\n\t"
+            "add $8, %rsp\n\t"
+            "ret");
+}
+__attribute__((naked)) static int pe_readfile(void) {
+    __asm__("mov g_fn_read(%rip), %rax\n\t"
+            "mov %rcx, %rdi\n\t"
+            "mov %rdx, %rsi\n\t"
+            "mov %r8, %rdx\n\t"
+            "mov %r9, %rcx\n\t"
+            "sub $8, %rsp\n\t"
+            "call *%rax\n\t"
+            "add $8, %rsp\n\t"
+            "ret");
+}
+__attribute__((naked)) static int pe_closehandle(void) {
+    __asm__("mov g_fn_close(%rip), %rax\n\t"
+            "mov %rcx, %rdi\n\t"
+            "sub $8, %rsp\n\t"
+            "call *%rax\n\t"
+            "add $8, %rsp\n\t"
+            "ret");
+}
+
 /* ---------- QK32 名字层 ----------
  * PE 导入表里的名字是 Win32 的，桩的形参布局也是 Win32 的；内核只认自己那套
  * syscall 名。这张表就是两者的接缝：一行一个 Win32 名 -> (QK 名, 桩, 号槽)。
- * 加一个新函数＝加一行，不用碰装载逻辑。 */
+ * 加一个新函数＝加一行，不用碰装载逻辑。
+ *
+ * 两种桩：QK32_SYSCALL 是一条 syscall 能办完的，号由内核冻结表解析；
+ * QK32_CALL 要回 C 里办事的（比如读文件要问 fsd），没有号，桩直接调函数。 */
+enum { QK32_SYSCALL = 1, QK32_CALL = 2 };
+
 struct qk32_sym {
     const char *win;
     const char *qk;
     unsigned long long stub;
     volatile int *slot;
+    int kind;
 };
 
 static const struct qk32_sym g_qk32[] = {
-    {"WriteFile", "write", (unsigned long long)&pe_writefile, &g_write_nr},
-    {"ExitProcess", "exit", (unsigned long long)&pe_exitprocess, &g_exit_nr},
+    {"WriteFile", "write", (unsigned long long)&pe_writefile, &g_write_nr, QK32_SYSCALL},
+    {"ExitProcess", "exit", (unsigned long long)&pe_exitprocess, &g_exit_nr, QK32_SYSCALL},
+    {"CreateFileA", "fsd:open", (unsigned long long)&pe_createfile, 0, QK32_CALL},
+    {"ReadFile", "fsd:read", (unsigned long long)&pe_readfile, 0, QK32_CALL},
+    {"CloseHandle", "fsd:close", (unsigned long long)&pe_closehandle, 0, QK32_CALL},
 };
 #define NQK32 ((int)(sizeof(g_qk32) / sizeof(g_qk32[0])))
 
@@ -364,18 +583,14 @@ static int load_image(const unsigned char *f, int len, int force_shift) {
                     return 15;
                 }
                 char *fn = (char *)(actual + (unsigned)(e & 0x7FFFFFFF) + 2);
-                unsigned long long stub = 0;
-                volatile int *slot = 0;
-                const char *qkname = 0;
+                const struct qk32_sym *sym = 0;
                 for (int t = 0; t < NQK32; t++) {
                     if (eqi(fn, g_qk32[t].win)) {
-                        stub = g_qk32[t].stub;
-                        slot = g_qk32[t].slot;
-                        qkname = g_qk32[t].qk;
+                        sym = &g_qk32[t];
                         break;
                     }
                 }
-                if (!stub) {
+                if (!sym) {
                     p("\n[mono] 符号不认识："); p(fn);
                     p("（QK32 目前只有");
                     for (int t = 0; t < NQK32; t++) {
@@ -385,22 +600,28 @@ static int load_image(const unsigned char *f, int len, int force_shift) {
                     p("）\n");
                     return 15;
                 }
-                /* 问内核：这个名字现在是几号。号对不上就整份拒，绝不"凑合填一个"。 */
-                long nr = sys_abi_find(qkname, sl(qkname));
-                if (nr < 0) {
-                    p("\n[mono] 内核不认 "); p(qkname);
-                    p("（abi_find 回 "); pdec(nr); p("）\n");
-                    return 15;
+                if (sym->kind == QK32_SYSCALL) {
+                    /* 问内核：这个名字现在是几号。号对不上就整份拒，绝不"凑合填一个"。 */
+                    long nr = sys_abi_find(sym->qk, sl(sym->qk));
+                    if (nr < 0) {
+                        p("\n[mono] 内核不认 "); p(sym->qk);
+                        p("（abi_find 回 "); pdec(nr); p("）\n");
+                        return 15;
+                    }
+                    if (*sym->slot >= 0 && *sym->slot != (int)nr) {
+                        p("\n[mono] 同一个符号对出两个号："); p(sym->qk);
+                        p(" 先前 "); pdec(*sym->slot); p("，这次 "); pdec(nr); p("\n");
+                        return 15;
+                    }
+                    *sym->slot = (int)nr;
+                    if (k) p("、");
+                    p(fn); p("="); p(sym->qk); p(" 号 "); pdec(nr);
+                } else {
+                    /* 要回 C 办事的：桩里自己从 fn 槽取地址，装载这边只填 IAT。 */
+                    if (k) p("、");
+                    p(fn); p("="); p(sym->qk); p("（mono 内实现）");
                 }
-                if (*slot >= 0 && *slot != (int)nr) {
-                    p("\n[mono] 同一个符号对出两个号："); p(qkname);
-                    p(" 先前 "); pdec(*slot); p("，这次 "); pdec(nr); p("\n");
-                    return 15;
-                }
-                *slot = (int)nr;
-                *(unsigned long long *)(actual + ft + k * 8) = stub;
-                if (k) p("、");
-                p(fn); p("="); p(qkname); p(" 号 "); pdec(nr);
+                *(unsigned long long *)(actual + ft + k * 8) = sym->stub;
                 imp_cnt++;
                 if (k >= 63) break;
             }
@@ -483,5 +704,29 @@ int main(void) {
         return 17;
     }
     p("[mono] 三轮都通过：搬地址、按偏差重定位、导入表填 IAT；不认识的符号被拒\n");
+
+    /* 第二块自证：同一条服务上连做 6 次读，每次自带答复端。桌面那边也在读写盘，
+     * 共用一条 fs.rep 时这里会拿到别人的答复（首轮就是 -31）。6 次要字字一致。 */
+    {
+        char b[64];
+        int ok = 0;
+        int bad = -1;
+        for (int i = 0; i < 6; i++) {
+            int n = fs_read_at("readme.txt", 0, 48, b);
+            if (n == 48) {
+                ok++;
+            } else if (bad < 0) {
+                bad = n;
+            }
+        }
+        p("[mono] 连读 6 次 readme.txt：成功 ");
+        pdec(ok);
+        p(" 次");
+        if (bad >= 0) {
+            p("，第一处失败码 ");
+            pdec(bad);
+        }
+        p(ok == 6 ? "，答复各走各的\n" : "，答复被抢过\n");
+    }
     return 0;
 }
