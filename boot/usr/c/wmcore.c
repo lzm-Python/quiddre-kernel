@@ -72,3 +72,30 @@ int qk_shell_from_env(void) {
     }
     return qk_shell_by_name(v);
 }
+
+/* ---------------- 窗口装饰：每个壳一份 ----------------
+ * slot 是按 kind 查槽位：0 缩、1 放、2 关；槽位 0 永远最靠锚点。
+ * Ma 把红绿灯放左边、顺序按关/缩/放；其余三壳放右边、顺序按缩/放/关。
+ */
+static const struct wm_decor g_dec[QK_SHELL_N] = {
+    { "W  直角办公",  10, 0, 22, 9, 0, 0, { 2, 1, 0 } },
+    { "Ma 红绿灯左置", 22, 1, 20, 6, 1, 1, { 1, 2, 0 } },
+    { "Ub 紫夜圆环",  13, 0, 22, 9, 0, 0, { 2, 1, 0 } },
+    { "Ho 胶囊端口",  26, 0, 22, 9, 2, 1, { 2, 1, 0 } },
+};
+
+/* shell < 0 表示没指定壳：给一份和原来一模一样的装饰，升级不换脸 */
+static const struct wm_decor g_dec_legacy = {
+    "legacy 原样", 14, 0, 22, 9, 0, 0, { 2, 1, 0 }
+};
+
+void wm_decor_get(int shell, struct wm_decor *d) {
+    if (!d) {
+        return;
+    }
+    if (shell < 0 || shell >= QK_SHELL_N) {
+        *d = g_dec_legacy;
+        return;
+    }
+    *d = g_dec[shell];
+}

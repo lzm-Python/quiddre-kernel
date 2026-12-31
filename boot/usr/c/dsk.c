@@ -2968,6 +2968,32 @@ static void port_base(int cx, int cy, unsigned c) {
 }
 
 /* 端口：深底 + 淡蓝细边 + 冷白符号，hover 才亮；关闭才转红。不是红绿灯 */
+/* 端口里的符号：缩一条横杠、放大一个小方框（最大化后是"还原"双层框）、关一个叉 */
+static void port_glyph(int px, int py, int kind, int maxed, unsigned sym) {
+    if (kind == 0) {
+        fill_rect(px - 5, py, 11, 1, sym);
+    } else if (kind == 1) {
+        if (maxed) {
+            fill_rect(px - 5, py - 5, 6, 1, sym);
+            fill_rect(px - 5, py - 5, 1, 6, sym);
+            fill_rect(px + 4, py - 1, 1, 6, sym);
+            fill_rect(px, py + 4, 6, 1, sym);
+            fill_rect(px, py - 1, 5, 1, sym);
+            fill_rect(px, py - 1, 1, 5, sym);
+        } else {
+            fill_rect(px - 5, py - 5, 11, 1, sym);
+            fill_rect(px - 5, py + 5, 11, 1, sym);
+            fill_rect(px - 5, py - 5, 1, 11, sym);
+            fill_rect(px + 5, py - 5, 1, 11, sym);
+        }
+    } else {
+        for (int k = 0; k < 8; k++) {
+            fill_rect(px - 4 + k, py - 4 + k, 1, 1, sym);
+            fill_rect(px + 4 - k, py - 4 + k, 1, 1, sym);
+        }
+    }
+}
+
 static void port_pill(int px, int py, int kind, int maxed, int hot) {
     unsigned edge = hot ? (kind == 2 ? 0xFF6E6Eu : 0x8CC8FFu) : 0x78AAFFu;
     int ea = hot ? 175 : 66;
@@ -2981,32 +3007,76 @@ static void port_pill(int px, int py, int kind, int maxed, int hot) {
     }
     draw_ring(px, py, 9, 1, edge, ea);
     unsigned sym = (hot && kind == 2) ? 0xFF8A8Au : 0xCFE3FBu;
-    if (kind == 0) {
-        fill_rect(px - 5, py, 11, 1, sym);
-    } else if (kind == 1) {
-        if (maxed) {
-            fill_rect(px - 5, py - 5, 6, 1, sym);
-            fill_rect(px - 5, py - 5, 1, 6, sym);
-            fill_rect(px - 1, py + 4, 6, 1, sym);
-            fill_rect(px + 4, py - 1, 1, 6, sym);
-            fill_rect(px, py - 1, 5, 1, sym);
-            fill_rect(px, py - 1, 1, 5, sym);
-        } else {
-            fill_rect(px - 5, py - 5, 11, 1, sym);
-            fill_rect(px - 5, py + 5, 11, 1, sym);
-            fill_rect(px - 5, py - 5, 1, 11, sym);
-            fill_rect(px + 5, py - 5, 1, 11, sym);
-        }
-    } else {
-        for (int d = 0; d < 8; d++) {
-            fill_rect(px - 4 + d, py - 4 + d, 1, 1, sym);
-            fill_rect(px + 4 - d, py - 4 + d, 1, 1, sym);
+    port_glyph(px, py, kind, maxed, sym);
+}
+
+/* 端口几何：绘制和点击共用这一份，换壳不会"看着在这儿点在那儿" */
+static void port_center(struct win *w, const struct wm_decor *d, int kind, int *ox, int *oy) {
+    int idx = d->slot[kind];
+    int ax = d->btn_left ? w->x + 18 : w->x + w->w - 22;
+    int x = d->btn_left ? ax + idx * d->btn_gap : ax - idx * d->btn_gap;
+    *ox = x;
+    *oy = w->y + 19;
+}
+
+static int port_hit(struct win *w, const struct wm_decor *d, int x, int y) {
+    int reach = d->btn_r + 4;
+    for (int k = 0; k < 3; k++) {
+        int px, py;
+        port_center(w, d, k, &px, &py);
+        int dx = x - px, dy = y - py;
+        if (dx * dx + dy * dy <= reach * reach) {
+            return k;
         }
     }
+    return -1;
+}
+
+/* 端口画法：style 0 深底圆环（W/Ub）、1 红绿灯（Ma）、2 浅底强调环（Ho） */
+static void draw_port(struct win *w, const struct wm_decor *d, int kind, int hot, int maxed) {
+    int px, py;
+    port_center(w, d, kind, &px, &py);
+    int r = d->btn_r;
+    if (d->style == 1) {
+        unsigned c = 0x9AA3B0u;
+        if (hot) {
+            c = kind == 2 ? 0xFF5F57u : (kind == 0 ? 0xFEBC2Eu : 0x28C840u);
+        }
+        for (int j = -r; j <= r; j++) {
+            for (int i = -r; i <= r; i++) {
+                if (i * i + j * j <= r * r) {
+                    blend_px(px + i, py + j, c, 238);
+                }
+            }
+        }
+        if (hot && kind == 2) {
+            for (int k = -2; k <= 2; k++) {
+                fill_rect(px + k, py + k, 1, 1, 0x7A1C1Cu);
+                fill_rect(px - k, py + k, 1, 1, 0x7A1C1Cu);
+            }
+        }
+        return;
+    }
+    if (d->style == 2) {
+        int rr = r + 1;
+        for (int j = -rr; j <= rr; j++) {
+            for (int i = -rr; i <= rr; i++) {
+                if (i * i + j * j <= rr * rr) {
+                    blend_px(px + i, py + j, hot ? 0xDCE9FBu : 0xEAF1FBu, 236);
+                }
+            }
+        }
+        draw_ring(px, py, rr, 1, hot ? C_ACCENT : 0x9FBFE8u, hot ? 210 : 150);
+        port_glyph(px, py, kind, maxed, hot ? 0x12406Fu : 0x4E6E93u);
+        return;
+    }
+    port_pill(px, py, kind, maxed, hot);
 }
 
 static void draw_window_frame(struct win *w, int focused) {
-    int r = 14;
+    struct wm_decor d;
+    wm_decor_get(g_shell_set ? g_shell : -1, &d);
+    int r = d.corner;
     /* 软投影：三层外扩，压一点黑 */
     unsigned sh = g_light ? 0x7C90A8u : 0x000000u;
     blend_round(w->x - 7, w->y - 5, w->w + 14, w->h + 16, r + 7, sh, g_light ? 11 : 14);
@@ -3015,8 +3085,10 @@ static void draw_window_frame(struct win *w, int focused) {
     /* 玻璃底色 */
     blend_round(w->x, w->y, w->w, w->h, r, 0x101A2Cu, 214);
 
-    /* 标题条：顶部圆角 + 直边补齐 */
-    blend_round(w->x, w->y, w->w, 28, r, 0x16243Cu, 238);
+    /* 标题条：顶部圆角 + 直边补齐。标题条只有 28 高，圆角超过它就会咬出缺口，
+       所以这里单给一个上限，窗口本体仍然按壳的大圆角走。 */
+    int br = r > 26 ? 26 : r;
+    blend_round(w->x, w->y, w->w, 28, br, 0x16243Cu, 238);
     blend_rect(w->x, w->y + 26, w->w, 12, 0x16243Cu, 238);
     blend_rect(w->x + 16, w->y + 38, w->w - 32, 1, 0x78AAFFu, focused ? 54 : 30);
 
@@ -3024,38 +3096,46 @@ static void draw_window_frame(struct win *w, int focused) {
     blend_round_stroke(w->x, w->y, w->w, w->h, r,
                        0x5AA9FFu, focused ? 86 : 36, 1);
 
-    /* 标题：左边一根竖条 + 文字 */
-    fill_rect(w->x + 18, w->y + 12, 3, 14, w->accent);
-    draw_text(w->x + 28, w->y + 11, w->title, focused ? 0xE6EDF7u : 0xA2B5CBu);
+    /* 标题：装饰表说居中就居中，说靠左就带一根竖条（壳的身份证） */
+    if (d.title_center) {
+        int tw = text_width(w->title);
+        if (tw < 0) {
+            tw = 0;
+        }
+        draw_text(w->x + (w->w - tw) / 2, w->y + 11, w->title,
+                  focused ? 0xE6EDF7u : 0xA2B5CBu);
+    } else {
+        fill_rect(w->x + 18, w->y + 12, 3, 14, w->accent);
+        draw_text(w->x + 28, w->y + 11, w->title, focused ? 0xE6EDF7u : 0xA2B5CBu);
+    }
 
-    /* 右上三端口：圆点，中间带极细符号 */
-    int bx = w->x + w->w - 26;
-    int by = w->y + 19;
-    /* 平时只留一个环；鼠标进标题栏才展开三个端口（旧稿的 hull:hover 行为） */
+    /* 三端口：Ma 的红绿灯常亮，其余壳平时收成一个点、鼠标进标题栏才展开 */
     int on_title = (cx >= w->x && cx < w->x + w->w && cy >= w->y && cy < w->y + 38);
-    if (!on_title) {
-        draw_ring(bx + 4, by, 9, 1, 0x78B4FFu, 140);
+    if (d.style == 1) {
+        for (int k = 0; k < 3; k++) {
+            draw_port(w, &d, k, on_title, w->maxed);
+        }
+    } else if (!on_title) {
+        int px, py;
+        port_center(w, &d, 2, &px, &py);
+        draw_ring(px, py, d.btn_r, 1, 0x78B4FFu, 140);
         for (int j = -3; j <= 3; j++) {
             for (int i = -3; i <= 3; i++) {
                 if (i * i + j * j <= 9) {
-                    blend_px(bx + 4 + i, by + j, C_ACCENT, 205);
+                    blend_px(px + i, py + j, C_ACCENT, 205);
                 }
             }
         }
     } else {
-        int p0 = bx - 40, p1 = bx - 18, p2 = bx + 4;
-        int d0 = (cx - p0) * (cx - p0) + (cy - by) * (cy - by);
-        int d1 = (cx - p1) * (cx - p1) + (cy - by) * (cy - by);
-        int d2 = (cx - p2) * (cx - p2) + (cy - by) * (cy - by);
-        port_pill(p0, by, 0, 0, d0 <= 121);
-        port_pill(p1, by, 1, w->maxed, d1 <= 121);
-        port_pill(p2, by, 2, 0, d2 <= 121);
+        for (int k = 0; k < 3; k++) {
+            draw_port(w, &d, k, 1, w->maxed);
+        }
     }
 
     /* 右下角缩放手柄：三道斜线 */
     for (int k = 0; k < 3; k++) {
-        for (int d = 0; d < 6 - k * 2; d++) {
-            blend_px(w->x + w->w - 12 + d + k * 2, w->y + w->h - 6 - d, 0x78AAFFu, 60);
+        for (int t = 0; t < 6 - k * 2; t++) {
+            blend_px(w->x + w->w - 12 + t + k * 2, w->y + w->h - 6 - t, 0x78AAFFu, 60);
         }
     }
 }
@@ -6210,9 +6290,11 @@ static void handle_click(int x, int y) {
         }
         if (hit_title(w, x, y)) {
             raise_win(i);
-            int bx = w->x + w->w - 26;
-            if (x >= bx - 52 && x <= bx + 16 && y >= w->y + 6 && y <= w->y + 32) {
-                if (x >= bx - 6) {
+            struct wm_decor dc;
+            wm_decor_get(g_shell_set ? g_shell : -1, &dc);
+            int hk = port_hit(w, &dc, x, y);
+            if (hk >= 0) {
+                if (hk == 2) {
                     if (w->kind == 2 && w->tid >= 0) {
                         sys_kill(w->tid, 9);
                         w->tid = -1;
@@ -6223,7 +6305,7 @@ static void handle_click(int x, int y) {
                     }
                     w->shown = 0;
                     w->maxed = 0;
-                } else if (x >= bx - 30) {
+                } else if (hk == 1) {
                     toggle_max(i);
                 } else {
                     w->min = 1;

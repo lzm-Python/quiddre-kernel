@@ -27,4 +27,6 @@ int qk_shell_by_name(const char *s);
 const char *qk_shell_name(int shell);
 int qk_shell_from_env(void);
 
+#include "qkwm.h"
+
 #endif
