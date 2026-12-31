@@ -5772,7 +5772,55 @@ static int g_sv_tick;
 static int g_svdrag = -1;
 static int g_svdrag_dx, g_svdrag_dy;
 static int g_svpos[SV_POSN][3]; /* tid, x, y —— 摆过的位置记着，别每帧重排 */
+static int g_svmin[SV_POSN];    /* 收进任务栏的画布 tid+1，0 表示空 */
+static int g_svmin_hover = -1;  /* 鼠标停在第几个胶囊上 */
 static char g_svlist[256];
+
+static int sv_is_min(int tid) {
+    for (int i = 0; i < SV_POSN; i++) {
+        if (g_svmin[i] == tid + 1) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void sv_min_add(int tid) {
+    for (int i = 0; i < SV_POSN; i++) {
+        if (g_svmin[i] == 0) {
+            g_svmin[i] = tid + 1;
+            return;
+        }
+    }
+}
+
+static void sv_min_del(int tid) {
+    for (int i = 0; i < SV_POSN; i++) {
+        if (g_svmin[i] == tid + 1) {
+            g_svmin[i] = 0;
+        }
+    }
+}
+
+/* 任务没了，胶囊也跟着走 */
+static void sv_min_gc(const int *seen, int nseen) {
+    for (int i = 0; i < SV_POSN; i++) {
+        if (!g_svmin[i]) {
+            continue;
+        }
+        int tid = g_svmin[i] - 1;
+        int ok = 0;
+        for (int j = 0; j < nseen; j++) {
+            if (seen[j] == tid) {
+                ok = 1;
+                break;
+            }
+        }
+        if (!ok) {
+            g_svmin[i] = 0;
+        }
+    }
+}
 
 static unsigned *sv_buf(int i) {
     if (i < 0 || i >= SV_MAX) {
@@ -5953,17 +6001,22 @@ static void draw_one_surface(int idx) {
             draw_text(tx, ty, "行)", 0x7A8896);
         }
     }
-    /* 标题条右端一个 × ：点它就把这块画布关掉（先杀任务，杀不掉也只隐藏） */
+    /* 标题条右端两个钮：— 收进任务栏，× 关掉这块画布 */
     {
         int bw = 20;
-        int bx = c->x + c->w + pad - bw - 4;
         int byy = c->y - bar - pad + 5;
+        int bx = c->x + c->w + pad - bw - 4;
+        int mx = bx - (bw + 6);
         if (bx > tx + 6) {
             round_fill(bx, byy, bw, bw, 6, 0xE8B4B4);
             for (int k = 0; k < 9; k++) {
                 fill_rect(bx + 6 + k, byy + 6 + k, 2, 2, 0xFFFFFF);
                 fill_rect(bx + 13 - k, byy + 6 + k, 2, 2, 0xFFFFFF);
             }
+        }
+        if (mx > tx + 6) {
+            round_fill(mx, byy, bw, bw, 6, 0xCBD8E6);
+            fill_rect(mx + 5, byy + 9, 10, 2, 0x3E5163);
         }
     }
     /* 画布本体：程序画的像素原样贴，不跟桌面主题混 */
@@ -5980,9 +6033,12 @@ static void draw_surfaces(void) {
         for (int i = 0; i < SV_MAX; i++) {
             g_sv[i].tid = -1;
         }
+        sv_min_gc(0, 0);
         return;
     }
     g_svlist[n] = 0;
+    int seen[SV_MAX];
+    int nseen = 0;
     int used = 0;
     const char *p = g_svlist;
     while (*p && used < SV_MAX) {
@@ -5998,6 +6054,12 @@ static void draw_surfaces(void) {
         }
         if (w <= 0 || h <= 0 || w > SV_MAXW) {
             continue; /* 太宽的不贴（缓冲装不下一行） */
+        }
+        if (nseen < SV_MAX) {
+            seen[nseen++] = tid;
+        }
+        if (sv_is_min(tid)) {
+            continue; /* 收在任务栏里，不占桌面 */
         }
         struct svcard *c = &g_sv[used];
         c->tid = tid;
@@ -6036,6 +6098,7 @@ static void draw_surfaces(void) {
         draw_one_surface(i);
     }
     g_sv_n = used;
+    sv_min_gc(seen, nseen);
 }
 
 /* 点 ×：把这张卡片关掉 —— 先 sys_kill 对应任务，杀不动（权限/已退出）就只在本端隐藏 */
@@ -6057,6 +6120,131 @@ static void sv_close_card(int idx) {
     }
     g_sv_tick = 0;
     pd_rect(c->x - 24, c->y - 48, c->x + c->w + 24, c->y + c->h + 24);
+}
+
+/* 任务栏上方的「收起来的画布」小胶囊：点一下放回桌面 */
+#define SV_CHIP_W 96
+#define SV_CHIP_H 26
+#define SV_CHIP_GAP 8
+
+static int sv_chip_x0(int n) {
+    int tot = n * SV_CHIP_W + (n - 1) * SV_CHIP_GAP;
+    int x = (W - tot) / 2;
+    return x < 8 ? 8 : x;
+}
+
+static int sv_chip_y0(void) { return DOCK_Y() - SV_CHIP_H - 12; }
+
+static int sv_chip_count(void) {
+    int n = 0;
+    for (int i = 0; i < SV_POSN; i++) {
+        if (g_svmin[i]) {
+            n++;
+        }
+    }
+    return n;
+}
+
+static void draw_min_chips(void) {
+    int n = sv_chip_count();
+    if (n <= 0) {
+        return;
+    }
+    int x = sv_chip_x0(n);
+    int y = sv_chip_y0();
+    int k = 0;
+    for (int i = 0; i < SV_POSN; i++) {
+        if (!g_svmin[i]) {
+            continue;
+        }
+        int bx = x + k * (SV_CHIP_W + SV_CHIP_GAP);
+        int hot = (g_svmin_hover == i);
+        blend_round(bx, y + (hot ? -2 : 0), SV_CHIP_W, SV_CHIP_H, SV_CHIP_H / 2,
+                    hot ? 0x1C3157u : 0x121F33u, hot ? 190 : 165);
+        blend_round_stroke(bx, y + (hot ? -2 : 0), SV_CHIP_W, SV_CHIP_H, SV_CHIP_H / 2,
+                           0x78AAFFu, hot ? 120 : 45, 1);
+        char num[16];
+        utoa10((unsigned)(g_svmin[i] - 1), num);
+        int tx = bx + 12;
+        int ty = y + (hot ? -2 : 0) + 5;
+        tx = draw_text(tx, ty, "画布 ", 0xBDD2E6u);
+        draw_text(tx, ty, num, 0xEAF4FFu);
+        k++;
+    }
+}
+
+static int sv_hit_chip(int x, int y) {
+    int n = sv_chip_count();
+    if (n <= 0) {
+        return -1;
+    }
+    int x0 = sv_chip_x0(n);
+    int y0 = sv_chip_y0();
+    if (y < y0 - 4 || y > y0 + SV_CHIP_H + 2) {
+        return -1;
+    }
+    for (int k = 0; k < n; k++) {
+        int bx = x0 + k * (SV_CHIP_W + SV_CHIP_GAP);
+        if (x >= bx && x < bx + SV_CHIP_W) {
+            /* 找到第 k 个非空槽 */
+            int idx = 0;
+            for (int i = 0; i < SV_POSN; i++) {
+                if (!g_svmin[i]) {
+                    continue;
+                }
+                if (idx == k) {
+                    return i;
+                }
+                idx++;
+            }
+        }
+    }
+    return -1;
+}
+
+static void sv_chip_hover(int x, int y) {
+    int h = -1;
+    int before = g_svmin_hover;
+    int idx = sv_hit_chip(x, y);
+    if (idx >= 0) {
+        h = idx;
+    }
+    if (before != h) {
+        g_svmin_hover = h;
+        int n = sv_chip_count();
+        if (n > 0) {
+            int x0 = sv_chip_x0(n);
+            pd_rect(x0 - 12, sv_chip_y0() - 12, x0 + n * (SV_CHIP_W + SV_CHIP_GAP) + 12,
+                    sv_chip_y0() + SV_CHIP_H + 12);
+        }
+    }
+}
+
+static void sv_min_restore(int slot) {
+    if (slot < 0 || slot >= SV_POSN || !g_svmin[slot]) {
+        return;
+    }
+    int tid = g_svmin[slot] - 1;
+    g_svmin[slot] = 0;
+    g_svmin_hover = -1;
+    sv_min_del(tid);
+    g_sv_tick = 0;
+    pd_rect(0, 0, W, H);
+}
+
+static int sv_hit_min(int x, int y) {
+    for (int i = 0; i < g_sv_n; i++) {
+        struct svcard *c = &g_sv[i];
+        if (c->tid < 0) {
+            continue;
+        }
+        /* — 在 × 左边 26 px，命中区同样放大一圈 */
+        if (x >= c->x + c->w - 66 && x <= c->x + c->w - 14 &&
+            y >= c->y - 44 && y <= c->y + 4) {
+            return i;
+        }
+    }
+    return -1;
 }
 
 static int sv_hit_close(int x, int y) {
@@ -6126,6 +6314,7 @@ static void render(void) {
     draw_surfaces(); /* 别人开的画布贴在最上面一层 */
     draw_topbar();
     draw_dock();
+    draw_min_chips();
     draw_orbit();
     draw_ctxmenu();
     draw_power_menu();
@@ -6261,6 +6450,15 @@ static void ctx_pick(int i) {
 static void handle_click(int x, int y) {
     int dy0 = DOCK_Y();
 
+    /* 0. 任务栏上方的画布胶囊：点它就放回桌面 */
+    {
+        int chip = sv_hit_chip(x, y);
+        if (chip >= 0) {
+            sv_min_restore(chip);
+            return;
+        }
+    }
+
     /* 0. 日历面板最大：点在面板里就归它，点外面先收起再继续 */
     if (g_cal) {
         if (cal_click(x, y)) {
@@ -6268,8 +6466,18 @@ static void handle_click(int x, int y) {
         }
         g_cal = 0;
     }
-    /* 画布卡片：× 关掉，标题条开始拖（浮层在窗口之上，先判它） */
+    /* 画布卡片：— 收进任务栏、× 关掉、标题条开始拖（浮层在窗口之上，先判它） */
     {
+        int mi = sv_hit_min(x, y);
+        if (mi >= 0) {
+            int tid = g_sv[mi].tid;
+            sv_min_add(tid);
+            g_sv[mi].tid = -1;
+            g_sv_n = 0; /* 下一帧重排，卡片就收起来了 */
+            g_sv_tick = 0;
+            pd_rect(0, 0, W, H);
+            return;
+        }
         int ci = sv_hit_close(x, y);
         if (ci >= 0) {
             sv_close_card(ci);
