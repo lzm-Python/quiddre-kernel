@@ -73,6 +73,15 @@ $(UCDIR)/tlsd.qe: $(UCDIR)/tlsd.o $(UCDIR)/ktls.o $(UCDIR)/ktlshim.o $(UC_OBJS) 
 	$(LD) -T boot/usr/usr.ld -nostdlib -static -z max-page-size=0x1000 -m elf_x86_64 \
 		-o $@ $(UC_OBJS) $(UCDIR)/tlsd.o $(UCDIR)/ktls.o $(UCDIR)/ktlshim.o
 
+# QK 0.3：wmcore 是桌面壳的外壳观感层，随 dsk.qe 一起进包
+$(UCDIR)/wmcore.o: boot/usr/c/wmcore.c include/qkui.h boot/usr/c/libc.h
+	@mkdir -p $(UCDIR)
+	$(CC) $(UCFLAGS) -c -o $@ $<
+
+$(UCDIR)/dsk.qe: $(UCDIR)/dsk.o $(UCDIR)/wmcore.o $(UC_OBJS) boot/usr/usr.ld
+	$(LD) -T boot/usr/usr.ld -nostdlib -static -z max-page-size=0x1000 -m elf_x86_64 \
+		-o $@ $(UC_OBJS) $(UCDIR)/dsk.o $(UCDIR)/wmcore.o
+
 # mono.qe：PE 解析器 + 内嵌最小 PE 样本，单独编一个样本对象进去
 $(UCDIR)/mono_sample.o: boot/usr/c/mono_sample.c
 	@mkdir -p $(UCDIR)
@@ -176,9 +185,12 @@ iso: all $(LIMINE) $(QFS)
 	cp $(KERNEL) $(ISODIR)/boot/qk.elf
 	cp $(QFS) $(ISODIR)/boot/qfs.img
 	cp boot/limine.conf $(ISODIR)/boot/limine.conf
-	@if [ -n "$(SELFTEST)" ]; then \
-		printf '    cmdline: qk.selftest=1\n' >> $(ISODIR)/boot/limine.conf; \
-		echo "selftest build: cmdline qk.selftest=1 已写进引导配置"; \
+	@line=""; \
+	if [ -n "$(SELFTEST)" ]; then line="qk.selftest=1"; fi; \
+	if [ -n "$(QKSHELL)" ]; then line="$$line qk.shell=$(QKSHELL)"; fi; \
+	if [ -n "$$line" ]; then \
+		printf '    cmdline: %s\n' "$$line" >> $(ISODIR)/boot/limine.conf; \
+		echo "cmdline: $$line 已写进引导配置"; \
 	fi
 	cp boot/limine/limine-bios.sys boot/limine/limine-bios-cd.bin boot/limine/limine-uefi-cd.bin $(ISODIR)/boot/limine/
 	cp boot/limine/BOOTX64.EFI $(ISODIR)/EFI/BOOT/

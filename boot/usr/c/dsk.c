@@ -15,6 +15,7 @@
 #include "cirank.h"
 #include "pinyin.h"
 #include "ci.h"
+#include "qkui.h"
 
 static int g_fps;          /* b121：最近一次统计出来的帧率 */
 static int g_render_us;    /* b121：平均每帧花在 render 上的微秒 */
@@ -44,6 +45,15 @@ struct screen_info {
 #define C_TITLE_A  0x20375Eu
 #define C_TITLE_B  0x172848u
 #define C_BAR      0x0C1424u
+
+/* QK 0.3 / MONRO 第一步：强调色与圆角尺度从编译期写死改成运行期参数，
+   由 wmcore 按壳给值。没指定壳时保持原来的样子，老机器升级不变脸。 */
+static unsigned g_accent = 0x5AA9FFu;
+static int g_rad_pct = 100;
+static int g_shell = QK_SHELL_W;
+static int g_shell_set;      /* 命令行指定过壳，优先级高于盘里的存档 */
+#undef C_ACCENT
+#define C_ACCENT (g_accent)
 
 static int W, H, PT, OF;   /* W/H = 逻辑尺寸：整块桌面都按它排 */
 static int PW, PH;         /* 物理屏尺寸：只给 blit 最后那一次放大用 */
@@ -179,6 +189,9 @@ static int corner_in(int i, int j, int w, int h, int r) {
 }
 
 static void round_fill(int x, int y, int w, int h, int r, unsigned c) {
+    if (g_rad_pct != 100) {
+        r = r * g_rad_pct / 100;
+    }
     if (r > w / 2) { r = w / 2; }
     if (r > h / 2) { r = h / 2; }
     if (r <= 0) {
@@ -227,6 +240,11 @@ static unsigned mix(unsigned a, unsigned b, int t) { /* t 0..255，0 = a */
 
 /* 圆角内做竖直渐变：标题栏靠它才不会把角画成直角 */
 static void round_vgrad(int x, int y, int w, int h, int r, unsigned top, unsigned bot) {
+    if (g_rad_pct != 100) {
+        r = r * g_rad_pct / 100;
+        if (r > w / 2) { r = w / 2; }
+        if (r > h / 2) { r = h / 2; }
+    }
     for (int j = 0; j < h; j++) {
         int yy = y + j;
         if (yy < gcy0 || yy >= gcy1) {
@@ -275,6 +293,11 @@ static void vgrad(int x, int y, int w, int h, unsigned top, unsigned bot) {
 
 /* 圆角描边：画外圈 */
 static void round_stroke(int x, int y, int w, int h, int r, unsigned c, int th) {
+    if (g_rad_pct != 100) {
+        r = r * g_rad_pct / 100;
+        if (r > w / 2) { r = w / 2; }
+        if (r > h / 2) { r = h / 2; }
+    }
     for (int k = 0; k < th; k++) {
         int xx = x + k, yy = y + k, ww = w - 2 * k, hh = h - 2 * k;
         int rr = r - k;
@@ -2286,6 +2309,9 @@ static void blend_round_stroke(int x, int y, int w, int h, int r, unsigned c, in
     if (w <= 0 || h <= 0 || a <= 0) {
         return;
     }
+    if (g_rad_pct != 100) {
+        r = r * g_rad_pct / 100;
+    }
     if (r > w / 2) { r = w / 2; }
     if (r > h / 2) { r = h / 2; }
     for (int j = 0; j < h; j++) {
@@ -2493,6 +2519,31 @@ static int cfg_load(void) {
     g_grid_on = gd ? 1 : 0;
     printf("[dsk] cfg loaded theme=%d grid=%d light=%d scale=%d\n", g_theme, g_grid_on, g_light, PSC);
     return 1;
+}
+
+/* QK 0.3 / MONRO 第一步：把壳的观感套上去。
+   命令行写 qk.shell=W|Ma|Ub|Ho 就以壳为准（壁纸、圆角、强调色全换）；
+   没写就完全保持原来的样子——升级不给老机器换脸。 */
+static void shell_apply(void) {
+    int sh = qk_shell_from_env();
+    if (sh >= 0) {
+        g_shell = sh;
+        g_shell_set = 1;
+    }
+    const struct qk_theme *t = qk_theme_get(g_shell);
+    if (!g_shell_set) {
+        g_rad_pct = 100;
+        g_accent = 0x5AA9FFu;
+        return;
+    }
+    g_rad_pct = t->radius_pct;
+    g_accent = t->accent;
+    if (t->theme_idx >= 0 && t->theme_idx < THEME_N) {
+        g_theme = t->theme_idx;
+        g_light = t->light;
+    }
+    printf("[dsk] 外壳 %s（%s）圆角 %d%% 主题 %d light=%d\n",
+           t->shell, t->label, t->radius_pct, g_theme, g_light);
 }
 
 /* b116：改缩放 = 重算逻辑尺寸 + 窗口按比例搬，不做重新布局。
@@ -6399,6 +6450,7 @@ int main(void) {
     }
     g_admin = (unsigned long)sys_fs_key();
     g_cfg_ok = cfg_load();
+    shell_apply();
     if (PSC != 100 && PSC != 125 && PSC != 150) {
         PSC = 100;
     }
@@ -7109,6 +7161,7 @@ int main(void) {
                 int rr = cfg_load();
                 if (rr > 0) {
                     g_cfg_ok = 1;
+                    shell_apply();   /* 盘里的存档不能把壳换回去 */
                     if (PSC != 100) {
                         apply_scale();
                         layout_term();

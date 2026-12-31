@@ -136,6 +136,56 @@ void kmain_main(void) {
         kprintf("[boot] cmdline: (空)\n");
     }
 
+    /* QK 0.3 / MONRO 第一步：命令行写 qk.shell=W|Ma|Ub|Ho（也认 qk_shell=），
+       就把壳名塞进环境变量 QK_SHELL，桌面起来时读一次，换一套长相。
+       不写就什么都不做，保持原样。 */
+    if (g_cmdline && g_cmdline[0]) {
+        static const char *keys[2] = { "qk.shell=", "qk_shell=" };
+        const char *val = 0;
+        for (int ki = 0; ki < 2 && !val; ki++) {
+            const char *k = keys[ki];
+            const char *f = g_cmdline;
+            while (*f) {
+                int i = 0;
+                while (k[i] && f[i] == k[i]) {
+                    i++;
+                }
+                if (!k[i]) {
+                    val = f + i;
+                    break;
+                }
+                f++;
+            }
+        }
+        if (val && val[0]) {
+            char *e = 0;
+            int n = 0;
+            while (val[n] && val[n] != ' ' && val[n] != '\t' && n < 15) {
+                n++;
+            }
+            char *buf = (char *)kmalloc((uint64_t)n + 10);
+            if (buf) {
+                const char *pre = "QK_SHELL=";
+                int i = 0;
+                while (pre[i]) {
+                    buf[i] = pre[i];
+                    i++;
+                }
+                for (int j = 0; j < n; j++) {
+                    char ch = val[j];
+                    if (ch >= 'a' && ch <= 'z') {
+                        ch = (char)(ch - 'a' + 'A');
+                    }
+                    buf[i + j] = ch;
+                }
+                buf[i + n] = 0;
+                k_env_add(buf);
+                kprintf("[boot] 外壳开关：%s\n", buf);
+            }
+            (void)e;
+        }
+    }
+
     /* 第二十一批：网卡只在这里认一次。认到了就起一个自检线程，
      * 认不到整段安静跳过——没有网卡不该影响一台单机桌面。 */
     /* 第二十三批：TLS 的底座先自证——向量对不上，后面握手全是空谈 */
