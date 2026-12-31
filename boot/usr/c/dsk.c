@@ -6169,8 +6169,47 @@ static void draw_min_chips(void) {
         int ty = y + (hot ? -2 : 0) + 5;
         tx = draw_text(tx, ty, "画布 ", 0xBDD2E6u);
         draw_text(tx, ty, num, 0xEAF4FFu);
+        /* 右端一个小 × ：不用先放回桌面，直接关掉任务 */
+        {
+            int dx = bx + SV_CHIP_W - 21;
+            int dyy = y + (hot ? -2 : 0) + (SV_CHIP_H - 16) / 2;
+            round_fill(dx, dyy, 16, 16, 8, 0xE8B4B4);
+            for (int q = 0; q < 10; q++) {
+                fill_rect(dx + 3 + q, dyy + 3 + q, 1, 1, 0xFFFFFF);
+                fill_rect(dx + 12 - q, dyy + 3 + q, 1, 1, 0xFFFFFF);
+            }
+        }
         k++;
     }
+}
+
+/* 胶囊右端 22 px 是关闭区：返回槽位，命中不到返回 -1 */
+static int sv_hit_chip_close(int x, int y) {
+    int n = sv_chip_count();
+    if (n <= 0) {
+        return -1;
+    }
+    int x0 = sv_chip_x0(n);
+    int y0 = sv_chip_y0();
+    if (y < y0 - 4 || y > y0 + SV_CHIP_H + 2) {
+        return -1;
+    }
+    for (int k = 0; k < n; k++) {
+        int bx = x0 + k * (SV_CHIP_W + SV_CHIP_GAP);
+        if (x >= bx + SV_CHIP_W - 22 && x < bx + SV_CHIP_W) {
+            int idx = 0;
+            for (int i = 0; i < SV_POSN; i++) {
+                if (!g_svmin[i]) {
+                    continue;
+                }
+                if (idx == k) {
+                    return i;
+                }
+                idx++;
+            }
+        }
+    }
+    return -1;
 }
 
 static int sv_hit_chip(int x, int y) {
@@ -6450,8 +6489,19 @@ static void ctx_pick(int i) {
 static void handle_click(int x, int y) {
     int dy0 = DOCK_Y();
 
-    /* 0. 任务栏上方的画布胶囊：点它就放回桌面 */
+    /* 0. 任务栏上方的画布胶囊：右端 × 直接关掉任务，其余部位点一下就放回桌面 */
     {
+        int cx = sv_hit_chip_close(x, y);
+        if (cx >= 0) {
+            int tid = g_svmin[cx] - 1;
+            sys_kill(tid, 9);
+            g_svmin[cx] = 0;
+            g_svmin_hover = -1;
+            g_sv_tick = 0;
+            sv_min_del(tid);
+            pd_rect(0, 0, W, H);
+            return;
+        }
         int chip = sv_hit_chip(x, y);
         if (chip >= 0) {
             sv_min_restore(chip);
