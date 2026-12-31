@@ -523,6 +523,23 @@ APIC/IOAPIC 接管中断（8259 退回备用）、内核堆自旋锁、dmesg 环
 
 代码以 MIT 许可证开源，见 `LICENSE`。
 
+## QK 0.3 导入库（b157）：gcc 代码走 IAT 调到位
+
+上一版缺的是 import library——`dlltool` 装不上，mingw 也装不上。这版反过来做：
+先造一个只有导出表的假 `KERNEL32.dll`，让 `ld -m i386pep --dll --out-implib`
+自己吐出标准 import library（`.idata$2/$4/$5/$6/$7` 那套，含 `__imp_WriteFile`）。
+源码侧把 `__declspec(dllimport)` 手写成"从 `__imp_X` 槽取地址再间接调"，
+于是 gcc 编的代码能沿着 `.idata` 一路调进 QK 的桩。
+
+撞上一个真坑：mono 的 Win32 桩按**微软 x64 约定**读 `rcx/rdx/r8/r9`，而本机 gcc
+只会 SysV，`h` 拿到的是第四个参数，`WriteFile` 静悄悄返回 0、一句都不打；
+调用点标 `__attribute__((ms_abi))` 把参数搬对之后才通。
+
+判据：第六轮装 `real3.exe`（5297 字节，`.idata` 140 字节、导入 `ExitProcess`/
+`WriteFile` 两项），IAT 填 2 项，打出「REAL3.EXE 走 IAT 调的 WriteFile，真链接器 +
+真导入库」；第五轮 `real.exe` 改成写完返回，判据变 `第五轮返回 0`；自检 4/4；
+正式包 tlsd 1370 ms 取回 94 字节。细节见 `docs/QK-0.3-导入库.md`。
+
 ## QK 0.3 真链接器 PE（b156）：GNU ld 链出来的东西能装能跑
 
 手写字节拼的 PE 不算"别人的编译器产物"，这版拿真工具链做了一次：gcc 编 ELF 目标，

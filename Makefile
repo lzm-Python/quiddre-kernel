@@ -177,13 +177,34 @@ $(UCDIR)/real.exe: tools/petest/real.c
 		ld -m i386pep -e entry -o $@ $(UCDIR)/real2.o
 	@echo "built $@ ($$(stat -c%s $@) bytes)"
 
+# 导入库：dlltool 装不上，于是反过来——先造一个只有导出表的假 KERNEL32.dll，
+# 让 ld --out-implib 自己吐出标准 import library（.idata$2/$4/$5/$6/$7 那套）。
+$(UCDIR)/libk32.a: tools/petest/fake_k32.c
+	@mkdir -p $(UCDIR)
+	gcc -c -fno-pic -o $(UCDIR)/k32.o tools/petest/fake_k32.c
+	objcopy -R .comment -R .note.gnu.property -R .note.gnu.build-id -R .eh_frame \
+		$(UCDIR)/k32.o $(UCDIR)/k32b.o
+	ld -m i386pep --dll --export-all-symbols --out-implib $@ \
+		-o $(UCDIR)/KERNEL32.dll $(UCDIR)/k32b.o
+	@echo "built $@ ($$(stat -c%s $@) bytes)"
+
+# 真 gcc 代码靠 __imp_WriteFile 取 IAT 槽再间接调，等价于 __declspec(dllimport)。
+$(UCDIR)/real3.exe: tools/petest/real3.c $(UCDIR)/libk32.a
+	@mkdir -p $(UCDIR)
+	gcc -c -O1 -fno-stack-protector -fno-pic -mcmodel=large -mno-red-zone \
+		-fno-asynchronous-unwind-tables -o $(UCDIR)/real3.o tools/petest/real3.c
+	objcopy -R .comment -R .note.gnu.property -R .note.gnu.build-id -R .eh_frame \
+		$(UCDIR)/real3.o $(UCDIR)/real3b.o
+	ld -m i386pep -e entry -o $@ $(UCDIR)/real3b.o -L$(UCDIR) -lk32
+	@echo "built $@ ($$(stat -c%s $@) bytes)"
+
 $(UCDIR)/demo.exe: tools/mkpe.py
 	@mkdir -p $(UCDIR)
 	python3 tools/mkpe.py --exe $@
 
-$(QFS): usr tools/mkfs_qfs.py $(UCDIR)/demo.exe $(UCDIR)/real.exe
+$(QFS): usr tools/mkfs_qfs.py $(UCDIR)/demo.exe $(UCDIR)/real.exe $(UCDIR)/real3.exe
 	python3 tools/mkfs_qfs.py --out $(QFS) --size-mb 16 --dir $(USRDIR) \
-		--add readme.txt:tools/qfs-readme.txt --add demo.exe:$(UCDIR)/demo.exe --add real.exe:$(UCDIR)/real.exe \
+		--add readme.txt:tools/qfs-readme.txt --add demo.exe:$(UCDIR)/demo.exe --add real.exe:$(UCDIR)/real.exe --add real3.exe:$(UCDIR)/real3.exe \
 		$(foreach q,$(UC_QES),--add $(notdir $(q)):$(q))
 
 qfs: $(QFS)

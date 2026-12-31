@@ -1105,14 +1105,31 @@ int main(void) {
     }
 
     /* 第五轮：真链接器产物。gcc 编 ELF 目标，GNU ld 用 i386pep 直接链成 PE32+，
-     * 节表、对齐、.idata/.reloc 全是链接器排的。它自己 int 0x80 写串口再 exit，
-     * 所以 em 这一轮跑完 mono 就跟着结束了，是最后一件。 */
+     * 节表、对齐、.idata/.reloc 全是链接器排的。它写串口后返回，不 exit。 */
     p("[mono] === 第五轮：GNU ld 链出来的真 PE ===\n");
     {
         int r5 = run_from_disk("real.exe");
         p("[mono] 第五轮返回 ");
         pdec(r5);
-        p("（真 PE 自己 exit 的话不会回到这里）\n");
+        p("\n");
+        if (r5 != 0) {
+            p("[mono] 第五轮失败，码 ");
+            pdec(r5);
+            p("\n");
+        }
+    }
+
+    /* 第六轮：同一个真链接器，但这次带 import library。
+     * dlltool 装不上，就用 ld --out-implib 从一个只有导出表的假 KERNEL32.dll
+     * 反吐出标准 import library，源码里靠 __imp_WriteFile 取 IAT 槽再间接调，
+     * 等价于 __declspec(dllimport)。这一轮是"真编译器产出的代码走 IAT 调 QK 桩"，
+     * 最后 ExitProcess 收工，会带走 mono。 */
+    p("[mono] === 第六轮：真导入库 + IAT ===\n");
+    {
+        int r6 = run_from_disk("real3.exe");
+        p("[mono] 第六轮返回 ");
+        pdec(r6);
+        p("（exit 会带走 mono，正常就不会回到这里）\n");
     }
     return 0;
 }

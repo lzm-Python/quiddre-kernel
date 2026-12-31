@@ -8,6 +8,5 @@ void entry(void) {
     int n = 0;
     while (msg[n]) n++;
     sc3(1, 1, (long)msg, n);
-    sc3(2, 0, 0, 0);
-    for (;;) {}
+    /* 不 exit：这一轮跑完要回 mono，后面还有一轮走 IAT 的。 */
 }
