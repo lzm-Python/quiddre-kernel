@@ -766,6 +766,172 @@ __attribute__((naked)) static void pe_heapfree(void) {
             "sub $8, %rsp\n\tcall *%rax\n\tadd $8, %rsp\n\tret");
 }
 
+/* ---------- 第三拨桩：TLS 槽与 CRT 开局件（b159） ----------
+ * 真 msvcrt 的 mainCRTStartup 一进来就摸这些东西：TLS 槽、临界区、
+ * SYSTEM_INFO、启动信息、版本号、进程线程号、代码页。它们大多是"占位即可"，
+ * 但少一个就整份装载被拒——宁可给个诚实的空实现，也不让程序在门口倒下。
+ * 一个内核 syscall 号都没新增。 */
+#define QK_TLV 8
+
+static unsigned long long g_tlv[QK_TLV];
+static unsigned char g_tlv_used[QK_TLV];
+
+static long qk32_tlsalloc(void) {
+    for (int i = 0; i < QK_TLV; i++) {
+        if (!g_tlv_used[i]) {
+            g_tlv_used[i] = 1;
+            g_tlv[i] = 0;
+            return i;
+        }
+    }
+    return -1;   /* TLS_OUT_OF_INDEXES 那个 -1 */
+}
+static int qk32_tlsfree(long i) {
+    if (i < 0 || i >= QK_TLV || !g_tlv_used[i]) return 0;
+    g_tlv_used[i] = 0;
+    g_tlv[i] = 0;
+    return 1;
+}
+static unsigned long long qk32_tlsget(long i) {
+    if (i < 0 || i >= QK_TLV || !g_tlv_used[i]) return 0;
+    return g_tlv[i];
+}
+static int qk32_tlsset(long i, unsigned long long v) {
+    if (i < 0 || i >= QK_TLV || !g_tlv_used[i]) return 0;
+    g_tlv[i] = v;
+    return 1;
+}
+
+/* 临界区：本版单核抢占式，先当"占位 + 清零"用。真要做就等多核调度。
+ * 结构头 40 字节，InitializeCriticalSection 至少要把它写干净。 */
+static int qk32_initcs(void *p) {
+    if (p) for (int i = 0; i < 40; i++) ((unsigned char *)p)[i] = 0;
+    return 0;
+}
+static int qk32_entercs(void *p) { (void)p; return 0; }
+static int qk32_leavecs(void *p) { (void)p; return 0; }
+static int qk32_delcs(void *p) { (void)p; return 0; }
+
+/* SYSTEM_INFO：按 Win64 的布局填 48 字节，页 4 KiB、单处理器、粒度 64 KiB。 */
+static int qk32_sysinfo(void *p) {
+    if (!p) return 0;
+    unsigned char *b = (unsigned char *)p;
+    for (int i = 0; i < 48; i++) b[i] = 0;
+    *(unsigned short *)(b + 0) = 9;                               /* AMD64 */
+    *(unsigned *)(b + 4) = 4096;                                  /* dwPageSize */
+    *(unsigned long long *)(b + 8) = 0x10000ull;                  /* lpMinimum */
+    *(unsigned long long *)(b + 16) = 0x7fffffffffffull;          /* lpMaximum */
+    *(unsigned long long *)(b + 24) = 1;                          /* dwActiveProcessorMask */
+    *(unsigned *)(b + 32) = 1;                                    /* dwNumberOfProcessors */
+    *(unsigned *)(b + 36) = 8664;                                 /* dwProcessorType */
+    *(unsigned *)(b + 40) = 0x10000;                              /* dwAllocationGranularity */
+    *(unsigned short *)(b + 44) = 6;                              /* wProcessorLevel */
+    *(unsigned short *)(b + 46) = 1;
+    return 0;
+}
+/* STARTUPINFOA 68 字节，先全零 + cb 字段填 68。 */
+static int qk32_startupinfo(void *p) {
+    if (!p) return 0;
+    unsigned char *b = (unsigned char *)p;
+    for (int i = 0; i < 68; i++) b[i] = 0;
+    *(unsigned *)(b + 0) = 68;
+    return 0;
+}
+static long qk32_version(void) { return 0x00000A00; }  /* 10.0，高 16 位 build 先当 0 */
+static long qk32_curproc(void) { return -1; }          /* 伪句柄 */
+static long qk32_curthread(void) { return -2; }
+static long qk32_curpid(void) { return 1; }
+static long qk32_acp(void) { return 936; }             /* GBK，跟盘上文件名一路 */
+static long qk32_ipfp(long f) { (void)f; return 0; }   /* 什么特性都说没有 */
+static long qk32_getenv(const char *n, char *b, long c) { (void)n; (void)b; (void)c; return 0; }  /* 没有环境块 */
+
+static volatile unsigned long long g_fn_tlv_alloc __attribute__((used)) = (unsigned long long)&qk32_tlsalloc;
+static volatile unsigned long long g_fn_tlv_free __attribute__((used)) = (unsigned long long)&qk32_tlsfree;
+static volatile unsigned long long g_fn_tlv_get __attribute__((used)) = (unsigned long long)&qk32_tlsget;
+static volatile unsigned long long g_fn_tlv_set __attribute__((used)) = (unsigned long long)&qk32_tlsset;
+static volatile unsigned long long g_fn_cs_init __attribute__((used)) = (unsigned long long)&qk32_initcs;
+static volatile unsigned long long g_fn_cs_enter __attribute__((used)) = (unsigned long long)&qk32_entercs;
+static volatile unsigned long long g_fn_cs_leave __attribute__((used)) = (unsigned long long)&qk32_leavecs;
+static volatile unsigned long long g_fn_cs_del __attribute__((used)) = (unsigned long long)&qk32_delcs;
+static volatile unsigned long long g_fn_sysinfo __attribute__((used)) = (unsigned long long)&qk32_sysinfo;
+static volatile unsigned long long g_fn_startup __attribute__((used)) = (unsigned long long)&qk32_startupinfo;
+static volatile unsigned long long g_fn_version __attribute__((used)) = (unsigned long long)&qk32_version;
+static volatile unsigned long long g_fn_curproc __attribute__((used)) = (unsigned long long)&qk32_curproc;
+static volatile unsigned long long g_fn_curthread __attribute__((used)) = (unsigned long long)&qk32_curthread;
+static volatile unsigned long long g_fn_curpid __attribute__((used)) = (unsigned long long)&qk32_curpid;
+static volatile unsigned long long g_fn_acp __attribute__((used)) = (unsigned long long)&qk32_acp;
+static volatile unsigned long long g_fn_ipfp __attribute__((used)) = (unsigned long long)&qk32_ipfp;
+static volatile unsigned long long g_fn_getenv __attribute__((used)) = (unsigned long long)&qk32_getenv;
+
+__attribute__((naked)) static void pe_tlv_alloc(void) {
+    __asm__("mov g_fn_tlv_alloc(%rip), %rax\n\t"
+            "sub $8, %rsp\n\tcall *%rax\n\tadd $8, %rsp\n\tret");
+}
+__attribute__((naked)) static void pe_tlv_free(void) {
+    __asm__("mov g_fn_tlv_free(%rip), %rax\n\tmov %rcx, %rdi\n\t"
+            "sub $8, %rsp\n\tcall *%rax\n\tadd $8, %rsp\n\tret");
+}
+__attribute__((naked)) static void pe_tlv_get(void) {
+    __asm__("mov g_fn_tlv_get(%rip), %rax\n\tmov %rcx, %rdi\n\t"
+            "sub $8, %rsp\n\tcall *%rax\n\tadd $8, %rsp\n\tret");
+}
+__attribute__((naked)) static void pe_tlv_set(void) {
+    __asm__("mov g_fn_tlv_set(%rip), %rax\n\tmov %rcx, %rdi\n\tmov %rdx, %rsi\n\t"
+            "sub $8, %rsp\n\tcall *%rax\n\tadd $8, %rsp\n\tret");
+}
+__attribute__((naked)) static void pe_cs_init(void) {
+    __asm__("mov g_fn_cs_init(%rip), %rax\n\tmov %rcx, %rdi\n\t"
+            "sub $8, %rsp\n\tcall *%rax\n\tadd $8, %rsp\n\tret");
+}
+__attribute__((naked)) static void pe_cs_enter(void) {
+    __asm__("mov g_fn_cs_enter(%rip), %rax\n\tmov %rcx, %rdi\n\t"
+            "sub $8, %rsp\n\tcall *%rax\n\tadd $8, %rsp\n\tret");
+}
+__attribute__((naked)) static void pe_cs_leave(void) {
+    __asm__("mov g_fn_cs_leave(%rip), %rax\n\tmov %rcx, %rdi\n\t"
+            "sub $8, %rsp\n\tcall *%rax\n\tadd $8, %rsp\n\tret");
+}
+__attribute__((naked)) static void pe_cs_del(void) {
+    __asm__("mov g_fn_cs_del(%rip), %rax\n\tmov %rcx, %rdi\n\t"
+            "sub $8, %rsp\n\tcall *%rax\n\tadd $8, %rsp\n\tret");
+}
+__attribute__((naked)) static void pe_sysinfo(void) {
+    __asm__("mov g_fn_sysinfo(%rip), %rax\n\tmov %rcx, %rdi\n\t"
+            "sub $8, %rsp\n\tcall *%rax\n\tadd $8, %rsp\n\tret");
+}
+__attribute__((naked)) static void pe_startup(void) {
+    __asm__("mov g_fn_startup(%rip), %rax\n\tmov %rcx, %rdi\n\t"
+            "sub $8, %rsp\n\tcall *%rax\n\tadd $8, %rsp\n\tret");
+}
+__attribute__((naked)) static void pe_version(void) {
+    __asm__("mov g_fn_version(%rip), %rax\n\t"
+            "sub $8, %rsp\n\tcall *%rax\n\tadd $8, %rsp\n\tret");
+}
+__attribute__((naked)) static void pe_curproc(void) {
+    __asm__("mov g_fn_curproc(%rip), %rax\n\t"
+            "sub $8, %rsp\n\tcall *%rax\n\tadd $8, %rsp\n\tret");
+}
+__attribute__((naked)) static void pe_curthread(void) {
+    __asm__("mov g_fn_curthread(%rip), %rax\n\t"
+            "sub $8, %rsp\n\tcall *%rax\n\tadd $8, %rsp\n\tret");
+}
+__attribute__((naked)) static void pe_curpid(void) {
+    __asm__("mov g_fn_curpid(%rip), %rax\n\t"
+            "sub $8, %rsp\n\tcall *%rax\n\tadd $8, %rsp\n\tret");
+}
+__attribute__((naked)) static void pe_acp(void) {
+    __asm__("mov g_fn_acp(%rip), %rax\n\t"
+            "sub $8, %rsp\n\tcall *%rax\n\tadd $8, %rsp\n\tret");
+}
+__attribute__((naked)) static void pe_ipfp(void) {
+    __asm__("mov g_fn_ipfp(%rip), %rax\n\tmov %rcx, %rdi\n\t"
+            "sub $8, %rsp\n\tcall *%rax\n\tadd $8, %rsp\n\tret");
+}
+__attribute__((naked)) static void pe_getenv(void) {
+    __asm__("mov g_fn_getenv(%rip), %rax\n\tmov %rcx, %rdi\n\tmov %rdx, %rsi\n\tmov %r8, %rdx\n\t"
+            "sub $8, %rsp\n\tcall *%rax\n\tadd $8, %rsp\n\tret");
+}
+
 /* ---------- QK32 名字层 ----------
  * PE 导入表里的名字是 Win32 的，桩的形参布局也是 Win32 的；内核只认自己那套
  * syscall 名。这张表就是两者的接缝：一行一个 Win32 名 -> (QK 名, 桩, 号槽)。
@@ -807,7 +973,25 @@ static const struct qk32_sym g_qk32[] = {
     {"GetProcessHeap", "mono:heap", (unsigned long long)&pe_processheap, 0, QK32_CALL},
     {"HeapAlloc", "mono:heap", (unsigned long long)&pe_heapalloc, 0, QK32_CALL},
     {"HeapFree", "mono:heap", (unsigned long long)&pe_heapfree, 0, QK32_CALL},
+    {"TlsAlloc", "mono:tls", (unsigned long long)&pe_tlv_alloc, 0, QK32_CALL},
+    {"TlsFree", "mono:tls", (unsigned long long)&pe_tlv_free, 0, QK32_CALL},
+    {"TlsGetValue", "mono:tls", (unsigned long long)&pe_tlv_get, 0, QK32_CALL},
+    {"TlsSetValue", "mono:tls", (unsigned long long)&pe_tlv_set, 0, QK32_CALL},
+    {"InitializeCriticalSection", "mono:cs", (unsigned long long)&pe_cs_init, 0, QK32_CALL},
+    {"EnterCriticalSection", "mono:cs", (unsigned long long)&pe_cs_enter, 0, QK32_CALL},
+    {"LeaveCriticalSection", "mono:cs", (unsigned long long)&pe_cs_leave, 0, QK32_CALL},
+    {"DeleteCriticalSection", "mono:cs", (unsigned long long)&pe_cs_del, 0, QK32_CALL},
+    {"GetSystemInfo", "mono:info", (unsigned long long)&pe_sysinfo, 0, QK32_CALL},
+    {"GetStartupInfoA", "mono:info", (unsigned long long)&pe_startup, 0, QK32_CALL},
+    {"GetVersion", "mono:info", (unsigned long long)&pe_version, 0, QK32_CALL},
+    {"GetCurrentProcess", "mono:info", (unsigned long long)&pe_curproc, 0, QK32_CALL},
+    {"GetCurrentThread", "mono:info", (unsigned long long)&pe_curthread, 0, QK32_CALL},
+    {"GetCurrentProcessId", "mono:info", (unsigned long long)&pe_curpid, 0, QK32_CALL},
+    {"GetACP", "mono:info", (unsigned long long)&pe_acp, 0, QK32_CALL},
+    {"IsProcessorFeaturePresent", "mono:info", (unsigned long long)&pe_ipfp, 0, QK32_CALL},
+    {"GetEnvironmentVariableA", "mono:env", (unsigned long long)&pe_getenv, 0, QK32_CALL},
 };
+
 #define NQK32 ((int)(sizeof(g_qk32) / sizeof(g_qk32[0])))
 
 static int sl(const char *s) {
@@ -1364,14 +1548,29 @@ int main(void) {
         }
     }
 
-    /* 第七轮：一整套常用 KERNEL32 桩一起上——标准输出句柄、时钟、睡眠、
-     * 一页虚拟内存写读校验、模块基址、命令行、lstrlenA。这一轮末尾的
-     * ExitProcess 会带走 mono，所以它必须排在最后。 */
-    p("[mono] === 第七轮：一整套 KERNEL32 桩 ===\n");
+    /* 第七轮：CRT 开局件——TLS 槽、临界区、SYSTEM_INFO、STARTUPINFOA、
+     * 版本号、进程号、代码页。它写完就返回。 */
+    p("[mono] === 第七轮：CRT 开局件（TLS 槽、临界区、SYSTEM_INFO） ===\n");
     {
-        int r7 = run_from_disk("real4.exe");
+        int r7 = run_from_disk("real5.exe");
         p("[mono] 第七轮返回 ");
         pdec(r7);
+        p("\n");
+        if (r7 != 0) {
+            p("[mono] 第七轮失败，码 ");
+            pdec(r7);
+            p("\n");
+        }
+    }
+
+    /* 第八轮：一整套常用 KERNEL32 桩——标准输出句柄、时钟、睡眠、一页虚拟内存
+     * 写读校验、模块基址、命令行、lstrlenA。这一轮末尾的 ExitProcess 会带走
+     * mono，所以它必须排在最后。 */
+    p("[mono] === 第八轮：一整套 KERNEL32 桩（最后一件，ExitProcess 收尾） ===\n");
+    {
+        int r8 = run_from_disk("real4.exe");
+        p("[mono] 第八轮返回 ");
+        pdec(r8);
         p("（ExitProcess 会带走 mono，正常就不会回到这里）\n");
     }
     return 0;

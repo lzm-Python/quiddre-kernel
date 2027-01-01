@@ -523,6 +523,24 @@ APIC/IOAPIC 接管中断（8259 退回备用）、内核堆自旋锁、dmesg 环
 
 代码以 MIT 许可证开源，见 `LICENSE`。
 
+## QK 0.3 CRT 开局件（b159）：别倒在门口
+
+真 msvcrt 的 `mainCRTStartup` 在调 `main` 之前要摸一堆东西。这版补了十七个名字：
+`TlsAlloc`/`TlsFree`/`TlsGetValue`/`TlsSetValue`（mono 里八个槽的进程内表）、
+四个临界区函数（40 字节头清零，Enter/Leave/Delete 空实现）、`GetSystemInfo`
+（按 Win64 布局填 48 字节：页 4096、单处理器、粒度 64 KiB）、`GetStartupInfoA`、
+`GetVersion`、`GetCurrentProcess`/`GetCurrentThread`/`GetCurrentProcessId`、
+`GetACP`、`IsProcessorFeaturePresent`、`GetEnvironmentVariableA`。仍是零个新 syscall。
+
+如实记两条边界：这是**进程级单线程** TLS 语义（一个 PE 镜像就是一个 task，还没有线程
+这层），PE 的 `.tls` 目录（`AddressOfIndex`、回调）这一版没解析，`__declspec(thread)`
+那条路没通。
+
+判据：`real5.exe`（9553 字节，15 项导入）打出 `TlsAlloc -> 槽 0`、`TlsGetValue=0x1234567890ab
+对得上`、第二个槽 1 不撞、临界区四连过、`SYSTEM_INFO` 页 4096/1 个处理器/粒度 65536、
+`STARTUPINFOA.cb = 68`、`GetVersion = 0xa00`、代码页 936；第八轮再跑 b158 那套并以
+`ExitProcess` 收尾；自检 4/4；正式包 tlsd 1416 ms。细节见 `docs/QK-0.3-CRT开局件.md`。
+
 ## QK 0.3 命令行与常用桩（b158）：能点名装任意 exe
 
 `sys_args`（27 号）一直躺在内核里没接。这版接上：mono 的参数首词是 `*.exe` 就装它，

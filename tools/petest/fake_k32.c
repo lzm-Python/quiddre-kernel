@@ -17,3 +17,21 @@ void *ExitThread(int c) { (void)c; return 0; }
 void *GetProcessHeap(void) { return 0; }
 void *HeapAlloc(void *h, unsigned f, unsigned long long s) { (void)h;(void)f;(void)s; return 0; }
 void *HeapFree(void *h, unsigned f, void *p) { (void)h;(void)f;(void)p; return 0; }
+/* b159：TLS 槽与 CRT 开局件 */
+void *TlsAlloc(void) { return 0; }
+void *TlsFree(unsigned i) { (void)i; return 0; }
+void *TlsGetValue(unsigned i) { (void)i; return 0; }
+void *TlsSetValue(unsigned i, void *v) { (void)i;(void)v; return 0; }
+void *InitializeCriticalSection(void *p) { (void)p; return 0; }
+void *EnterCriticalSection(void *p) { (void)p; return 0; }
+void *LeaveCriticalSection(void *p) { (void)p; return 0; }
+void *DeleteCriticalSection(void *p) { (void)p; return 0; }
+void *GetSystemInfo(void *p) { (void)p; return 0; }
+void *GetStartupInfoA(void *p) { (void)p; return 0; }
+void *GetVersion(void) { return 0; }
+void *GetCurrentProcess(void) { return 0; }
+void *GetCurrentThread(void) { return 0; }
+void *GetCurrentProcessId(void) { return 0; }
+void *GetACP(void) { return 0; }
+void *IsProcessorFeaturePresent(unsigned f) { (void)f; return 0; }
+void *GetEnvironmentVariableA(const char *n, char *b, unsigned c) { (void)n;(void)b;(void)c; return 0; }
