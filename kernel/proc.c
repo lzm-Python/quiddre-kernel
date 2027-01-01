@@ -338,6 +338,11 @@ static int user_mem_out(uint64_t uva, const void *src, uint32_t len) {
     if (uva_check(cr3, uva, len, 1) < 0) {
         return -1;
     }
+    /* 1.9.9：先把目标页私有化再写。不这么做的话：内核写的是物理页旧副本，
+     * 用户态下一次写这一页会触发 CoW 分裂，之后用户看到的就是新页，内核写的
+     * 东西再也读不到了 —— 表现就是"第一次系统调用能写进去，第二次就没了"。 */
+    cow_private_before_write(cr3, uva & ~0xFFFull);
+    cow_private_before_write(cr3, (uva + len - 1) & ~0xFFFull);
     const uint8_t *s = (const uint8_t *)src;
     for (uint32_t i = 0; i < len; i++) {
         uint64_t pa = vmm_user_phys_at(cr3, uva + i);
@@ -1696,9 +1701,8 @@ void syscall_dispatch(struct regs *r) {
         return;
     }
     case 92: { /* evt_get(uva)：画布程序读自己收到的点击/松开/拖动。
-                 1.9.9：不要走 user_mem_out —— 它内部用 read_cr3()，那是"眼下这个
-                 CPU 上跑的页表"，跟这个任务自己的 sched_cr3() 不是一回事；第一个
-                 事件碰巧落对页，第二个就写到别处去了。这里显式用任务的 pml4。 */
+                 照抄 35 号（时间）那条已经验证能写进用户内存的路子：
+                 user_mem_out 直接拷，不自己逐字节拼物理地址。 */
         int me = (int)sched_current();
         int out[3];
         if (evt_get(me, out) != 1) {
@@ -1706,20 +1710,7 @@ void syscall_dispatch(struct regs *r) {
             out[1] = 0;
             out[2] = 0;
         }
-        uint64_t pml4 = sched_cr3(me);
-        if (!pml4) {
-            pml4 = read_cr3();
-        }
-        if (uva_check(pml4, r->rdi, sizeof(out), 1) == 0) {
-            const unsigned char *sp = (const unsigned char *)out;
-            for (uint64_t i = 0; i < sizeof(out); i++) {
-                uint64_t pa = vmm_user_phys_at(pml4, r->rdi + i);
-                if (pa == 0) {
-                    break;
-                }
-                *(unsigned char *)(pa + hhdm_offset()) = sp[i];
-            }
-        }
+        user_mem_out(r->rdi, out, sizeof(out));
         r->rax = 1;
         return;
     }
