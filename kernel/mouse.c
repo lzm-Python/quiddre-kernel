@@ -97,7 +97,15 @@ void mouse_init(void) {
     mouse_write(0x50);
     (void)mouse_read();
     mouse_write(0xF2);
-    uint8_t id = mouse_read();
+    /* F2 先回一个 ACK(0xFA)，id 在它后面。以前把 ACK 当 id，于是永远判成
+       "wheel off"，四字节包根本没开过 —— 1.9.10 修这里 */
+    uint8_t id = 0;
+    for (int i = 0; i < 4; i++) {
+        id = mouse_read();
+        if (id != 0xFA) {
+            break;
+        }
+    }
     g_wheel = (id == 0x03);
     if (g_wheel) {
         mouse_write(0xF3);
