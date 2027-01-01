@@ -644,6 +644,11 @@ __attribute__((naked)) static int pe_findclose(void) {
 static int sl(const char *s);
 /* 当前装着的镜像基址：GetModuleHandleA 要它，bail() 也要它，所以提前到桩前面。 */
 static unsigned long long g_img;
+
+/* 当前镜像的异常表（.pdata）。只有一个模块，不用遍历链表。 */
+static unsigned g_exc_rva;
+static unsigned g_exc_cnt;
+static unsigned g_exc_eh;
 static int qk32_writefile(long h, const unsigned char *buf, unsigned int n, unsigned int *written);
 
 static int g_lasterr;
@@ -681,6 +686,21 @@ static int qk32_setlasterr(long e) { g_lasterr = (int)e; return 0; }
 static int qk32_lstrlen(const char *s) { return sl(s); }
 static int qk32_exitthread(long code) { sys_exit((int)code); return 0; }
 
+/* RtlLookupFunctionEntry：pc 落在哪一条 RUNTIME_FUNCTION 里，就把那条的地址交出去。
+ * 顺便把 ImageBase 写回调用方给的槽——真 Windows 就是这么给 unwind 用的。 */
+static void *qk32_lookup_entry(unsigned long long pc, unsigned long long *ib, void *hist) {
+    (void)hist;
+    if (ib) *ib = g_img;
+    if (!g_img || !g_exc_rva || !g_exc_cnt) return 0;
+    unsigned long long rv = pc - g_img;
+    for (unsigned i = 0; i < g_exc_cnt; i++) {
+        unsigned *rf = (unsigned *)(g_img + g_exc_rva + i * 12);
+        if (rv >= rf[0] && rv < rf[1]) return rf;
+    }
+    return 0;
+}
+static volatile unsigned long long g_fn_lfe __attribute__((used)) = (unsigned long long)&qk32_lookup_entry;
+
 /* 进程堆：一次要 128 KiB 自己 bump，HeapFree 只当"收到了"。真程序的小分配九成
  * 落在这里，够用；要精确回收就等后面做真堆。 */
 static long qk32_processheap(void) { return 1; }
@@ -715,6 +735,10 @@ static volatile unsigned long long g_fn_pheap __attribute__((used)) = (unsigned 
 static volatile unsigned long long g_fn_halloc __attribute__((used)) = (unsigned long long)&qk32_heapalloc;
 static volatile unsigned long long g_fn_hfree __attribute__((used)) = (unsigned long long)&qk32_heapfree;
 
+__attribute__((naked)) static void pe_lookup(void) {
+    __asm__("mov g_fn_lfe(%rip), %rax\n\tmov %rcx, %rdi\n\tmov %rdx, %rsi\n\tmov %r8, %rdx\n\t"
+            "sub $8, %rsp\n\tcall *%rax\n\tadd $8, %rsp\n\tret");
+}
 __attribute__((naked)) static void pe_sleep(void) {
     __asm__("mov g_fn_sleep(%rip), %rax\n\tmov %rcx, %rdi\n\tsub $8, %rsp\n\tcall *%rax\n\tadd $8, %rsp\n\tret");
 }
@@ -990,6 +1014,7 @@ static const struct qk32_sym g_qk32[] = {
     {"GetACP", "mono:info", (unsigned long long)&pe_acp, 0, QK32_CALL},
     {"IsProcessorFeaturePresent", "mono:info", (unsigned long long)&pe_ipfp, 0, QK32_CALL},
     {"GetEnvironmentVariableA", "mono:env", (unsigned long long)&pe_getenv, 0, QK32_CALL},
+    {"RtlLookupFunctionEntry", "mono:unwind", (unsigned long long)&pe_lookup, 0, QK32_CALL},
 };
 
 #define NQK32 ((int)(sizeof(g_qk32) / sizeof(g_qk32[0])))
@@ -1035,6 +1060,9 @@ static int load_image(const unsigned char *f, int len, int force_shift) {
     g_img_len = 0;
     g_tls_blk = 0;
     g_tls_pages = 0;
+    g_exc_rva = 0;
+    g_exc_cnt = 0;
+    g_exc_eh = 0;
     p("[mono] 样本 "); pdec(len); p(" 字节\n");
 
     /* ---------- 一、头 ---------- */
@@ -1407,6 +1435,41 @@ static int load_image(const unsigned char *f, int len, int force_shift) {
         }
     }
 
+    /* ---------- 五点六、异常表（.pdata） ---------- */
+    /* 数据目录第 3 项。每一项 12 字节：Begin/End/UnwindInfo 三个 RVA。这里只先
+     * 认表、核范围、点一遍 UNWIND_INFO 的头，让 RtlLookupFunctionEntry 有的查；
+     * 真展开（RtlVirtualUnwind 那套）还没做。 */
+    unsigned exc_rva = rd32(opt + 112 + 3 * 8);
+    unsigned exc_sz = rd32(opt + 112 + 3 * 8 + 4);
+    g_exc_rva = 0;
+    g_exc_cnt = 0;
+    g_exc_eh = 0;
+    if (exc_rva && exc_sz >= 12) {
+        unsigned n = exc_sz / 12;
+        unsigned good = 0, eh = 0;
+        for (unsigned i = 0; i < n; i++) {
+            unsigned *rf = (unsigned *)(actual + exc_rva + i * 12);
+            if (rf[1] <= rf[0] || rf[1] > size_image) {
+                p("[mono] 第 "); pdec((long)i); p(" 条异常项范围不对：");
+                phex(rf[0]); p(" .. "); phex(rf[1]); p("\n");
+                continue;
+            }
+            good++;
+            unsigned ui = rf[2];
+            if (ui + 4 <= size_image) {
+                unsigned char *u = (unsigned char *)(actual + ui);
+                if ((u[0] & 7) == 1 && ((u[0] >> 3) & 1)) eh++;
+            }
+        }
+        g_exc_rva = exc_rva;
+        g_exc_cnt = good;
+        g_exc_eh = eh;
+        p("[mono] 异常表："); pdec((long)n); p(" 条，可用 ");
+        pdec((long)good); p(" 条，有处理器 "); pdec((long)eh); p(" 条\n");
+    } else {
+        p("[mono] 没有异常表\n");
+    }
+
     /* ---------- 六、跳进去 ---------- */
     unsigned long long ep = actual + entry;
     p("[mono] 跳到入口 "); phex(ep); p("\n");
@@ -1662,14 +1725,30 @@ int main(void) {
         }
     }
 
-    /* 第九轮：一整套常用 KERNEL32 桩——标准输出句柄、时钟、睡眠、一页虚拟内存
+    /* 第九轮：异常表。样本拿自己的函数地址问 RtlLookupFunctionEntry，再自己
+     * 按 PE 头把那张 RUNTIME_FUNCTION 读出来对。表是链接后由 tools/mkpdata.py
+     * 挂的。它写完就返回。 */
+    p("[mono] === 第九轮：异常表（.pdata） ===\n");
+    {
+        int r9 = run_from_disk("real7.exe");
+        p("[mono] 第九轮返回 ");
+        pdec(r9);
+        p("\n");
+        if (r9 != 0) {
+            p("[mono] 第九轮失败，码 ");
+            pdec(r9);
+            p("\n");
+        }
+    }
+
+    /* 第十轮：一整套常用 KERNEL32 桩——标准输出句柄、时钟、睡眠、一页虚拟内存
      * 写读校验、模块基址、命令行、lstrlenA。这一轮末尾的 ExitProcess 会带走
      * mono，所以它必须排在最后。 */
     p("[mono] === 第九轮：一整套 KERNEL32 桩（最后一件，ExitProcess 收尾） ===\n");
     {
-        int r9 = run_from_disk("real4.exe");
-        p("[mono] 第九轮返回 ");
-        pdec(r9);
+        int r10 = run_from_disk("real4.exe");
+        p("[mono] 第十轮返回 ");
+        pdec(r10);
         p("（ExitProcess 会带走 mono，正常就不会回到这里）\n");
     }
     return 0;

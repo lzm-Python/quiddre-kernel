@@ -218,6 +218,17 @@ $(UCDIR)/real5.exe: tools/petest/real5.c $(UCDIR)/libk32.a
 	@echo "built $@ ($$(stat -c%s $@) bytes)"
 
 # 真 PE 的 TLS 目录：链接之后由 mktls.py 挂上去（gcc 产不出 PE 那套模型）。
+# 异常表也一样：链接之后由 mkpdata.py 挂 .pdata + UNWIND_INFO。
+$(UCDIR)/real7.exe: tools/petest/real7.c $(UCDIR)/libk32.a tools/mkpdata.py
+	@mkdir -p $(UCDIR)
+	gcc -c -O1 -fno-stack-protector -fno-pic -mcmodel=large -mno-red-zone \
+		-fno-asynchronous-unwind-tables -o $(UCDIR)/real7.o tools/petest/real7.c
+	objcopy -R .comment -R .note.gnu.property -R .note.gnu.build-id -R .eh_frame \
+		$(UCDIR)/real7.o $(UCDIR)/real7b.o
+	ld -m i386pep -e entry -o $(UCDIR)/real7raw.exe $(UCDIR)/real7b.o -L$(UCDIR) -lk32
+	python3 tools/mkpdata.py $(UCDIR)/real7raw.exe $@
+	@echo "built $@ ($$(stat -c%s $@) bytes)"
+
 $(UCDIR)/real6.exe: tools/petest/real6.c $(UCDIR)/libk32.a tools/mktls.py
 	@mkdir -p $(UCDIR)
 	gcc -c -O1 -fno-stack-protector -fno-pic -mcmodel=large -mno-red-zone \
@@ -232,9 +243,9 @@ $(UCDIR)/demo.exe: tools/mkpe.py
 	@mkdir -p $(UCDIR)
 	python3 tools/mkpe.py --exe $@
 
-$(QFS): usr tools/mkfs_qfs.py $(UCDIR)/demo.exe $(UCDIR)/real.exe $(UCDIR)/real3.exe $(UCDIR)/real5.exe $(UCDIR)/real6.exe $(UCDIR)/real4.exe
+$(QFS): usr tools/mkfs_qfs.py $(UCDIR)/demo.exe $(UCDIR)/real.exe $(UCDIR)/real3.exe $(UCDIR)/real5.exe $(UCDIR)/real6.exe $(UCDIR)/real7.exe $(UCDIR)/real4.exe
 	python3 tools/mkfs_qfs.py --out $(QFS) --size-mb 16 --dir $(USRDIR) \
-		--add readme.txt:tools/qfs-readme.txt --add demo.exe:$(UCDIR)/demo.exe --add real.exe:$(UCDIR)/real.exe --add real3.exe:$(UCDIR)/real3.exe --add real5.exe:$(UCDIR)/real5.exe --add real6.exe:$(UCDIR)/real6.exe --add real4.exe:$(UCDIR)/real4.exe \
+		--add readme.txt:tools/qfs-readme.txt --add demo.exe:$(UCDIR)/demo.exe --add real.exe:$(UCDIR)/real.exe --add real3.exe:$(UCDIR)/real3.exe --add real5.exe:$(UCDIR)/real5.exe --add real6.exe:$(UCDIR)/real6.exe --add real7.exe:$(UCDIR)/real7.exe --add real4.exe:$(UCDIR)/real4.exe \
 		$(foreach q,$(UC_QES),--add $(notdir $(q)):$(q))
 
 qfs: $(QFS)

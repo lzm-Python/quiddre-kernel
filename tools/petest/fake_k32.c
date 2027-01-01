@@ -35,3 +35,4 @@ void *GetCurrentProcessId(void) { return 0; }
 void *GetACP(void) { return 0; }
 void *IsProcessorFeaturePresent(unsigned f) { (void)f; return 0; }
 void *GetEnvironmentVariableA(const char *n, char *b, unsigned c) { (void)n;(void)b;(void)c; return 0; }
+void *RtlLookupFunctionEntry(unsigned long long pc, unsigned long long *ib, void *h) { (void)pc;(void)ib;(void)h; return 0; }

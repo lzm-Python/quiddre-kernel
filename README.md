@@ -523,6 +523,27 @@ APIC/IOAPIC 接管中断（8259 退回备用）、内核堆自旋锁、dmesg 环
 
 代码以 MIT 许可证开源，见 `LICENSE`。
 
+## QK 0.3 异常表（b161）：认了 .pdata，但还不展开
+
+数据目录第 3 项（异常表）以前只当普通段拷进去，连表头都不看。这版认表：核
+`RUNTIME_FUNCTION` 的范围、点一遍 `UNWIND_INFO` 的四字节头、数出多少条带
+`UNW_FLAG_EHANDLER`，再给 `RtlLookupFunctionEntry` 一个真实现——按 RVA 查表、
+把 `ImageBase` 写回调用方，查不到回 0（叶子函数本来就没表项）。
+
+表还是链接后手工挂的：gcc 在 Linux 上产 `.eh_frame`，`ld -m i386pep` 不翻译成
+`.pdata`。`tools/mkpdata.py` 在最后一个 `.rodata` 尾部塞 12 字节 RUNTIME_FUNCTION
+加 8 字节 UNWIND_INFO、改 `dir3`、撑 vsize。`qk_probe` 给它独占一个 `.qkfn` 段——
+本想用 `asm` 标签标函数末尾，结果 gcc 把顶层 asm 排到了 `.text` 开头（`0x0`）。
+
+两个坑值得记：COFF 符号表指针在 `lf+12` 不在 `lf+8`（那是 TimeDateStamp）；改
+Flags 时行尾注释把 `+ struct.pack(handler)` 吃了，UNWIND_INFO 短 4 字节，bytearray
+切片赋值顺手把整个文件缩了 4 字节，`.idata` 前移、导入描述符错位，装载直接 bail(14)。
+
+判据：`异常表：1 条，可用 1 条，有处理器 1 条`、样本打出 `查表拿到 0x140004050`、
+`RUNTIME_FUNCTION：Begin 0x2000 End 0x2010 Unwind 0x405c`、`UNWIND_INFO 版本 1，
+标志 1`、`表外地址查表回 0`。自检 4/4，正式包 2496 ms，ISO 23734272。
+细节见 `docs/QK-0.3-异常表.md`。
+
 ## QK 0.3 TLS 目录（b160）：顺手抓到 PE 头没映射
 
 PE 第 9 项数据目录 `.tls` 一直是空的。这版补上：`load_image` 读目录、`sys_mmap`
