@@ -36,3 +36,7 @@ void *GetACP(void) { return 0; }
 void *IsProcessorFeaturePresent(unsigned f) { (void)f; return 0; }
 void *GetEnvironmentVariableA(const char *n, char *b, unsigned c) { (void)n;(void)b;(void)c; return 0; }
 void *RtlLookupFunctionEntry(unsigned long long pc, unsigned long long *ib, void *h) { (void)pc;(void)ib;(void)h; return 0; }
+void *RtlVirtualUnwind(long t, unsigned long long b, unsigned long long pc, void *fe,
+                       unsigned long long *c, void **h, unsigned long long *e, void *cp) {
+    (void)t;(void)b;(void)pc;(void)fe;(void)c;(void)h;(void)e;(void)cp; return 0;
+}

@@ -523,6 +523,26 @@ APIC/IOAPIC 接管中断（8259 退回备用）、内核堆自旋锁、dmesg 环
 
 代码以 MIT 许可证开源，见 `LICENSE`。
 
+## QK 0.3 真展开（b162）：RtlVirtualUnwind 撤一帧
+
+b161 查出 `UNWIND_INFO` 只是数了数，这版逐条解释并执行展开码，`RtlVirtualUnwind`
+真能把一帧撤回去：非易失寄存器从栈上找回来、`Rsp` 退到调用者、`Rip` 摆成返回地址、
+`EstablisherFrame` 交出去。
+
+写侧 `mkpdata.py` 改成多函数版：按段名约定收条目（`.qkfn` 无展开码、`.qkfn2` 六条
+带 rbp 帧指针），`.pdata` 按 `Begin` 升序、`UNWIND_INFO` 贴后。挂载位置按"装得下就放"
+挑 `.rodata` → `.reloc` → `.idata`——样本一长 `.rodata` 常被字符串挤满。段名比较
+必须先削尾点，`startswith(".qkfn")` 会把 `.qkfn2` 认成 `.qkfn`。
+
+读侧 `qk32_vunwind` 实现 PUSH_NONVOL / ALLOC_SMALL / ALLOC_LARGE / SET_FPREG /
+SAVE_NONVOL，XMM 类只跳槽位。三个坑：naked 蹦床搬不动 8 个参数（改挂 `ms_abi`
+直连）、真实栈的返回地址槽落在调用者红区里会被编译器复用（改自备假栈采样）、
+逐字符写判据会被别的进程日志插进来还丢字节（改一次 `int $0x80` 整块写）。
+
+判据：`假栈 R 0x1400055a0`、`展开后 Rip 0xaabbccdd`、`Rsp/EstablisherFrame
+0x1400055a8`、`rbx/rsi/rdi 0x2222/0x3333/0x4444`，四条结论全"对"。自检 4/4，
+正式包 1487 ms 取回 94 字节，ISO 23738368。细节见 `docs/QK-0.3-真展开.md`。
+
 ## QK 0.3 异常表（b161）：认了 .pdata，但还不展开
 
 数据目录第 3 项（异常表）以前只当普通段拷进去，连表头都不看。这版认表：核

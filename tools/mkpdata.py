@@ -1,23 +1,41 @@
 #!/usr/bin/env python3
-"""给链接好的 PE 挂一张最小异常表（.pdata + .xdata）。
+"""给链接好的 PE 挂异常表（.pdata + .xdata）。
 
 gcc 在 Linux 上产的是 .eh_frame，ld -m i386pep 不会替你翻译成 Windows 的
 .pdata/UNWIND_INFO。所以跟 mktls.py 一个路数：链完再手工挂。
 
-做的事：
-  1. 从 COFF 符号表里取 qk_probe / qk_probe_end / qk_handler 三个函数的 RVA；
-  2. 在最后一个 .rodata 段的 vsize 之后（4 字节对齐处）写 12 字节 RUNTIME_FUNCTION
-     和 8 字节 UNWIND_INFO；
-  3. 改可选头数据目录第 3 项（Exception Table）；
-  4. 把那个段的 vsize 撑到覆盖新内容。
+样本用"独占一个段"的办法把函数起止交出来——顶层 asm 标签会被 gcc 排到 .text
+开头，靠符号标末尾不可靠；独占段的话，段起止就是函数起止。
 
-不新增段——新增段要动段表、SizeOfImage、对齐，能不动就不动。
+段名约定（可以只有其一）：
+    .qkfn   → qk_probe：无展开码、带 EHANDLER
+    .qkfn2  → qk_framed：六条展开码、用 rbp 当帧指针
+
+表的项按 BeginAddress 升序写，UNWIND_INFO 依次贴在 pdata 后面。
 """
 import struct
 import sys
 
-PDATA_LEN = 12          # Begin / End / UnwindInfo，三个 u32 RVA
-UNW_FLAG_EHANDLER = 0x1
+PDATA_ITEM = 12          # Begin / End / UnwindInfo，三个 u32 RVA
+
+# qk_framed 的序言（real8.c 里手写的汇编）：
+#   1  push %rbp          → UWOP_PUSH_NONVOL rbp(5)
+#   3  mov  %rsp, %rbp    → UWOP_SET_FPREG
+#   7  sub  $0x40, %rsp   → UWOP_ALLOC_SMALL info=7（7*8+8 = 0x40）
+#   8  push %rbx          → UWOP_PUSH_NONVOL rbx(3)
+#   9  push %rsi          → UWOP_PUSH_NONVOL rsi(6)
+#  10  push %rdi          → UWOP_PUSH_NONVOL rdi(7)
+# 展开码按 CodeOffset 降序；共 6 个 slot（偶数，不用补 padding）。
+QK_FRAMED_CODES = [
+    (10, 0, 7),
+    (9, 0, 6),
+    (8, 0, 3),
+    (7, 2, 7),
+    (3, 3, 0),
+    (1, 0, 5),
+]
+QK_FRAMED_PROLOG = 10
+QK_FRAMED_FRAME_REG = 5          # rbp
 
 
 def rva_of_section(secs, idx, val):
@@ -52,6 +70,24 @@ def read_symbols(b):
     return out
 
 
+def sec_of(secs, name):
+    # 段名在 PE 里限 8 字节，ld 会给名字补尾点（.rodata.）；比较前先削掉。
+    hit = [s for s in secs if s["name"].rstrip(".") == name]
+    return hit[0] if len(hit) == 1 else None
+
+
+def unwind_with_handler(handler_rva):
+    # Version=1、Flags=EHANDLER(1)<<3、无展开码、无帧寄存器，尾随 handler RVA
+    return bytes([0x01 | (1 << 3), 0, 0, 0]) + struct.pack("<I", handler_rva)
+
+
+def unwind_with_codes(codes, prolog, frame_reg):
+    info = bytes([0x01, prolog, len(codes), frame_reg & 0xF])
+    body = b"".join(struct.pack("<H", (off & 0xFF) | (op << 8) | (inf << 12))
+                    for (off, op, inf) in codes)
+    return info + body
+
+
 def main():
     src, dst = sys.argv[1], sys.argv[2]
     b = bytearray(open(src, "rb").read())
@@ -60,7 +96,8 @@ def main():
     optsz = struct.unpack_from("<H", b, lf + 20)[0]
     opt = lf + 24
     nrv = struct.unpack_from("<I", b, opt + 108)[0]
-    assert nrv >= 4, "数据目录项只有 %d 个，塞不进异常表" % nrv
+    if nrv < 4:
+        sys.exit("数据目录项只有 %d 个，塞不进异常表" % nrv)
 
     secs = []
     for i in range(nsec):
@@ -75,51 +112,69 @@ def main():
         })
 
     syms = read_symbols(b)
-    # qk_probe 独占一个段（.qkfn），段的起止就是它的起止——比"符号标记末尾"可靠。
-    fn = [s for s in secs if s["name"].startswith(".qkfn")]
-    if len(fn) != 1:
-        sys.exit("段表里没有唯一的 .qkfn（找到 %d 个）" % len(fn))
-    begin = fn[0]["va"]
-    end = fn[0]["va"] + ((fn[0]["vs"] + 15) & ~15)
-    if "qk_handler" not in syms:
-        sys.exit("符号表里缺 qk_handler")
-    frva = {
-        "qk_probe": begin,
-        "qk_probe_end": end,
-        "qk_handler": rva_of_section(secs, syms["qk_handler"][0], syms["qk_handler"][1]),
-    }
+    entries = []          # (begin, end, unwind_bytes, 说明)
 
-    # 挑一个能塞进尾部的段：优先最后一个 .rodata
+    s1 = sec_of(secs, ".qkfn")
+    if s1:
+        if "qk_handler" not in syms:
+            sys.exit("符号表里缺 qk_handler")
+        sec, val = syms["qk_handler"]
+        h = rva_of_section(secs, sec, val)
+        entries.append((s1["va"], s1["va"] + ((s1["vs"] + 15) & ~15),
+                        unwind_with_handler(h), "qk_probe 无展开码 + 处理器"))
+
+    s2 = sec_of(secs, ".qkfn2")
+    if s2:
+        entries.append((s2["va"], s2["va"] + ((s2["vs"] + 15) & ~15),
+                        unwind_with_codes(QK_FRAMED_CODES, QK_FRAMED_PROLOG, QK_FRAMED_FRAME_REG),
+                        "qk_framed %d 条展开码" % len(QK_FRAMED_CODES)))
+
+    if not entries:
+        sys.exit("既没有 .qkfn 也没有 .qkfn2，没东西可写")
+    entries.sort(key=lambda e: e[0])
+
+    # 挑一个装得下的段：样本一长，.rodata 常被字符串挤满，就退到 .reloc/.idata。
+    need = PDATA_ITEM * len(entries) + sum((len(b) + 3) & ~3 for (_, _, b, _) in entries)
     host = None
-    for s in secs:
-        if s["name"].startswith(".rodata") and s["rs"]:
-            host = s
+    for want in (".rodata", ".reloc", ".idata"):
+        cand = [s for s in secs if s["name"].rstrip(".").startswith(want) and s["rs"]]
+        cand = [s for s in cand if s["rs"] - ((s["vs"] + 3) & ~3) >= need]
+        if cand:
+            host = max(cand, key=lambda s: s["rs"] - s["vs"])
+            break
     if host is None:
-        sys.exit("找不到能塞 .pdata 的 .rodata 段")
+        sys.exit("没有哪个段还剩 %d 字节给异常表" % need)
 
-    base = host["va"] + ((host["vs"] + 3) & ~3)
-    pd_rva = base
-    xd_rva = base + PDATA_LEN
-    total = (xd_rva + 8) - host["va"]
+    # 布局：pdata 数组 + 各函数的 UNWIND_INFO（4 字节对齐）
+    cur = (host["vs"] + 3) & ~3
+    pd_rva = host["va"] + cur
+    cur += PDATA_ITEM * len(entries)
+    xd_rvas = []
+    for (_, _, blob, _) in entries:
+        cur = (cur + 3) & ~3
+        xd_rvas.append(host["va"] + cur)
+        cur += len(blob)
+    total = cur
     if total > host["rs"]:
         sys.exit("段 .rodata 只剩 %d 字节，塞不下 %d" % (host["rs"] - host["vs"], total))
 
-    # UNWIND_INFO：Version=1 / Flags=EHANDLER / 无展开码 / 无帧寄存器 / 后有 handler RVA
-    # Version=1、Flags=EHANDLER(1)<<3、无展开码、无帧寄存器，尾随 handler RVA。
-    unwind = bytes([0x09, 0x00, 0x00, 0x00]) + struct.pack("<I", frva["qk_handler"])
-    # RUNTIME_FUNCTION
-    rf = struct.pack("<III", frva["qk_probe"], frva["qk_probe_end"], xd_rva)
+    pdata = b"".join(struct.pack("<III", bg, en, xd)
+                     for (bg, en, _, _), xd in zip(entries, xd_rvas))
+    body = bytearray(pdata)
+    for (_, _, ub, _), xd in zip(entries, xd_rvas):
+        want = xd - pd_rva
+        while len(body) < want:
+            body.append(0)
+        body += ub
 
     fo = host["rp"] + (pd_rva - host["va"])
-    b[fo:fo + PDATA_LEN] = rf
-    b[fo + PDATA_LEN:fo + PDATA_LEN + 8] = unwind
+    b[fo:fo + len(body)] = body
 
-    struct.pack_into("<I", b, host["o"] + 8, total)          # vsize
-    struct.pack_into("<II", b, opt + 112 + 3 * 8, pd_rva, PDATA_LEN)   # dir3
+    struct.pack_into("<I", b, host["o"] + 8, total)                    # vsize
+    struct.pack_into("<II", b, opt + 112 + 3 * 8, pd_rva, PDATA_ITEM * len(entries))
     open(dst, "wb").write(b)
-    print("异常表挂在 RVA 0x%x：%d 条，函数 0x%x..0x%x，展开信息 0x%x，处理器 0x%x（%d 字节）"
-          % (pd_rva, 1, frva["qk_probe"], frva["qk_probe_end"], xd_rva,
-             frva["qk_handler"], len(b)))
+    print("异常表挂在 RVA 0x%x：%d 条（%s），文件 %d 字节"
+          % (pd_rva, len(entries), "；".join(e[3] for e in entries), len(b)))
 
 
 if __name__ == "__main__":

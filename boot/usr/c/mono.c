@@ -701,6 +701,78 @@ static void *qk32_lookup_entry(unsigned long long pc, unsigned long long *ib, vo
 }
 static volatile unsigned long long g_fn_lfe __attribute__((used)) = (unsigned long long)&qk32_lookup_entry;
 
+/* RtlVirtualUnwind：把一帧按 UNWIND_CODE 反着拆掉。
+ *
+ * 展开码在 UNWIND_INFO 里是按 CodeOffset 降序摆的，正好是序言的逆序——所以从
+ * 数组头往前走就是在撤最后做的动作。每条码带 CodeOffset：ControlPc 相对函数
+ * 起点的偏移小于它，说明那条序言指令还没执行，跳过。
+ *
+ * 只管整数寄存器：PUSH_NONVOL / ALLOC_SMALL / ALLOC_LARGE / SET_FPREG / SAVE_NONVOL。
+ * XMM 的 SAVE_XMM128 只按槽位数跳过（不改 xmm），PUSH_MACHFRAME 不处理。
+ * 最后从 Rsp 取返回地址、把 Rip 摆好、Rsp 加 8——这一步是真 Windows 也这么干的。
+ *
+ * CONTEXT 的寄存器是连着的：Rax 在 0x78，之后每 8 字节一个
+ * (rax,rcx,rdx,rbx,rsp,rbp,rsi,rdi,r8..r15)，Rip 在 0xf8。 */
+__attribute__((ms_abi)) static int qk32_vunwind(long htype, unsigned long long base, unsigned long long pc,
+                                               void *fnentry, unsigned long long *ctx,
+                                               void **hdata, unsigned long long *eframe, void *cptrs) {
+    (void)htype;
+    (void)cptrs;
+    if (hdata) *hdata = 0;
+    if (eframe) *eframe = 0;
+    if (!fnentry || !ctx) return 0;
+    unsigned *rf = (unsigned *)fnentry;
+    unsigned begin = rf[0];
+    unsigned char *u = (unsigned char *)(base + rf[2]);
+    unsigned ncode = u[2];
+    unsigned frame_reg = u[3] & 0xf;
+    unsigned frame_off = u[3] >> 4;
+    unsigned long long pcvpc = pc - base;
+    unsigned off = (unsigned)(pcvpc - begin);
+
+    unsigned long long sp = ctx[0x98 / 8];
+    unsigned i = 0;
+    while (i < ncode) {
+        unsigned c = *(unsigned short *)(u + 4 + i * 2);
+        unsigned code_off = c & 0xff;
+        unsigned op = (c >> 8) & 0xf;
+        unsigned info = (c >> 12) & 0xf;
+        unsigned slots = 1;
+        if (op == 1) slots = info ? 3 : 2;
+        else if (op == 4 || op == 8) slots = 2;
+        else if (op == 5 || op == 9) slots = 3;
+        if (off >= code_off) {
+            if (op == 0) {                     /* push 了某个非易失寄存器 */
+                ctx[(0x78 + info * 8) / 8] = *(unsigned long long *)sp;
+                sp += 8;
+            } else if (op == 2) {              /* sub rsp, 小量 */
+                sp += (unsigned long long)(info * 8 + 8);
+            } else if (op == 1) {              /* sub rsp, 大量 */
+                unsigned long long sz;
+                if (info == 0)
+                    sz = (unsigned long long)(*(unsigned short *)(u + 4 + (i + 1) * 2)) * 8;
+                else
+                    sz = *(unsigned *)(u + 4 + (i + 1) * 2);
+                sp += sz;
+            } else if (op == 3) {              /* mov rsp, 帧寄存器 - 偏移 */
+                sp = ctx[(0x78 + frame_reg * 8) / 8] - (unsigned long long)frame_off * 16;
+            } else if (op == 4) {              /* 保存的非易失寄存器 */
+                unsigned long long so =
+                    (unsigned long long)(*(unsigned short *)(u + 4 + (i + 1) * 2)) * 8;
+                ctx[(0x78 + info * 8) / 8] = *(unsigned long long *)(sp + so);
+            }
+        }
+        i += slots;
+    }
+
+    unsigned long long ret = *(unsigned long long *)sp;
+    ctx[0xf8 / 8] = ret;
+    ctx[0x98 / 8] = sp + 8;
+    if (eframe) *eframe = sp + 8;
+    return 1;
+}
+
+
 /* 进程堆：一次要 128 KiB 自己 bump，HeapFree 只当"收到了"。真程序的小分配九成
  * 落在这里，够用；要精确回收就等后面做真堆。 */
 static long qk32_processheap(void) { return 1; }
@@ -1015,6 +1087,7 @@ static const struct qk32_sym g_qk32[] = {
     {"IsProcessorFeaturePresent", "mono:info", (unsigned long long)&pe_ipfp, 0, QK32_CALL},
     {"GetEnvironmentVariableA", "mono:env", (unsigned long long)&pe_getenv, 0, QK32_CALL},
     {"RtlLookupFunctionEntry", "mono:unwind", (unsigned long long)&pe_lookup, 0, QK32_CALL},
+    {"RtlVirtualUnwind", "mono:unwind", (unsigned long long)&qk32_vunwind, 0, QK32_CALL},
 };
 
 #define NQK32 ((int)(sizeof(g_qk32) / sizeof(g_qk32[0])))
@@ -1741,14 +1814,30 @@ int main(void) {
         }
     }
 
-    /* 第十轮：一整套常用 KERNEL32 桩——标准输出句柄、时钟、睡眠、一页虚拟内存
+    /* 第十轮：真的展开一帧。样本自己摆一个带序言的函数（push rbp / mov rsp,rbp /
+     * sub rsp,0x40 / push rbx,rsi,rdi），把现场交出来，再看 RtlVirtualUnwind 能不能
+     * 按 .xdata 里的六条展开码把寄存器从栈上找回、把 Rsp 退回调用者。 */
+    p("[mono] === 第十轮：真展开（RtlVirtualUnwind） ===\n");
+    {
+        int r10 = run_from_disk("real8.exe");
+        p("[mono] 第十轮返回 ");
+        pdec(r10);
+        p("\n");
+        if (r10 != 0) {
+            p("[mono] 第十轮失败，码 ");
+            pdec(r10);
+            p("\n");
+        }
+    }
+
+    /* 第十一轮：一整套常用 KERNEL32 桩——标准输出句柄、时钟、睡眠、一页虚拟内存
      * 写读校验、模块基址、命令行、lstrlenA。这一轮末尾的 ExitProcess 会带走
      * mono，所以它必须排在最后。 */
     p("[mono] === 第九轮：一整套 KERNEL32 桩（最后一件，ExitProcess 收尾） ===\n");
     {
-        int r10 = run_from_disk("real4.exe");
-        p("[mono] 第十轮返回 ");
-        pdec(r10);
+        int r11 = run_from_disk("real4.exe");
+        p("[mono] 第十一轮返回 ");
+        pdec(r11);
         p("（ExitProcess 会带走 mono，正常就不会回到这里）\n");
     }
     return 0;
