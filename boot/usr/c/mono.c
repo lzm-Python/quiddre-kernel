@@ -984,6 +984,7 @@ long qk_k32_close_handle(long h) {
 
 static unsigned *g_surf;
 static int g_surf_ok;
+static int g_btn_x, g_btn_y, g_btn_w, g_btn_h;   /* OK 按钮在画布里的位置 */
 
 static int mono_surface(int w, int h) {
     if (g_surf_ok) {
@@ -1105,6 +1106,10 @@ static void mono_draw_msgbox(const char *text, const char *caption) {
 
     int bw = 90, bh = 30;
     int bx = MONO_SURF_W - bw - 18, by = MONO_SURF_H - bh - 16;
+    g_btn_x = bx;
+    g_btn_y = by;
+    g_btn_w = bw;
+    g_btn_h = bh;
     sfill(bx, by, bw, bh, btn);
     sborder(bx, by, bw, bh, bar);
     stext(bx + (bw - 2 * FONT_W) / 2, by + 7, "OK", bar);
@@ -1119,9 +1124,41 @@ static int mono_msgbox(const char *text, const char *caption) {
     p("[mono] MessageBox 画到画布 0x7000000，正文 ");
     pdec((long)stext_len(text));
     p(" 字节，桌面会把它贴成卡片\n");
-    /* 这一版还没接输入：dsk 独占 kbd/mouse，MONO 拿不到点击。
-       先按 6 秒超时当"没人点确定"，点按通路留到下一步。 */
-    sys_sleep(6000);
+    /* b167：点击通路。dsk 独占鼠标，但点在画布卡片上时它会把这一下按
+       转发给画布属主（90 号），我们在这里取（91 号）。落在 OK 按钮上
+       就按下态重画一下再回 IDOK；没人点就 15 秒超时，别把程序挂死。 */
+    p("[mono] MessageBox 在等点击（OK 在画布 ");
+    pdec(g_btn_x);
+    p(",");
+    pdec(g_btn_y);
+    p(" ");
+    pdec(g_btn_w);
+    p("x");
+    pdec(g_btn_h);
+    p("）\n");
+    int ev[12];
+    for (int t = 0; t < 1500; t++) {
+        long n = sys_surface_events(ev, 4);
+        for (int i = 0; i < n; i++) {
+            int ex = ev[i * 3 + 0], ey = ev[i * 3 + 1], ek = ev[i * 3 + 2];
+            p("[mono] MessageBox 收到事件 kind=");
+            pdec(ek);
+            p(" 画布坐标 ");
+            pdec(ex);
+            p(",");
+            pdec(ey);
+            p("\n");
+            if (ek == 1 && ex >= g_btn_x && ex < g_btn_x + g_btn_w &&
+                ey >= g_btn_y && ey < g_btn_y + g_btn_h) {
+                sfill(g_btn_x, g_btn_y, g_btn_w, g_btn_h, 0xB9CDF2);
+                sborder(g_btn_x, g_btn_y, g_btn_w, g_btn_h, 0x2F6FE0);
+                stext(g_btn_x + (g_btn_w - 2 * FONT_W) / 2, g_btn_y + 7, "OK", 0x1F2430);
+                p("[mono] MessageBox 点到确定，回 IDOK\n");
+                return 1;
+            }
+        }
+        sys_sleep(10);
+    }
     p("[mono] MessageBox 超时（没人点确定），回 IDOK\n");
     return 1;             /* IDOK */
 }

@@ -63,6 +63,10 @@ long sys_https(const char *url, void *buf, int cap) { return sc6(46, (long)url, 
 long sys_surface(int w, int h) { return sc6(15, w, h, 0); }
 long sys_surface_grab(void *uva, int cap, void *info) { return sc6(87, (long)uva, cap, (long)info); }
 long sys_surface_list(void *uva, int max) { return sc6(88, (long)uva, max, 0); }
+long sys_surface_event(int tid, int x, int y, int kind) {
+    return sc4(90, tid, (x & 0xFFFF) | ((y & 0xFFFF) << 16), kind, 0);
+}
+long sys_surface_events(int *buf, int max) { return sc6(91, (long)buf, max, 0); }
 long sys_screen_map(void *info) { return sc6(16, (long)info, 0, 0); }
 long sys_screen_release(void) { return sc6(17, 0, 0, 0); }
 long sys_display(void *info) { return sc6(21, (long)info, 0, 0); }

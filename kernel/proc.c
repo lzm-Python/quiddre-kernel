@@ -1676,6 +1676,38 @@ void syscall_dispatch(struct regs *r) {
         r->rax = (uint64_t)n;
         return;
     }
+    case 90: { /* surface_event(tid, x|y<<16, kind)：屏幕属主往别人画布投点击 */
+        int me = (int)sched_current();
+        if (screen_owner() != me && !cap_admin_allowed(me)) {
+            r->rax = (uint64_t)(int64_t)-13;
+            return;
+        }
+        int tid = (int)r->rdi;
+        int xy = (int)r->rsi;
+        int kind = (int)r->rdx;
+        r->rax = (uint64_t)(int64_t)surface_event_post(tid, xy & 0xFFFF, (xy >> 16) & 0xFFFF, kind);
+        return;
+    }
+    case 91: { /* surface_events(buf, max)：画布所有者取自己的点击，返回条数 */
+        int me = (int)sched_current();
+        int max = (int)r->rsi;
+        if (max <= 0 || max > 16) {
+            r->rax = (uint64_t)(int64_t)-9;
+            return;
+        }
+        int tmp[48];
+        int n = surface_event_fetch(me, tmp, max);
+        if (n < 0) {
+            r->rax = (uint64_t)(int64_t)n;
+            return;
+        }
+        if (n > 0 && user_mem_out(r->rdi, tmp, (uint32_t)(n * 3 * (int)sizeof(int))) != 0) {
+            r->rax = (uint64_t)(int64_t)-12;
+            return;
+        }
+        r->rax = (uint64_t)(int64_t)n;
+        return;
+    }
     case 89: { /* map_at(uva, len, prot)：按指定地址映射。
                  b150：PE 的首选基址是 0x140000000 这种，低区 mmap 分配器
                  只有 64 MiB，装不下也不该让加载器去猜。只放行两条带：

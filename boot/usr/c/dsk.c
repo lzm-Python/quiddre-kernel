@@ -5967,6 +5967,10 @@ static int pd_bounds(int *bx0, int *by0, int *bx1, int *by1) {
 static unsigned g_sv_px[SV_MAXW * SV_MAXH]; /* 1.0 MB */
 static int g_sv_tid = -1;                   /* 上一帧贴的是谁的画布 */
 static int g_sv_force;                      /* 画布清单变了，这一帧强制整屏 */
+static int g_sv_bx, g_sv_by, g_sv_w, g_sv_h; /* 卡片在逻辑坐标里的位置，命中测试用 */
+/* b167 测试开关 QK_AUTOCLICK=x,y：画布一出现就朝这个逻辑坐标点一次，
+   走的是和真鼠标完全一样的 press_edge 路径，用来回归点击→画布事件这条链。 */
+static int g_ac_x = -1, g_ac_y = -1, g_ac_wait, g_ac_done;
 static int g_sv_rows;
 
 static void blit_surface_px(const unsigned *px, int w, int h, int dx, int dy) {
@@ -5994,6 +5998,8 @@ static void draw_surfaces(void) {
     if (info[0] < 0 || rows <= 0) {
         g_sv_tid = -1;
         g_sv_rows = 0;
+        g_sv_w = 0;
+        g_sv_h = 0;
         return;
     }
     int w = info[1];
@@ -6043,6 +6049,10 @@ static void draw_surfaces(void) {
     draw_text(tx, ty, sz2, 0x30414F);
     /* 画布本体：程序画的像素原样贴，不跟桌面主题混 */
     blit_surface_px(g_sv_px, w, rows, bx, by);
+    g_sv_bx = bx;
+    g_sv_by = by;
+    g_sv_w = w;
+    g_sv_h = h;
     gcx0 = sx0;
     gcy0 = sy0;
     gcx1 = sx1;
@@ -6751,6 +6761,23 @@ int main(void) {
     unsigned long last_clock = 0;
     prox_init();
     /* b131：自检开关来自引导器命令行（内核把它挂成环境变量） */
+    {
+        const char *ac = getenv("QK_AUTOCLICK");
+        if (ac && ac[0]) {
+            int v[2] = { 0, 0 };
+            int vi = 0;
+            for (int i = 0; ac[i] && vi < 2; i++) {
+                if (ac[i] >= '0' && ac[i] <= '9') {
+                    v[vi] = v[vi] * 10 + (ac[i] - '0');
+                } else if (ac[i] == ',') {
+                    vi++;
+                }
+            }
+            g_ac_x = v[0];
+            g_ac_y = v[1];
+            printf("[dsk] 自动点击坐标 %d,%d\n", g_ac_x, g_ac_y);
+        }
+    }
     if (getenv("QK_SELFTEST")) {
         g_st_idx = 0;
         g_st_pass = 0;
@@ -7215,6 +7242,16 @@ int main(void) {
             }
         }
 
+        if (g_ac_x >= 0 && !g_ac_done && g_sv_tid >= 0) {
+            if (++g_ac_wait >= 12) {   /* 等桌面把卡片贴稳了再点 */
+                g_ac_done = 1;
+                press_edge = 1;
+                epx = g_ac_x;
+                epy = g_ac_y;
+                printf("[dsk] 自动点击 %d,%d（测试开关 QK_AUTOCLICK）\n", epx, epy);
+            }
+        }
+
         if (press_edge) {
             int afd = app_focus_in();
             int aw = app_focus();
@@ -7230,6 +7267,12 @@ int main(void) {
                 if (sys_write(afd, mb, 6) == 6) {
                     changed = 1;
                 }
+            } else if (g_sv_tid >= 0 && epx >= g_sv_bx && epx < g_sv_bx + g_sv_w &&
+                       epy >= g_sv_by && epy < g_sv_by + g_sv_h) {
+                /* b167：点在别人的画布上，这一次按下转给画布属主（MONO 的
+                   MessageBoxA 就靠这个收「点确定」），桌面不再当成点图标。 */
+                sys_surface_event(g_sv_tid, epx - g_sv_bx, epy - g_sv_by, 1);
+                changed = 1;
             } else {
                 handle_click(epx, epy);
                 changed = 1;

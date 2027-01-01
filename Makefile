@@ -200,6 +200,7 @@ iso: all $(LIMINE) $(QFS)
 	cp boot/limine.conf $(ISODIR)/boot/limine.conf
 	@line=""; \
 	if [ -n "$(SELFTEST)" ]; then line="qk.selftest=1"; fi; \
+	if [ -n "$(CLICK)" ]; then line="$$line qk.autoclick=$(CLICK)"; fi; \
 	if [ -n "$(QKSHELL)" ]; then line="$$line qk.shell=$(QKSHELL)"; fi; \
 	if [ -n "$$line" ]; then \
 		printf '    cmdline: %s\n' "$$line" >> $(ISODIR)/boot/limine.conf; \

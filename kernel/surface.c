@@ -24,6 +24,46 @@ static struct surface g_surf[SCHED_TASKS];
 
 uint64_t surface_va(void) { return SURF_VA; }
 
+/* b167：画布事件。屏幕属主（dsk）把发生在别人画布上的点击投递进来，
+ * 画布所有者自己取走。就一条 8 格的小环，够点按钮用。
+ * 约定 kind：1 = 左键按下，2 = 左键抬起，3 = 右键按下。 */
+struct sev {
+    short x, y, kind;
+};
+static struct sev g_ev[SCHED_TASKS][8];
+static int g_evh[SCHED_TASKS], g_evt[SCHED_TASKS];
+
+int surface_event_post(int tid, int x, int y, int kind) {
+    if (tid < 0 || tid >= SCHED_TASKS) {
+        return -1;
+    }
+    int t = g_evt[tid];
+    g_ev[tid][t].x = (short)x;
+    g_ev[tid][t].y = (short)y;
+    g_ev[tid][t].kind = (short)kind;
+    g_evt[tid] = (t + 1) % 8;
+    if (g_evt[tid] == g_evh[tid]) {
+        g_evh[tid] = (g_evh[tid] + 1) % 8;   /* 满 8 格丢最老的 */
+    }
+    return 0;
+}
+
+int surface_event_fetch(int tid, int *buf, int max) {
+    if (tid < 0 || tid >= SCHED_TASKS || !buf || max <= 0) {
+        return -1;
+    }
+    int n = 0;
+    while (g_evh[tid] != g_evt[tid] && n < max) {
+        int h = g_evh[tid];
+        buf[n * 3 + 0] = (int)g_ev[tid][h].x;
+        buf[n * 3 + 1] = (int)g_ev[tid][h].y;
+        buf[n * 3 + 2] = (int)g_ev[tid][h].kind;
+        g_evh[tid] = (h + 1) % 8;
+        n++;
+    }
+    return n;
+}
+
 int surface_create(int tid, int w, int h) {
     if (tid < 0 || tid >= SCHED_TASKS) {
         return -1;

@@ -186,6 +186,47 @@ void kmain_main(void) {
         }
     }
 
+    /* b167：qk.autoclick=x,y —— 给桌面一个自动点一次的测试开关。
+       点击通路（dsk 命中测试 → 90 号投递 → 画布属主 91 号取）没法靠
+       HMP 的鼠标注入复现，就在引导行里塞一个坐标，桌面起来后自己点一下。 */
+    if (g_cmdline && g_cmdline[0]) {
+        const char *k = "qk.autoclick=";
+        const char *f = g_cmdline;
+        const char *hit = 0;
+        while (*f) {
+            int i = 0;
+            while (k[i] && f[i] == k[i]) {
+                i++;
+            }
+            if (!k[i]) {
+                hit = f + i;
+                break;
+            }
+            f++;
+        }
+        if (hit && hit[0]) {
+            int n = 0;
+            while (hit[n] && hit[n] != ' ' && hit[n] != '\t' && n < 15) {
+                n++;
+            }
+            char *buf = (char *)kmalloc((uint64_t)n + 16);
+            if (buf) {
+                const char *pre = "QK_AUTOCLICK=";
+                int i = 0;
+                while (pre[i]) {
+                    buf[i] = pre[i];
+                    i++;
+                }
+                for (int j = 0; j < n; j++) {
+                    buf[i + j] = hit[j];
+                }
+                buf[i + n] = 0;
+                k_env_add(buf);
+                kprintf("[boot] 自动点击开关：%s\n", buf);
+            }
+        }
+    }
+
     /* 第二十一批：网卡只在这里认一次。认到了就起一个自检线程，
      * 认不到整段安静跳过——没有网卡不该影响一台单机桌面。 */
     /* 第二十三批：TLS 的底座先自证——向量对不上，后面握手全是空谈 */
