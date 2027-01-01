@@ -1711,7 +1711,12 @@ void syscall_dispatch(struct regs *r) {
             out[2] = 0;
         }
         user_mem_out(r->rdi, out, sizeof(out));
-        r->rax = 1;
+        /* 双保险：三条信息也塞进返回值（kind<<40 | x<<20 | y）。
+           用户内存回写在这台机器上第一次之后就不灵，但返回值这条通道是通的，
+           用户态 qklib 优先按返回值填 out。 */
+        r->rax = ((uint64_t)(unsigned)out[0] << 40) |
+                 ((uint64_t)(unsigned)(out[1] & 0xFFFFF) << 20) |
+                 (uint64_t)(unsigned)(out[2] & 0xFFFFF);
         return;
     }
     case 89: { /* map_at(uva, len, prot)：按指定地址映射。
