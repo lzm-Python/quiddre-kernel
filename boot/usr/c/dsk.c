@@ -7557,6 +7557,27 @@ int main(void) {
                     /* 滚轮：给应用发一个四字节小包；坐标同样要折算成逻辑 */
                     int wpx = (rec[2] * 100) / PSC;
                     int wpy = (rec[3] * 100) / PSC;
+                    /* 1.9.10：滚轮落在画布卡片里，先投给这块画布（kind 4，x=方向 1 上 2 下） */
+                    {
+                        int wheeldir = (rec[1] > 0) ? 1 : 2;
+                        int hit = 0;
+                        for (int i = 0; i < g_sv_n; i++) {
+                            struct svcard *wc = &g_sv[i];
+                            if (wc->tid <= 0) {
+                                continue;
+                            }
+                            if (wpx >= wc->x && wpx < wc->x + wc->w &&
+                                wpy >= wc->y && wpy < wc->y + wc->h) {
+                                sv_post(wc->tid, 4, wheeldir, 0);
+                                changed = 1;
+                                hit = 1;
+                                break;
+                            }
+                        }
+                        if (hit) {
+                            continue;
+                        }
+                    }
                     int afd = app_focus_in();
                     if (afd >= 0 &&
                         app_hit(app_focus(), wpx, wpy)) {
