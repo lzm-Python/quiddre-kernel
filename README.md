@@ -523,6 +523,23 @@ APIC/IOAPIC 接管中断（8259 退回备用）、内核堆自旋锁、dmesg 环
 
 代码以 MIT 许可证开源，见 `LICENSE`。
 
+## QK 0.3 TLS 目录（b160）：顺手抓到 PE 头没映射
+
+PE 第 9 项数据目录 `.tls` 一直是空的。这版补上：`load_image` 读目录、`sys_mmap`
+分块、拷 raw、找空 TLV 槽、把槽号写回 `AddressOfIndex`，`bail()` 里随镜像回收。
+样本的目录不是链接器给的——gcc 在 Linux 上产不出 PE 那套 TLS 模型，所以链接完由
+`tools/mktls.py` 手工挂：第二个 `.rodata` 尾空档塞 40 字节目录 + 16 字节模板，
+`.bss` 尾部划 8 字节当索引槽，改数据目录第 9 项，两个段的 vsize 一起加。
+
+真正的收获在别处。`real6.exe` 自己按 PE 头找目录，却打「没有 TLS 目录」——因为
+mono 装载时只拷段体，**PE 头不属于任何段，从来没进过镜像**。程序读自己的
+`e_lfanew` 读到零。真加载器会把 `SizeOfHeaders` 那块一起映射，补上之后立刻认出来。
+
+判据：`TLS 目录：raw 16 字节 + 零填 8，块 0x4100000，索引 0`、样本打出
+`目录 RVA 0x3023`、`AddressOfIndex 里写着 0`、`TlsGetValue(0) = 0x4100000`、
+`镜像 raw 首 8 字节 0x534c544b51 与块首一致`、`零填区非零 0 个`（`QKTLS` 小端）。
+自检总账 4/4，正式包 1502 ms，ISO 23734272。细节见 `docs/QK-0.3-TLS目录.md`。
+
 ## QK 0.3 CRT 开局件（b159）：别倒在门口
 
 真 msvcrt 的 `mainCRTStartup` 在调 `main` 之前要摸一堆东西。这版补了十七个名字：

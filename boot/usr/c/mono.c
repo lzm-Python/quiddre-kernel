@@ -1015,11 +1015,17 @@ static int eqi(const char *a, const char *b) {
 /* 装载失败的路径也要把镜像还掉：b155 第四轮撞上的就是第三轮"整份拒"没还，
  * 下一次 map_at 首选基址直接回 -17。 */
 static unsigned long g_img_len;
+static unsigned char *g_tls_blk;
+static unsigned long g_tls_pages;
 
 static int bail(int code) {
     if (g_img) {
         sys_munmap((void *)g_img, g_img_len);
         g_img = 0;
+    }
+    if (g_tls_blk) {
+        sys_munmap(g_tls_blk, g_tls_pages);
+        g_tls_blk = 0;
     }
     return code;
 }
@@ -1027,6 +1033,8 @@ static int bail(int code) {
 static int load_image(const unsigned char *f, int len, int force_shift) {
     g_img = 0;
     g_img_len = 0;
+    g_tls_blk = 0;
+    g_tls_pages = 0;
     p("[mono] 样本 "); pdec(len); p(" 字节\n");
 
     /* ---------- 一、头 ---------- */
@@ -1171,9 +1179,21 @@ static int load_image(const unsigned char *f, int len, int force_shift) {
             copied += n;
         }
     }
+    /* PE 头不属于任何段，可真加载器照样把它映射进去——程序要读自己的
+     * e_lfanew、数据目录、段表全靠这一块。b160 的 real6 就是撞在这：
+     * 它从内存里读 PE 头，读到的全是零，于是"没有 TLS 目录"。 */
+    unsigned hdr = size_hdr;
+    if (hdr > (unsigned)len) hdr = (unsigned)len;
+    if (hdr > size_image) hdr = size_image;
+    for (unsigned i = 0; i < hdr; i++) {
+        ((unsigned char *)actual)[i] = f[i];
+    }
+    copied += hdr;
+
     g_img = actual;
     g_img_len = (unsigned long)size_image;
-    p("[mono] 段体拷完 "); pdec((long)copied); p(" 字节，其余按零\n");
+    p("[mono] 段体拷完 "); pdec((long)copied); p(" 字节（含 PE 头 ");
+    pdec((long)hdr); p("），其余按零\n");
 
     /* ---------- 四、重定位 ---------- */
     unsigned rel_rva = rd32(opt + 112 + 5 * 8);
@@ -1321,6 +1341,70 @@ static int load_image(const unsigned char *f, int len, int force_shift) {
     } else {
         p("[mono] 没有导入表");
         p(delta ? "\n" : "，样本不调任何外部函数\n");
+    }
+
+    /* ---------- 五点五、TLS 目录（数据目录第 9 项） ----------
+     * b160：有 .tls 的程序靠 AddressOfIndex 那一格找自己的 TLS 块。
+     * 这里给它一块页对齐的内存、把 raw data 拷进去、占一个 TLV 槽指向这块，
+     * 再把槽号写回 AddressOfIndex——于是 TlsGetValue(*AddressOfIndex) 正好
+     * 返回块基址，跟真 Windows 的约定一致。回调（AddressOfCallBacks）不跑。 */
+    {
+        unsigned tls_rva = rd32(opt + 112 + 9 * 8);
+        unsigned tls_sz = rd32(opt + 112 + 9 * 8 + 4);
+        if (tls_rva && tls_sz >= 40) {
+            if (tls_rva + tls_sz > size_image) {
+                p("[mono] TLS 目录越界\n");
+                return bail(16);
+            }
+            const unsigned char *td = (const unsigned char *)(actual + tls_rva);
+            unsigned long long s0 = rd64(td);
+            unsigned long long e0 = rd64(td + 8);
+            unsigned long long pidx = rd64(td + 16);
+            unsigned long long pcb = rd64(td + 24);
+            unsigned zero = rd32(td + 32);
+            unsigned long long nraw = (e0 > s0) ? (e0 - s0) : 0;
+            unsigned long need = (unsigned long)(nraw + zero);
+            unsigned long pages = (need + 4095) & ~4095ul;
+            if (!pages) pages = 4096;
+            unsigned char *blk = (unsigned char *)sys_mmap(pages, 7);
+            g_tls_blk = blk;
+            g_tls_pages = pages;
+            if (!blk) {
+                p("[mono] TLS 块要不到内存\n");
+                return bail(16);
+            }
+            for (unsigned long long i = 0; i < nraw; i++) {
+                blk[i] = *(const unsigned char *)(actual + (s0 - image_base) + i);
+            }
+            int slot = -1;
+            for (int i = 0; i < QK_TLV; i++) {
+                if (!g_tlv_used[i]) {
+                    slot = i;
+                    g_tlv_used[i] = 1;
+                    g_tlv[i] = (unsigned long long)blk;
+                    break;
+                }
+            }
+            if (slot < 0) {
+                p("[mono] TLV 槽用光了，TLS 目录不接\n");
+                return bail(16);
+            }
+            if (pidx) {
+                *(unsigned *)(actual + (pidx - image_base)) = (unsigned)slot;
+            }
+            p("[mono] TLS 目录：raw ");
+            pdec((long)nraw);
+            p(" 字节 + 零填 ");
+            pdec((long)zero);
+            p("，块 ");
+            phex((unsigned long long)blk);
+            p("，索引 ");
+            pdec(slot);
+            p(pcb ? "（带回调，不跑）" : "");
+            p("\n");
+        } else {
+            p("[mono] 没有 TLS 目录\n");
+        }
     }
 
     /* ---------- 六、跳进去 ---------- */
@@ -1563,14 +1647,29 @@ int main(void) {
         }
     }
 
-    /* 第八轮：一整套常用 KERNEL32 桩——标准输出句柄、时钟、睡眠、一页虚拟内存
-     * 写读校验、模块基址、命令行、lstrlenA。这一轮末尾的 ExitProcess 会带走
-     * mono，所以它必须排在最后。 */
-    p("[mono] === 第八轮：一整套 KERNEL32 桩（最后一件，ExitProcess 收尾） ===\n");
+    /* 第八轮：TLS 目录。样本的 .tls 目录是链接后由 tools/mktls.py 挂上去的，
+     * 程序自己按 PE 头去找、再拿 TlsGetValue 校块里的 raw。它写完就返回。 */
+    p("[mono] === 第八轮：TLS 目录 ===\n");
     {
-        int r8 = run_from_disk("real4.exe");
+        int r8 = run_from_disk("real6.exe");
         p("[mono] 第八轮返回 ");
         pdec(r8);
+        p("\n");
+        if (r8 != 0) {
+            p("[mono] 第八轮失败，码 ");
+            pdec(r8);
+            p("\n");
+        }
+    }
+
+    /* 第九轮：一整套常用 KERNEL32 桩——标准输出句柄、时钟、睡眠、一页虚拟内存
+     * 写读校验、模块基址、命令行、lstrlenA。这一轮末尾的 ExitProcess 会带走
+     * mono，所以它必须排在最后。 */
+    p("[mono] === 第九轮：一整套 KERNEL32 桩（最后一件，ExitProcess 收尾） ===\n");
+    {
+        int r9 = run_from_disk("real4.exe");
+        p("[mono] 第九轮返回 ");
+        pdec(r9);
         p("（ExitProcess 会带走 mono，正常就不会回到这里）\n");
     }
     return 0;
