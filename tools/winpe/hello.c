@@ -20,6 +20,7 @@ __declspec(dllimport) int CloseHandle(void *h);
 __declspec(dllimport) unsigned GetFileSize(void *h, unsigned *high);
 __declspec(dllimport) unsigned GetLastError(void);
 __declspec(dllimport) char *GetCommandLineA(void);
+__declspec(dllimport) unsigned SetFilePointer(void *h, long lo, long *hi, unsigned method);
 
 /* 这两个指针故意不用 const：编译器只能从 .data 里读，于是必须留一条 DIR64，
  * 加载器不改它就是野指针。另放一个函数指针，逼 .data 里同时出现代码地址。 */
@@ -114,6 +115,68 @@ int start(void) {
     wstr(out, "，GetLastError=");
     wnum(out, GetLastError());
     wstr(out, "（2 就是 ERROR_FILE_NOT_FOUND）\n");
+
+    /* 分批 + 移动指针：只有 16 字节的栈缓冲，靠两次 ReadFile 拿到两段 */
+    void *s1 = CreateFileA("C:\\readme.txt", 0x80000000u, 3, 0, 3, 0x80, 0);
+    if (s1 != (void *)-1) {
+        char b1[16], b2[16];
+        unsigned g1 = 0, g2 = 0;
+        ReadFile(s1, b1, 14, &g1, 0);
+        ReadFile(s1, b2, 14, &g2, 0);
+        wstr(out, "  两段连读 14+14：");
+        wnum(out, g1);
+        wstr(out, "+");
+        wnum(out, g2);
+        wstr(out, "，第二段开头「");
+        for (unsigned i = 0; i < g2 && i < 14; i++) {
+            if (b2[i] == '\n' || b2[i] == 0) {
+                break;
+            }
+            unsigned w = 0;
+            WriteFile(out, &b2[i], 1, &w, 0);
+        }
+        wstr(out, "」\n");
+        unsigned np = SetFilePointer(s1, 0, 0, 0);
+        char b3[16];
+        unsigned g3 = 0;
+        ReadFile(s1, b3, 8, &g3, 0);
+        wstr(out, "  指针回绕到 ");
+        wnum(out, np);
+        wstr(out, " 再读 8 字节：");
+        for (unsigned i = 0; i < g3; i++) {
+            unsigned w = 0;
+            WriteFile(out, &b3[i], 1, &w, 0);
+        }
+        wstr(out, "\n");
+        CloseHandle(s1);
+    }
+
+    /* 大文件：12 KB 的 big.txt，一次只读 1000，靠循环把整份搬完并核对总数 */
+    void *bf = CreateFileA("big.txt", 0x80000000u, 3, 0, 3, 0x80, 0);
+    wstr(out, "  大文件 big.txt：");
+    if (bf == (void *)-1) {
+        wstr(out, "打不开，GetLastError=");
+        wnum(out, GetLastError());
+        wstr(out, "\n");
+    } else {
+        unsigned total = GetFileSize(bf, 0);
+        char chunk[1000];
+        unsigned sum = 0, rounds = 0, got = 0;
+        do {
+            got = 0;
+            ReadFile(bf, chunk, sizeof(chunk), &got, 0);
+            sum += got;
+            rounds++;
+        } while (got > 0 && rounds < 64);
+        wstr(out, "大小 ");
+        wnum(out, total);
+        wstr(out, "，循环 ");
+        wnum(out, rounds);
+        wstr(out, " 轮读回 ");
+        wnum(out, sum);
+        wstr(out, sum == total ? " 字节：对上了\n" : " 字节：对不上\n");
+        CloseHandle(bf);
+    }
 
     wstr(out, "  命令行：");
     wstr(out, GetCommandLineA());

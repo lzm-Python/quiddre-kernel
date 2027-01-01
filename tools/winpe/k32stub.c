@@ -26,3 +26,6 @@ __declspec(dllexport) unsigned GetFileSize(void *h, unsigned *hi) {
 __declspec(dllexport) unsigned GetLastError(void) { return 0; }
 __declspec(dllexport) void SetLastError(unsigned e) { (void)e; }
 __declspec(dllexport) int HeapFree(void *h, unsigned f, void *p) { (void)h; (void)f; (void)p; return 1; }
+__declspec(dllexport) unsigned SetFilePointer(void *h, long lo, long *hi, unsigned m) {
+    (void)h; (void)hi; (void)m; return (unsigned)lo;
+}

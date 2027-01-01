@@ -163,11 +163,25 @@ static int mono_fs_wait(void *dst, int len) {
     return got == len ? 0 : -1;
 }
 
+/* 发请求前先把回复管道排空：fsd 偶尔会把上一条的答复迟到，残字节会把
+ * 后面每个请求的回复整体错位（表现是"读 14 字节拿到 527"这种荒谬数）。
+ * 排空是幂等的，代价是几次非阻塞 read。 */
+static void mono_fs_drain(void) {
+    unsigned char junk[128];
+    for (int t = 0; t < 16; t++) {
+        long n = sys_read(g_frp, junk, sizeof(junk));
+        if (n <= 0) {
+            return;
+        }
+    }
+}
+
 /* 读文件：返回字节数，负数表示失败（-2 文件不存在，-9 服务没起来） */
 static int mono_fs_read(const char *path, unsigned off, unsigned want, void *buf, int cap) {
     if (mono_fs_svc() != 0) {
         return -9;
     }
+    mono_fs_drain();
     struct mono_fsreq q;
     unsigned char *qp = (unsigned char *)&q;
     for (unsigned i = 0; i < sizeof(q); i++) {
@@ -204,17 +218,85 @@ static int mono_fs_read(const char *path, unsigned off, unsigned want, void *buf
     return (int)got;
 }
 
+/* 列目录：fsd 的 LIST 回 "名字 大小\n" 的整段文本，用来一次问出文件大小 */
+static int mono_fs_list(void *buf, int cap) {
+    if (mono_fs_svc() != 0) {
+        return -9;
+    }
+    mono_fs_drain();
+    struct mono_fsreq q;
+    unsigned char *qp = (unsigned char *)&q;
+    for (unsigned i = 0; i < sizeof(q); i++) {
+        qp[i] = 0;
+    }
+    q.op = 2;            /* FS_OP_LIST */
+    if (sys_write(g_frq, &q, sizeof(q)) != (long)sizeof(q)) {
+        return -8;
+    }
+    struct mono_fsrep r;
+    if (mono_fs_wait(&r, (int)sizeof(r)) != 0) {
+        p("[mono] LIST 没等到回复\n");
+        return -7;
+    }
+    if (r.status != 0) {
+        return r.status;
+    }
+    unsigned got = r.len;
+    if (got > (unsigned)cap) {
+        got = (unsigned)cap;
+    }
+    if (got && mono_fs_wait(buf, (int)got) != 0) {
+        return -6;
+    }
+    return (int)got;
+}
+
+/* 从 LIST 的文本里把某个名字的大小抠出来：名字后跟一个空格，再跟十进制数 */
+static int mono_fs_size(const char *path, unsigned *out) {
+    static char lb[3100];
+    int n = mono_fs_list(lb, (int)sizeof(lb));
+    if (n < 0) {
+        return n;
+    }
+    int plen = 0;
+    while (path[plen]) {
+        plen++;
+    }
+    for (int i = 0; i + plen < n; i++) {
+        if (i > 0 && lb[i - 1] != '\n') {
+            continue;
+        }
+        int k = 0;
+        while (k < plen && lb[i + k] == path[k]) {
+            k++;
+        }
+        if (k != plen || lb[i + k] != ' ') {
+            continue;
+        }
+        unsigned v = 0;
+        int d = i + k + 1;
+        while (d < n && lb[d] >= '0' && lb[d] <= '9') {
+            v = v * 10u + (unsigned)(lb[d] - '0');
+            d++;
+        }
+        *out = v;
+        return 0;
+    }
+    return -4;   /* 目录里没有：当成找不到 */
+}
+
 /* ---------------- PE 看到的文件句柄 ----------------
- * INVALID_HANDLE_VALUE 用 -1 表示；有效句柄从 0x100 起。一次读 4 KiB，
- * 够 readme、配置这类小文件；更大的以后换成按偏移边要边给。
+ * INVALID_HANDLE_VALUE 用 -1 表示；有效句柄从 0x100 起。
+ * 句柄里只留"名字 + 大小 + 当前读写位置"，不留整份内容——大文件靠按偏移
+ * 向 fsd 分批要（fsd 单次上限 3000 字节），PE 要多少给多少，内存不跟着涨。
  */
 #define MONO_HF_MAX 8
-#define MONO_HF_BUF 4096
+#define MONO_HF_CHUNK 3000   /* 和 fsd 的 READ 上限对齐，超过它会被静默截断 */
 
 struct mono_hf {
     int used;
-    unsigned len, off;
-    unsigned char buf[MONO_HF_BUF];
+    unsigned size, pos;
+    char name[40];
 };
 
 static struct mono_hf g_hf[MONO_HF_MAX];
@@ -312,13 +394,15 @@ long qk_k32_set_last_error(long code) {
 }
 
 long qk_k32_get_file_size(long h, long high) {
-    (void)high;
     int idx = (int)h - 0x100;
     if (idx < 0 || idx >= MONO_HF_MAX || !g_hf[idx].used) {
         g_last_error = 6;   /* ERROR_INVALID_HANDLE */
         return -1;
     }
-    return (long)g_hf[idx].len;
+    if (high) {
+        *(unsigned *)high = 0;   /* QFS 单个文件到不了 4 GiB，高 32 位恒 0 */
+    }
+    return (long)g_hf[idx].size;
 }
 
 long qk_k32_create_file(long name, long access, long share, long sa,
@@ -337,7 +421,8 @@ long qk_k32_create_file(long name, long access, long share, long sa,
     }
     char path[80];
     mono_path((const char *)(unsigned long)name, path, (int)sizeof(path));
-    int n = mono_fs_read(path, 0, MONO_HF_BUF, g_hf[idx].buf, MONO_HF_BUF);
+    unsigned size = 0;
+    int n = mono_fs_size(path, &size);
     if (n < 0) {
         /* fsd 找不到文件回 -4，Win32 那边对应 ERROR_FILE_NOT_FOUND(2)；
          * 其它失败一律 ERROR_ACCESS_DENIED(5)，别把错误揉成一句"失败"。 */
@@ -345,8 +430,13 @@ long qk_k32_create_file(long name, long access, long share, long sa,
         return -1;
     }
     g_hf[idx].used = 1;
-    g_hf[idx].len = (unsigned)n;
-    g_hf[idx].off = 0;
+    g_hf[idx].size = size;
+    g_hf[idx].pos = 0;
+    int k = 0;
+    for (; path[k] && k < 39; k++) {
+        g_hf[idx].name[k] = path[k];
+    }
+    g_hf[idx].name[k] = 0;
     return (long)(0x100 + idx);
 }
 
@@ -360,19 +450,68 @@ long qk_k32_read_file(long h, void *buf, long n, unsigned *readp, long ov) {
         }
         return 0;
     }
-    unsigned left = g_hf[idx].len - g_hf[idx].off;
     unsigned want = n > 0 ? (unsigned)n : 0;
+    unsigned left = g_hf[idx].size > g_hf[idx].pos ? g_hf[idx].size - g_hf[idx].pos : 0;
     if (want > left) {
-        want = left;
+        want = left;   /* 到头了就少给，ReadFile 照 Win32 口径回成功 + 实读字节 */
     }
-    for (unsigned i = 0; i < want; i++) {
-        ((unsigned char *)buf)[i] = g_hf[idx].buf[g_hf[idx].off + i];
+    unsigned done = 0;
+    while (done < want) {
+        unsigned chunk = want - done;
+        if (chunk > MONO_HF_CHUNK) {
+            chunk = MONO_HF_CHUNK;
+        }
+        int got = mono_fs_read(g_hf[idx].name, g_hf[idx].pos + done, chunk,
+                               (unsigned char *)buf + done, (int)chunk);
+        if (got < 0) {
+            p("[mono] 读失败 code=");
+            pdec(got);
+            p(" off=");
+            pdec((long)(g_hf[idx].pos + done));
+            p(" want=");
+            pdec((long)chunk);
+            p("\n");
+            g_last_error = 5;
+            if (done == 0) {
+                if (readp) {
+                    *readp = 0;
+                }
+                return 0;
+            }
+            break;   /* 已经搬到一半：按短读处理，别把拿到的字节扔掉 */
+        }
+        done += (unsigned)got;
+        if ((unsigned)got < chunk) {
+            /* fsd 少给了：到底了。把大小校到真实长度，后续 GetFileSize 才准 */
+            g_hf[idx].size = g_hf[idx].pos + done;
+            break;
+        }
     }
-    g_hf[idx].off += want;
+    g_hf[idx].pos += done;
     if (readp) {
-        *readp = want;
+        *readp = done;
     }
     return 1;
+}
+
+/* SetFilePointer(h, lo, hiptr, method)：method 0=开头 1=当前 2=结尾 */
+long qk_k32_set_file_pointer(long h, long lo, long hiptr, long method) {
+    int idx = (int)h - 0x100;
+    if (idx < 0 || idx >= MONO_HF_MAX || !g_hf[idx].used) {
+        g_last_error = 6;
+        return -1;
+    }
+    long long hi = hiptr ? (long long)*(unsigned *)hiptr : 0;
+    long long delta = (hi << 32) | (unsigned)lo;
+    long long base = method == 0 ? 0 : (method == 1 ? (long long)g_hf[idx].pos
+                                                     : (long long)g_hf[idx].size);
+    long long np = base + delta;
+    if (np < 0) {
+        g_last_error = 0x57;   /* ERROR_INVALID_PARAMETER：不许退到文件前面 */
+        return -1;
+    }
+    g_hf[idx].pos = (unsigned)np;
+    return (long)g_hf[idx].pos;
 }
 
 long qk_k32_close_handle(long h) {
@@ -387,7 +526,6 @@ long qk_k32_close_handle(long h) {
     g_last_error = 6;
     return 0;
 }
-
 void k32_GetStdHandle(void);
 void k32_WriteFile(void);
 void k32_ExitProcess(void);
@@ -404,6 +542,7 @@ void k32_CreateFileA(void);
 void k32_ReadFile(void);
 void k32_CloseHandle(void);
 void k32_GetFileSize(void);
+void k32_SetFilePointer(void);
 
 __asm__(
 ".text\n"
@@ -562,6 +701,17 @@ __asm__(
 "call qk_k32_close_handle\n\t"
 "K32_LEAVE\n"
 
+".globl k32_SetFilePointer\n"
+".type k32_SetFilePointer,@function\n"
+"k32_SetFilePointer:\n\t"
+"K32_ENTER\n\t"
+"movq %rcx, %rdi\n\t"
+"movq %rdx, %rsi\n\t"
+"movq %r8, %rdx\n\t"
+"movq %r9, %rcx\n\t"
+"call qk_k32_set_file_pointer\n\t"
+"K32_LEAVE\n"
+
 ".globl k32_GetFileSize\n"
 ".type k32_GetFileSize,@function\n"
 "k32_GetFileSize:\n\t"
@@ -594,6 +744,7 @@ static const struct k32_ent g_k32[] = {
     { "ReadFile", k32_ReadFile },
     { "CloseHandle", k32_CloseHandle },
     { "GetFileSize", k32_GetFileSize },
+    { "SetFilePointer", k32_SetFilePointer },
 };
 
 static void *k32_lookup(const char *nm) {
