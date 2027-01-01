@@ -11,3 +11,18 @@ __declspec(dllexport) void *HeapAlloc(void *h, unsigned f, unsigned long long s)
 __declspec(dllexport) void *GetModuleHandleA(const char *n) { (void)n; return 0; }
 __declspec(dllexport) void *GetModuleHandleW(const unsigned short *n) { (void)n; return 0; }
 __declspec(dllexport) char *GetCommandLineA(void) { return 0; }
+
+__declspec(dllexport) void *CreateFileA(const char *n, unsigned a, unsigned sh, void *sa,
+                                       unsigned d, unsigned f, void *t) {
+    (void)n; (void)a; (void)sh; (void)sa; (void)d; (void)f; (void)t; return (void *)-1;
+}
+__declspec(dllexport) int ReadFile(void *h, void *b, unsigned n, unsigned *r, void *o) {
+    (void)h; (void)b; (void)n; (void)o; if (r) *r = 0; return 0;
+}
+__declspec(dllexport) int CloseHandle(void *h) { (void)h; return 1; }
+__declspec(dllexport) unsigned GetFileSize(void *h, unsigned *hi) {
+    (void)h; if (hi) *hi = 0; return 0;
+}
+__declspec(dllexport) unsigned GetLastError(void) { return 0; }
+__declspec(dllexport) void SetLastError(unsigned e) { (void)e; }
+__declspec(dllexport) int HeapFree(void *h, unsigned f, void *p) { (void)h; (void)f; (void)p; return 1; }

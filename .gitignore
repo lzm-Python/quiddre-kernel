@@ -13,3 +13,4 @@ limine.h
 
 # generated at build time
 kernel/font8x16.h
+*.iso

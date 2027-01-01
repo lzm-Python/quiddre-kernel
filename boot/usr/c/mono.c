@@ -10,6 +10,8 @@
  *      QK 的 SysV 口径（rdi/rsi/rdx/rcx），再 jmp 进 C 实现——
  *      这样 PE 里的 call [IAT] 就是真的在调函数，不是打补丁跳回去。
  *
+ * b163 起 PE 能读真文件：CreateFileA/ReadFile/CloseHandle 走 ring3 的
+ * fsd 服务（fs.req/fs.rep），命令行也从 argv 拼出来给 GetCommandLineA。
  * b162 起桩表从 3 个扩到 9 个，并且拿"clang + lld-link 真编出来的 PE"做回归，
  * 不再只跑手搓字节的样本。仍然不做的：TLS 回调、异常表（SEH）、
  * user32/gdi32、DLL 依赖递归（只认 kernel32 一档）。
@@ -110,6 +112,132 @@ long qk_k32_exit_process(long code) {
     return 0;
 }
 
+/* ---------------- ring3 文件服务客户端 ----------------
+ * QK 里没有"内核替你开文件"这回事：文件全在 fsd.qe 手里，客户端连
+ * fs.req / fs.rep 两条管道说话。这里就用同一份协议，只是对 PE 装成
+ * CreateFileA 的样子——PE 那边看到的是句柄，我们这边是一张 8 槽小表，
+ * 开文件时一次性读进 4 KiB 缓冲，ReadFile 只是从缓冲里搬。
+ */
+struct mono_fsreq {
+    unsigned int op, off, len, flags;
+    char name[40];
+    unsigned int pad;
+};
+struct mono_fsrep {
+    int status;
+    unsigned int len, files, total, used;
+    char model[41];
+    unsigned char pad[3];
+};
+
+static int g_frq = -1;
+static int g_frp = -1;
+
+static int mono_fs_svc(void) {
+    if (g_frq >= 0) {
+        return 0;
+    }
+    int a = (int)sys_connect("fs.req");
+    int b = (int)sys_connect("fs.rep");
+    if (a < 0 || b < 0) {
+        return -1;
+    }
+    g_frq = a;
+    g_frp = b;
+    sys_set_nonblock(g_frp, 1);
+    return 0;
+}
+
+static int mono_fs_wait(void *dst, int len) {
+    unsigned char *p = (unsigned char *)dst;
+    int got = 0;
+    for (int t = 0; t < 400 && got < len; t++) {
+        long n = sys_read(g_frp, p + got, (size_t)(len - got));
+        if (n > 0) {
+            got += (int)n;
+            t = 0;
+        } else {
+            sys_sleep(2);
+        }
+    }
+    return got == len ? 0 : -1;
+}
+
+/* 读文件：返回字节数，负数表示失败（-2 文件不存在，-9 服务没起来） */
+static int mono_fs_read(const char *path, unsigned off, unsigned want, void *buf, int cap) {
+    if (mono_fs_svc() != 0) {
+        return -9;
+    }
+    struct mono_fsreq q;
+    unsigned char *qp = (unsigned char *)&q;
+    for (unsigned i = 0; i < sizeof(q); i++) {
+        qp[i] = 0;
+    }
+    q.op = 3;            /* FS_OP_READ */
+    q.off = off;
+    q.len = want;
+    if (want > (unsigned)cap) {
+        q.len = (unsigned)cap;
+    }
+    int k = 0;
+    for (; path[k] && k < 39; k++) {
+        q.name[k] = path[k];
+    }
+    q.name[k] = 0;
+    if (sys_write(g_frq, &q, sizeof(q)) != (long)sizeof(q)) {
+        return -8;
+    }
+    struct mono_fsrep r;
+    if (mono_fs_wait(&r, (int)sizeof(r)) != 0) {
+        return -7;
+    }
+    if (r.status != 0) {
+        return r.status;
+    }
+    unsigned got = r.len;
+    if (got > (unsigned)cap) {
+        got = (unsigned)cap;
+    }
+    if (got && mono_fs_wait(buf, (int)got) != 0) {
+        return -6;
+    }
+    return (int)got;
+}
+
+/* ---------------- PE 看到的文件句柄 ----------------
+ * INVALID_HANDLE_VALUE 用 -1 表示；有效句柄从 0x100 起。一次读 4 KiB，
+ * 够 readme、配置这类小文件；更大的以后换成按偏移边要边给。
+ */
+#define MONO_HF_MAX 8
+#define MONO_HF_BUF 4096
+
+struct mono_hf {
+    int used;
+    unsigned len, off;
+    unsigned char buf[MONO_HF_BUF];
+};
+
+static struct mono_hf g_hf[MONO_HF_MAX];
+
+/* Win32 的路径写法搬成 QK 的：去掉盘符，反斜杠换正斜杠，开头的斜杠也去掉 */
+static void mono_path(const char *in, char *out, int cap) {
+    int i = 0, o = 0;
+    if (in[0] && in[1] == ':') {
+        i = 2;
+    }
+    while (in[i] == '\\' || in[i] == '/') {
+        i++;
+    }
+    for (; in[i] && o < cap - 1; i++) {
+        out[o++] = (in[i] == '\\') ? '/' : in[i];
+    }
+    out[o] = 0;
+}
+
+/* 命令行：main 收 argv，这里拼成一行给 PE 的 GetCommandLineA/W 用 */
+static char g_cmdline[192];
+static unsigned short g_cmdline_w[192];
+
 /* 兼容层全局：模块基址（GetModuleHandleA 唯一可信来源）、最近错误码 */
 static unsigned long long g_image_base;
 static unsigned long g_last_error;
@@ -153,13 +281,24 @@ long qk_k32_get_module_handle(long name) {
 }
 
 long qk_k32_get_command_line(void) {
-    static char cmd[] = "mono.exe";
-    return (long)(unsigned long)cmd;
+    if (!g_cmdline[0]) {
+        const char *d = "mono.exe";
+        int i = 0;
+        while (d[i]) { g_cmdline[i] = d[i]; i++; }
+        g_cmdline[i] = 0;
+    }
+    return (long)(unsigned long)g_cmdline;
 }
 
 long qk_k32_get_command_line_w(void) {
-    static unsigned short wcmd[] = { 'm', 'o', 'n', 'o', '.', 'e', 'x', 'e', 0 };
-    return (long)(unsigned long)wcmd;
+    if (!g_cmdline_w[0]) {
+        int i = 0;
+        for (; g_cmdline[i] && i < 190; i++) {
+            g_cmdline_w[i] = (unsigned short)g_cmdline[i];
+        }
+        g_cmdline_w[i] = 0;
+    }
+    return (long)(unsigned long)g_cmdline_w;
 }
 
 long qk_k32_get_last_error(long unused) {
@@ -169,6 +308,83 @@ long qk_k32_get_last_error(long unused) {
 
 long qk_k32_set_last_error(long code) {
     g_last_error = (unsigned long)code;
+    return 0;
+}
+
+long qk_k32_get_file_size(long h, long high) {
+    (void)high;
+    int idx = (int)h - 0x100;
+    if (idx < 0 || idx >= MONO_HF_MAX || !g_hf[idx].used) {
+        g_last_error = 6;   /* ERROR_INVALID_HANDLE */
+        return -1;
+    }
+    return (long)g_hf[idx].len;
+}
+
+long qk_k32_create_file(long name, long access, long share, long sa,
+                        long disp, long flags, long tmpl) {
+    (void)access; (void)share; (void)sa; (void)disp; (void)flags; (void)tmpl;
+    int idx = -1;
+    for (int i = 0; i < MONO_HF_MAX; i++) {
+        if (!g_hf[i].used) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx < 0) {
+        g_last_error = 0x3E;   /* ERROR_HANDLE_EOF：句柄表满了 */
+        return -1;
+    }
+    char path[80];
+    mono_path((const char *)(unsigned long)name, path, (int)sizeof(path));
+    int n = mono_fs_read(path, 0, MONO_HF_BUF, g_hf[idx].buf, MONO_HF_BUF);
+    if (n < 0) {
+        /* fsd 找不到文件回 -4，Win32 那边对应 ERROR_FILE_NOT_FOUND(2)；
+         * 其它失败一律 ERROR_ACCESS_DENIED(5)，别把错误揉成一句"失败"。 */
+        g_last_error = (unsigned long)(-n == 4 ? 2 : 5);
+        return -1;
+    }
+    g_hf[idx].used = 1;
+    g_hf[idx].len = (unsigned)n;
+    g_hf[idx].off = 0;
+    return (long)(0x100 + idx);
+}
+
+long qk_k32_read_file(long h, void *buf, long n, unsigned *readp, long ov) {
+    (void)ov;
+    int idx = (int)h - 0x100;
+    if (idx < 0 || idx >= MONO_HF_MAX || !g_hf[idx].used) {
+        g_last_error = 6;
+        if (readp) {
+            *readp = 0;
+        }
+        return 0;
+    }
+    unsigned left = g_hf[idx].len - g_hf[idx].off;
+    unsigned want = n > 0 ? (unsigned)n : 0;
+    if (want > left) {
+        want = left;
+    }
+    for (unsigned i = 0; i < want; i++) {
+        ((unsigned char *)buf)[i] = g_hf[idx].buf[g_hf[idx].off + i];
+    }
+    g_hf[idx].off += want;
+    if (readp) {
+        *readp = want;
+    }
+    return 1;
+}
+
+long qk_k32_close_handle(long h) {
+    int idx = (int)h - 0x100;
+    if (idx >= 0 && idx < MONO_HF_MAX && g_hf[idx].used) {
+        g_hf[idx].used = 0;
+        return 1;
+    }
+    if (h >= 0 && h <= 2) {
+        return 1;   /* 标准句柄给个大概，别让 PE 以为关了不行 */
+    }
+    g_last_error = 6;
     return 0;
 }
 
@@ -184,6 +400,10 @@ void k32_GetCommandLineA(void);
 void k32_GetCommandLineW(void);
 void k32_GetLastError(void);
 void k32_SetLastError(void);
+void k32_CreateFileA(void);
+void k32_ReadFile(void);
+void k32_CloseHandle(void);
+void k32_GetFileSize(void);
 
 __asm__(
 ".text\n"
@@ -305,6 +525,51 @@ __asm__(
 "movq %rcx, %rdi\n\t"
 "call qk_k32_set_last_error\n\t"
 "K32_LEAVE\n"
+
+".globl k32_CreateFileA\n"
+".type k32_CreateFileA,@function\n"
+"k32_CreateFileA:\n\t"
+"K32_ENTER\n\t"
+"movq %rcx, %rdi\n\t"        /* name */
+"movq %rdx, %rsi\n\t"        /* access */
+"movq %r8, %rdx\n\t"         /* share */
+"movq %r9, %rcx\n\t"         /* sa */
+"movq 32(%rsp), %r8\n\t"      /* 第 5 个：创建方式，在调用者栈上 */
+"movq 40(%rsp), %r9\n\t"      /* 第 6 个：flags */
+"pushq $0\n\t"                /* 第 7 个：模板句柄，替成 0 */
+"pushq $0\n\t"                /* 对齐用 */
+"call qk_k32_create_file\n\t"
+"addq $16, %rsp\n\t"
+"K32_LEAVE\n"
+
+".globl k32_ReadFile\n"
+".type k32_ReadFile,@function\n"
+"k32_ReadFile:\n\t"
+"K32_ENTER\n\t"
+"movq %rcx, %rdi\n\t"
+"movq %rdx, %rsi\n\t"
+"movq %r8, %rdx\n\t"
+"movq %r9, %rcx\n\t"
+"movq 32(%rsp), %r8\n\t"      /* overlapped，没用，但位置得对 */
+"call qk_k32_read_file\n\t"
+"K32_LEAVE\n"
+
+".globl k32_CloseHandle\n"
+".type k32_CloseHandle,@function\n"
+"k32_CloseHandle:\n\t"
+"K32_ENTER\n\t"
+"movq %rcx, %rdi\n\t"
+"call qk_k32_close_handle\n\t"
+"K32_LEAVE\n"
+
+".globl k32_GetFileSize\n"
+".type k32_GetFileSize,@function\n"
+"k32_GetFileSize:\n\t"
+"K32_ENTER\n\t"
+"movq %rcx, %rdi\n\t"
+"movq %rdx, %rsi\n\t"
+"call qk_k32_get_file_size\n\t"
+"K32_LEAVE\n"
 );
 
 struct k32_ent {
@@ -325,6 +590,10 @@ static const struct k32_ent g_k32[] = {
     { "GetCommandLineW", k32_GetCommandLineW },
     { "GetLastError", k32_GetLastError },
     { "SetLastError", k32_SetLastError },
+    { "CreateFileA", k32_CreateFileA },
+    { "ReadFile", k32_ReadFile },
+    { "CloseHandle", k32_CloseHandle },
+    { "GetFileSize", k32_GetFileSize },
 };
 
 static void *k32_lookup(const char *nm) {
@@ -625,7 +894,24 @@ static int load_image(const unsigned char *f, int len, int force_shift) {
     return 0;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    /* 把 argv 拼成一行 Windows 风格的命令行，PE 里的 GetCommandLineA 就回这个 */
+    int o = 0;
+    for (int i = 0; i < argc && o < 180; i++) {
+        if (i) {
+            g_cmdline[o++] = ' ';
+        }
+        for (int k = 0; argv[i][k] && o < 180; k++) {
+            g_cmdline[o++] = argv[i][k];
+        }
+    }
+    g_cmdline[o] = 0;
+    if (o) {
+        p("[mono] 命令行 ");
+        p(g_cmdline);
+        p("\n");
+    }
+
     p("[mono] === 第一轮：不占位，首选基址应当拿得到 ===\n");
     int r1 = load_image(g_pe_sample, g_pe_sample_len, 0);
     if (r1) {
