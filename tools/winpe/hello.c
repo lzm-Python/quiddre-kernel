@@ -21,6 +21,12 @@ __declspec(dllimport) unsigned GetFileSize(void *h, unsigned *high);
 __declspec(dllimport) unsigned GetLastError(void);
 __declspec(dllimport) char *GetCommandLineA(void);
 __declspec(dllimport) unsigned SetFilePointer(void *h, long lo, long *hi, unsigned method);
+__declspec(dllimport) void *LoadLibraryA(const char *name);
+__declspec(dllimport) void *GetProcAddress(void *hmod, const char *name);
+__declspec(dllimport) void *GetModuleHandleA(const char *name);
+/* 静态导入：这条一来，装载器就必须在跑之前把 mykdll.dll 装进来 */
+__declspec(dllimport) int dll_add(int a, int b);
+__declspec(dllimport) int dll_hello(void);
 
 /* 这两个指针故意不用 const：编译器只能从 .data 里读，于是必须留一条 DIR64，
  * 加载器不改它就是野指针。另放一个函数指针，逼 .data 里同时出现代码地址。 */
@@ -178,11 +184,47 @@ int start(void) {
         CloseHandle(bf);
     }
 
+    /* DLL：静态导入 + 运行时 LoadLibrary/GetProcAddress 各走一遍 */
+    wstr(out, "  DLL 静态导入 dll_add(19,23)=");
+    wnum(out, (unsigned)dll_add(19, 23));
+    wstr(out, "\n");
+    dll_hello();
+
+    void *hm = LoadLibraryA("mykdll.dll");
+    void *hs = GetModuleHandleA("mykdll.dll");
+    wstr(out, "  LoadLibraryA 拿到 ");
+    wstr(out, hm ? "句柄" : "NULL");
+    wstr(out, hm == hs ? "，和 GetModuleHandleA 一致\n" : "，和 GetModuleHandleA 不一致\n");
+    int (*fp)(int, int) = (int (*)(int, int))GetProcAddress(hm, "dll_add");
+    wstr(out, "  GetProcAddress(dll_add) ");
+    if (fp) {
+        wstr(out, "调出来 = ");
+        wnum(out, (unsigned)fp(30, 12));
+        wstr(out, "\n");
+    } else {
+        wstr(out, "没找到\n");
+    }
+    void *bad = GetProcAddress(hm, "no_such_export");
+    wstr(out, "  找一个不存在的导出：");
+    wstr(out, bad ? "居然给了地址\n" : "NULL");
+    if (!bad) {
+        wstr(out, "，GetLastError=");
+        wnum(out, GetLastError());
+        wstr(out, "（127 就是 ERROR_PROC_NOT_FOUND）\n");
+    }
+    void *mkdir = LoadLibraryA("no_such.dll");
+    wstr(out, "  装一个不存在的 DLL：");
+    wstr(out, mkdir ? "居然成功了\n" : "NULL");
+    if (!mkdir) {
+        wstr(out, "，GetLastError=");
+        wnum(out, GetLastError());
+        wstr(out, "（126 就是 ERROR_MOD_NOT_FOUND）\n");
+    }
+
     wstr(out, "  命令行：");
     wstr(out, GetCommandLineA());
     wstr(out, "\n");
 
-    wstr(out, "  十二个导入全走 IAT：GetStdHandle / WriteFile / ExitProcess / GetProcessHeap / HeapAlloc /\n");
-    wstr(out, "    GetModuleHandleA / GetCommandLineA / GetLastError / CreateFileA / ReadFile / CloseHandle / GetFileSize\n");
+    wstr(out, "  kernel32 十三个导入全走 IAT，另加 mykdll.dll 的两个导出\n");
     return 0;
 }

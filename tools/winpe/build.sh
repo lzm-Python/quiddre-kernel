@@ -11,9 +11,14 @@ lld-link /dll /noentry /nodefaultlib /out:"$OUT/kernel32.dll" /implib:"$OUT/libk
     /export:GetStdHandle /export:WriteFile /export:ExitProcess /export:GetProcessHeap \
     /export:HeapAlloc /export:GetModuleHandleA /export:GetModuleHandleW /export:GetCommandLineA \
     "$OUT/k32.obj"
+$CC $TGT -c -o "$OUT/mykdll.obj" tools/winpe/mykdll.c
+lld-link /dll /noentry /nodefaultlib /base:0x180000000 /dynamicbase /pdb:none \
+    /out:"$OUT/mykdll.dll" /implib:"$OUT/libmykdll.a" \
+    "$OUT/mykdll.obj" "$OUT/libkernel32.a"
+
 $CC $TGT -c -o "$OUT/hello.obj" tools/winpe/hello.c
 lld-link /nodefaultlib /subsystem:console /entry:start /base:0x140000000 /dynamicbase \
-    /out:"$OUT/hello.exe" /pdb:none "$OUT/hello.obj" "$OUT/libkernel32.a"
+    /out:"$OUT/hello.exe" /pdb:none "$OUT/hello.obj" "$OUT/libkernel32.a" "$OUT/libmykdll.a"
 python3 - "$OUT/hello.exe" boot/usr/c/mono_win_pe.c <<'PY'
 import sys
 b = open(sys.argv[1], 'rb').read()

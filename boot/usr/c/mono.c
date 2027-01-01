@@ -14,7 +14,9 @@
  * fsd 服务（fs.req/fs.rep），命令行也从 argv 拼出来给 GetCommandLineA。
  * b162 起桩表从 3 个扩到 9 个，并且拿"clang + lld-link 真编出来的 PE"做回归，
  * 不再只跑手搓字节的样本。仍然不做的：TLS 回调、异常表（SEH）、
- * user32/gdi32、DLL 依赖递归（只认 kernel32 一档）。
+ * user32/gdi32、TLS 回调、SEH。b165 起 DLL 依赖递归装载、按名查导出、
+ * LoadLibraryA/GetProcAddress/FreeLibrary 都通了，但"按序号导入"和
+ * "转发导出"还没做。
  */
 #include "libc.h"
 
@@ -176,46 +178,60 @@ static void mono_fs_drain(void) {
     }
 }
 
-/* 读文件：返回字节数，负数表示失败（-2 文件不存在，-9 服务没起来） */
+/* 读文件：返回字节数，负数表示失败（-4 文件不存在，-9 服务没起来）
+ *
+ * fsd 是异步的：偶尔会把上一条答复迟到，我们的请求和它的答复就会错位
+ * （症状是请求 14 字节却收到 len=527，或者回一个 -4 说文件不存在）。
+ * 回复只读、重发安全，所以这里做"发一次、验一次、不匹配就排空重发"，
+ * 最多三次——比追着补协议字段便宜得多。 */
 static int mono_fs_read(const char *path, unsigned off, unsigned want, void *buf, int cap) {
     if (mono_fs_svc() != 0) {
         return -9;
     }
-    mono_fs_drain();
-    struct mono_fsreq q;
-    unsigned char *qp = (unsigned char *)&q;
-    for (unsigned i = 0; i < sizeof(q); i++) {
-        qp[i] = 0;
+    unsigned ask = want > (unsigned)cap ? (unsigned)cap : want;
+    int last = -6;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        mono_fs_drain();
+        struct mono_fsreq q;
+        unsigned char *qp = (unsigned char *)&q;
+        for (unsigned i = 0; i < sizeof(q); i++) {
+            qp[i] = 0;
+        }
+        q.op = 3;            /* FS_OP_READ */
+        q.off = off;
+        q.len = ask;
+        int k = 0;
+        for (; path[k] && k < 39; k++) {
+            q.name[k] = path[k];
+        }
+        q.name[k] = 0;
+        if (sys_write(g_frq, &q, sizeof(q)) != (long)sizeof(q)) {
+            return -8;
+        }
+        struct mono_fsrep r;
+        if (mono_fs_wait(&r, (int)sizeof(r)) != 0) {
+            last = -7;
+            continue;
+        }
+        if (r.status < 0) {
+            last = r.status;
+            if (r.status == -4) {
+                continue;   /* 也可能是迟到答复：排空再确认一次 */
+            }
+            continue;
+        }
+        unsigned got = r.len;
+        if (got > ask) {          /* 超过自己请求的长度：这是错位的答复 */
+            last = -6;
+            continue;
+        }
+        if (got && mono_fs_wait(buf, (int)got) != 0) {
+            last = -6;
+            continue;
+        }
+        return (int)got;
     }
-    q.op = 3;            /* FS_OP_READ */
-    q.off = off;
-    q.len = want;
-    if (want > (unsigned)cap) {
-        q.len = (unsigned)cap;
-    }
-    int k = 0;
-    for (; path[k] && k < 39; k++) {
-        q.name[k] = path[k];
-    }
-    q.name[k] = 0;
-    if (sys_write(g_frq, &q, sizeof(q)) != (long)sizeof(q)) {
-        return -8;
-    }
-    struct mono_fsrep r;
-    if (mono_fs_wait(&r, (int)sizeof(r)) != 0) {
-        return -7;
-    }
-    if (r.status != 0) {
-        return r.status;
-    }
-    unsigned got = r.len;
-    if (got > (unsigned)cap) {
-        got = (unsigned)cap;
-    }
-    if (got && mono_fs_wait(buf, (int)got) != 0) {
-        return -6;
-    }
-    return (int)got;
+    return last;
 }
 
 /* 列目录：fsd 的 LIST 回 "名字 大小\n" 的整段文本，用来一次问出文件大小 */
@@ -301,6 +317,382 @@ struct mono_hf {
 
 static struct mono_hf g_hf[MONO_HF_MAX];
 
+/* ---------------- 模块表与 DLL 装载（b165） ----------------
+ * MONO 里"已装载的模块"就一张小表：kernel32 是内建桩表（base 记 0x200，
+ * 当 Win32 的 HMODULE 用），别的 DLL 从 QFS 卷上读、按段映射、修重定位、
+ * 递归解析自己的导入表。加载深度最多 3 层，每层一份文件体缓冲——
+ * 递归时外层还在按导入表读字节，共用一块缓冲会被内层覆盖。
+ */
+#define MONO_MOD_MAX 4
+#define MONO_DLL_SLOTS 3
+#define MONO_DLL_MAX (24 * 1024)
+#define MONO_K32_HANDLE 0x200ULL
+
+struct mono_mod {
+    int used, builtin;
+    char name[48];
+    unsigned long long base;
+    unsigned size;
+};
+
+static struct mono_mod g_mod[MONO_MOD_MAX];
+static unsigned char g_dllbuf[MONO_DLL_SLOTS][MONO_DLL_MAX];
+static int g_dll_depth;
+
+static void *k32_lookup(const char *nm);      /* 下面才定义，先声明 */
+static int mono_load_dll(const char *want);   /* 导入解析会递归用它 */
+
+/* 把整个文件读进缓冲：fsd 单次上限 3000 字节，按偏移一段段要 */
+static int mono_slurp(const char *path, unsigned char *buf, int cap) {
+    unsigned off = 0;
+    while (off < (unsigned)cap) {
+        unsigned chunk = (unsigned)cap - off;
+        if (chunk > MONO_HF_CHUNK) {
+            chunk = MONO_HF_CHUNK;
+        }
+        int got = mono_fs_read(path, off, chunk, buf + off, (int)chunk);
+        if (got < 0) {
+            return got;
+        }
+        off += (unsigned)got;
+        if ((unsigned)got < chunk) {
+            break;
+        }
+    }
+    return (int)off;
+}
+
+static int mono_mod_find(const char *nm) {
+    for (int i = 0; i < MONO_MOD_MAX; i++) {
+        if (g_mod[i].used && name_eq(g_mod[i].name, nm)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int mono_mod_add(const char *nm, unsigned long long base, unsigned size, int builtin) {
+    for (int i = 0; i < MONO_MOD_MAX; i++) {
+        if (!g_mod[i].used) {
+            int k = 0;
+            for (; nm[k] && k < 47; k++) {
+                g_mod[i].name[k] = nm[k];
+            }
+            g_mod[i].name[k] = 0;
+            g_mod[i].used = 1;
+            g_mod[i].builtin = builtin;
+            g_mod[i].base = base;
+            g_mod[i].size = size;
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* 在已映射进来的模块里按名字查导出：走 Export Directory，名字表全是 RVA */
+static unsigned long long mono_export_lookup(unsigned long long base, const char *nm) {
+    if (!base) {
+        return 0;
+    }
+    const unsigned char *h = (const unsigned char *)base;
+    if (rd16(h) != 0x5A4D) {
+        return 0;
+    }
+    unsigned lf = rd32(h + 0x3c);
+    const unsigned char *pe = h + lf;
+    if (rd32(pe) != 0x4550) {
+        return 0;
+    }
+    unsigned optsz = rd16(pe + 0x14);
+    const unsigned char *opt = pe + 0x18;
+    unsigned exp_rva = rd32(opt + 112);          /* 数据目录 0：导出 */
+    if (!exp_rva) {
+        return 0;
+    }
+    const unsigned char *ed = (const unsigned char *)(base + exp_rva);
+    unsigned ncnt = rd32(ed + 24);
+    unsigned names_rva = rd32(ed + 32);
+    unsigned funcs_rva = rd32(ed + 28);
+    unsigned ords_rva = rd32(ed + 36);
+    for (unsigned i = 0; i < ncnt && i < 4096; i++) {
+        unsigned nrva = rd32((const unsigned char *)(base + names_rva) + i * 4);
+        const char *s = (const char *)(base + nrva);
+        if (!name_eq(s, nm)) {
+            continue;
+        }
+        unsigned ord = rd16((const unsigned char *)(base + ords_rva) + i * 2);
+        unsigned frva = rd32((const unsigned char *)(base + funcs_rva) + ord * 4);
+        if (!frva) {
+            return 0;
+        }
+        if (frva & 0x80000000u) {   /* 转发导出：先不做，报 0 让上层报错 */
+            return 0;
+        }
+        return base + frva;
+    }
+    return 0;
+}
+
+/* 解析一份映射好的镜像的导入表：kernel32 走内建桩表，其余 DLL 递归装载 */
+static int mono_fix_imports(const unsigned char *f, int len, unsigned long long actual) {
+    unsigned lf = rd32(f + 0x3c);
+    const unsigned char *optp = f + lf + 0x18;   /* 文件头 0x18 字节后是可选头 */
+    unsigned imp_rva = rd32(optp + 112 + 1 * 8);
+    unsigned imp_sz = rd32(optp + 112 + 1 * 8 + 4);
+    if (!imp_rva || !imp_sz) {
+        return 0;
+    }
+    unsigned nsec = rd16(f + lf + 6);
+    unsigned secs = lf + 0x18 + rd16(f + lf + 0x14);
+    int ok = 0;
+    unsigned doff = 0;
+    for (unsigned i = 0; i < nsec; i++) {
+        const unsigned char *sc = f + secs + i * 40;
+        unsigned va = rd32(sc + 12), vs = rd32(sc + 8) ? rd32(sc + 8) : rd32(sc + 16);
+        unsigned rp = rd32(sc + 20);
+        if (imp_rva >= va && imp_rva < va + vs) {
+            doff = rp + (imp_rva - va);
+            ok = 1;
+            break;
+        }
+    }
+    if (!ok) {
+        p("[mono] 导入目录找不到位置\n");
+        return 14;
+    }
+    unsigned cnt = 0;
+    for (unsigned di = 0;; di++) {
+        const unsigned char *d = f + doff + di * 20;
+        if (doff + di * 20 + 20 > (unsigned)len) {
+            p("[mono] 导入描述符越界\n");
+            return 14;
+        }
+        unsigned ilt_rva = rd32(d), name_rva = rd32(d + 12), iat_rva = rd32(d + 16);
+        if (!ilt_rva && !name_rva && !iat_rva) {
+            break;
+        }
+        if (!ilt_rva) {
+            ilt_rva = iat_rva;
+        }
+        int ok2 = 0;
+        unsigned noff = 0;
+        for (unsigned i = 0; i < nsec; i++) {
+            const unsigned char *sc = f + secs + i * 40;
+            unsigned va = rd32(sc + 12), vs = rd32(sc + 8) ? rd32(sc + 8) : rd32(sc + 16);
+            unsigned rp = rd32(sc + 20);
+            if (name_rva >= va && name_rva < va + vs) {
+                noff = rp + (name_rva - va);
+                ok2 = 1;
+                break;
+            }
+        }
+        if (!ok2) {
+            p("[mono] DLL 名越界\n");
+            return 15;
+        }
+        const char *dllname = (const char *)(f + noff);
+        p("[mono] 导入 "); p(dllname); p("\n");
+        int ok3 = 0;
+        unsigned loff = 0;
+        for (unsigned i = 0; i < nsec; i++) {
+            const unsigned char *sc = f + secs + i * 40;
+            unsigned va = rd32(sc + 12), vs = rd32(sc + 8) ? rd32(sc + 8) : rd32(sc + 16);
+            unsigned rp = rd32(sc + 20);
+            if (ilt_rva >= va && ilt_rva < va + vs) {
+                loff = rp + (ilt_rva - va);
+                ok3 = 1;
+                break;
+            }
+        }
+        if (!ok3) {
+            p("[mono] ILT 越界\n");
+            return 15;
+        }
+        int is_k32 = name_eq(dllname, "kernel32.dll");
+        int mi = -1;
+        if (!is_k32) {
+            mi = mono_load_dll(dllname);
+            if (mi < 0) {
+                p("[mono] DLL 装载失败："); p(dllname); p("\n");
+                return 18;
+            }
+        }
+        unsigned slot = iat_rva ? iat_rva : ilt_rva;
+        for (unsigned k = 0;; k++) {
+            unsigned long long ent = rd64(f + loff + k * 8);
+            if (!ent) {
+                break;
+            }
+            if (ent & 0x8000000000000000ull) {
+                p("[mono] 按序号导入这一版不做\n");
+                return 16;
+            }
+            int ok4 = 0;
+            unsigned hoff = 0;
+            unsigned hrva = (unsigned)ent;
+            for (unsigned i = 0; i < nsec; i++) {
+                const unsigned char *sc = f + secs + i * 40;
+                unsigned va = rd32(sc + 12), vs = rd32(sc + 8) ? rd32(sc + 8) : rd32(sc + 16);
+                unsigned rp = rd32(sc + 20);
+                if (hrva >= va && hrva < va + vs) {
+                    hoff = rp + (hrva - va);
+                    ok4 = 1;
+                    break;
+                }
+            }
+            if (!ok4) {
+                p("[mono] 导入名越界\n");
+                return 15;
+            }
+            const char *nm = (const char *)(f + hoff + 2);   /* 跳过 2 字节 hint */
+            void *fn = 0;
+            if (is_k32) {
+                fn = k32_lookup(nm);
+            } else {
+                fn = (void *)(unsigned long)mono_export_lookup(g_mod[mi].base, nm);
+            }
+            p("[mono]   "); p(nm); p(" -> ");
+            if (!fn) {
+                p("没有对应的桩\n");
+                return 17;
+            }
+            phex((unsigned long long)fn); p("\n");
+            *(unsigned long long *)(actual + slot + k * 8) = (unsigned long long)fn;
+            cnt++;
+        }
+    }
+    p("[mono] 导入 "); pdec((long)cnt); p(" 项，已全部写进 IAT\n");
+    return 0;
+}
+
+/* 装一个 DLL：读文件、映射、修重定位、解析它自己的导入、登记进模块表 */
+static int mono_load_dll(const char *want) {
+    int i = mono_mod_find(want);
+    if (i >= 0) {
+        return i;
+    }
+    if (name_eq(want, "kernel32.dll")) {
+        return mono_mod_add(want, MONO_K32_HANDLE, 0, 1);
+    }
+    if (g_dll_depth >= MONO_DLL_SLOTS) {
+        return -1;
+    }
+    unsigned char *buf = g_dllbuf[g_dll_depth];
+    int n = mono_slurp(want, buf, MONO_DLL_MAX);
+    if (n < 0) {
+        return -1;
+    }
+    const unsigned char *f = buf;
+    if (rd16(f) != 0x5A4D) {
+        return -2;
+    }
+    unsigned lf = rd32(f + 0x3c);
+    if (lf + 0x120 > (unsigned)n || rd32(f + lf) != 0x4550) {
+        return -2;
+    }
+    const unsigned char *pe = f + lf;
+    unsigned nsec = rd16(pe + 6);
+    unsigned optsz = rd16(pe + 0x14);
+    const unsigned char *opt = pe + 0x18;
+    if (rd16(opt) != 0x20B) {          /* 只收 PE32+，DLL 也一样 */
+        return -2;
+    }
+    unsigned size_image = rd32(opt + 56);
+    unsigned long long pref = rd64(opt + 24);
+    p("[mono] 装 DLL "); p(want);
+    p("，段 "); pdec((long)nsec);
+    p("，映 "); pdec((long)size_image); p(" 字节\n");
+    /* 不试怎么"恰好落在首选地址"：高位 VA（0x180000000 这一档）map_at 会回
+     * 成功但落不了页，读出来全是零。DLL 一律走匿名映射，靠 .reloc 修地址。 */
+    void *img = sys_mmap((unsigned long)size_image, 7);
+    if (!img) {
+        return -3;
+    }
+    unsigned long long actual = (unsigned long long)img;
+    long long delta = (long long)(actual - pref);
+    unsigned secs = (unsigned)(pe + 0x18 + optsz - f);
+    /* 头部（含 MZ/PE/导出目录指针）不属于任何段，得单独拷到基址——
+     * 少了这一步，运行时按基址读 MZ 全是零，导出表也就查不到。 */
+    unsigned hdrs = rd32(opt + 60);
+    if (hdrs > (unsigned)n) {
+        hdrs = (unsigned)n;
+    }
+    if (hdrs > size_image) {
+        hdrs = size_image;
+    }
+    for (unsigned k = 0; k < hdrs; k++) {
+        ((unsigned char *)actual)[k] = f[k];
+    }
+    for (unsigned i = 0; i < nsec; i++) {
+        const unsigned char *sc = f + secs + i * 40;
+        unsigned vs = rd32(sc + 8), va = rd32(sc + 12), raw = rd32(sc + 16), rp = rd32(sc + 20);
+        unsigned ncp = raw;
+        if (ncp > vs && vs) {
+            ncp = vs;
+        }
+        if (va + ncp > size_image) {
+            ncp = size_image > va ? size_image - va : 0;
+        }
+        if (rp + ncp > (unsigned)n) {
+            ncp = (unsigned)n > rp ? (unsigned)n - rp : 0;
+        }
+        unsigned char *dst = (unsigned char *)(actual + va);
+        for (unsigned k = 0; k < ncp; k++) {
+            dst[k] = f[rp + k];
+        }
+    }
+    /* 重定位：搬过家就得按偏差修 DIR64 */
+    unsigned rel_rva = rd32(opt + 112 + 5 * 8);
+    unsigned rel_sz = rd32(opt + 112 + 5 * 8 + 4);
+    if (delta && rel_rva && rel_sz) {
+        unsigned off = 0;
+        for (unsigned i = 0; i < nsec; i++) {
+            const unsigned char *sc = f + secs + i * 40;
+            unsigned vs = rd32(sc + 8), va = rd32(sc + 12), rp = rd32(sc + 20);
+            if (rel_rva >= va && rel_rva < va + (vs ? vs : rd32(sc + 16))) {
+                off = rp + (rel_rva - va);
+                break;
+            }
+        }
+        if (off && off + rel_sz <= (unsigned)n) {
+            const unsigned char *rb = f + off;
+            unsigned pos = 0;
+            while (pos + 8 <= rel_sz) {
+                unsigned page = rd32(rb + pos);
+                unsigned blk = rd32(rb + pos + 4);
+                if (blk < 8 || pos + blk > rel_sz) {
+                    break;
+                }
+                unsigned m = (blk - 8) / 2;
+                for (unsigned k = 0; k < m; k++) {
+                    unsigned ent = rd16(rb + pos + 8 + k * 2);
+                    if ((ent >> 12) != 10) {
+                        continue;   /* DLL 里非 DIR64 的条目先跳，后续再收紧 */
+                    }
+                    unsigned long long *slotp =
+                        (unsigned long long *)(actual + page + (ent & 0xFFF));
+                    *slotp = (unsigned long long)((long long)*slotp + delta);
+                }
+                pos += blk;
+            }
+        }
+    }
+    int mi = mono_mod_add(want, actual, size_image, 0);
+    if (mi < 0) {
+        return -1;
+    }
+    g_dll_depth++;                 /* 下面的递归会用下一层文件缓冲 */
+    int rc = mono_fix_imports(f, n, actual);
+    g_dll_depth--;
+    if (rc != 0) {
+        g_mod[mi].used = 0;
+        return -1;
+    }
+    p("[mono] DLL 就位："); p(want);
+    p(" 基址 "); phex(actual); p("\n");
+    return mi;
+}
+
 /* Win32 的路径写法搬成 QK 的：去掉盘符，反斜杠换正斜杠，开头的斜杠也去掉 */
 static void mono_path(const char *in, char *out, int cap) {
     int i = 0, o = 0;
@@ -358,8 +750,15 @@ long qk_k32_heap_free(long heap, long flags, long p) {
 }
 
 long qk_k32_get_module_handle(long name) {
-    (void)name;
-    return (long)g_image_base;
+    if (!name) {
+        return (long)g_image_base;          /* NULL：要的是主程序自己 */
+    }
+    int mi = mono_mod_find((const char *)(unsigned long)name);
+    if (mi < 0) {
+        g_last_error = 126;                 /* ERROR_MOD_NOT_FOUND */
+        return 0;
+    }
+    return (long)g_mod[mi].base;
 }
 
 long qk_k32_get_command_line(void) {
@@ -514,6 +913,46 @@ long qk_k32_set_file_pointer(long h, long lo, long hiptr, long method) {
     return (long)g_hf[idx].pos;
 }
 
+long qk_k32_load_library(long name) {
+    if (!name) {
+        g_last_error = 87;
+        return 0;
+    }
+    int mi = mono_load_dll((const char *)(unsigned long)name);
+    if (mi < 0) {
+        g_last_error = 126;   /* ERROR_MOD_NOT_FOUND */
+        return 0;
+    }
+    return (long)g_mod[mi].base;
+}
+
+long qk_k32_get_proc_address(long hmod, long name) {
+    if (!name) {
+        g_last_error = 87;
+        return 0;
+    }
+    const char *nm = (const char *)(unsigned long)name;
+    if ((unsigned long long)hmod == MONO_K32_HANDLE) {
+        void *fn = k32_lookup(nm);
+        if (fn) {
+            return (long)(unsigned long)fn;
+        }
+        g_last_error = 127;   /* ERROR_PROC_NOT_FOUND */
+        return 0;
+    }
+    unsigned long long va = mono_export_lookup((unsigned long long)hmod, nm);
+    if (!va) {
+        g_last_error = 127;
+        return 0;
+    }
+    return (long)va;
+}
+
+long qk_k32_free_library(long hmod) {
+    (void)hmod;
+    return 1;   /* 卸载不做：镜像留着，重复 LoadLibrary 直接命中模块表 */
+}
+
 long qk_k32_close_handle(long h) {
     int idx = (int)h - 0x100;
     if (idx >= 0 && idx < MONO_HF_MAX && g_hf[idx].used) {
@@ -526,6 +965,7 @@ long qk_k32_close_handle(long h) {
     g_last_error = 6;
     return 0;
 }
+
 void k32_GetStdHandle(void);
 void k32_WriteFile(void);
 void k32_ExitProcess(void);
@@ -543,6 +983,9 @@ void k32_ReadFile(void);
 void k32_CloseHandle(void);
 void k32_GetFileSize(void);
 void k32_SetFilePointer(void);
+void k32_LoadLibraryA(void);
+void k32_GetProcAddress(void);
+void k32_FreeLibrary(void);
 
 __asm__(
 ".text\n"
@@ -712,6 +1155,31 @@ __asm__(
 "call qk_k32_set_file_pointer\n\t"
 "K32_LEAVE\n"
 
+".globl k32_LoadLibraryA\n"
+".type k32_LoadLibraryA,@function\n"
+"k32_LoadLibraryA:\n\t"
+"K32_ENTER\n\t"
+"movq %rcx, %rdi\n\t"
+"call qk_k32_load_library\n\t"
+"K32_LEAVE\n"
+
+".globl k32_GetProcAddress\n"
+".type k32_GetProcAddress,@function\n"
+"k32_GetProcAddress:\n\t"
+"K32_ENTER\n\t"
+"movq %rcx, %rdi\n\t"
+"movq %rdx, %rsi\n\t"
+"call qk_k32_get_proc_address\n\t"
+"K32_LEAVE\n"
+
+".globl k32_FreeLibrary\n"
+".type k32_FreeLibrary,@function\n"
+"k32_FreeLibrary:\n\t"
+"K32_ENTER\n\t"
+"movq %rcx, %rdi\n\t"
+"call qk_k32_free_library\n\t"
+"K32_LEAVE\n"
+
 ".globl k32_GetFileSize\n"
 ".type k32_GetFileSize,@function\n"
 "k32_GetFileSize:\n\t"
@@ -745,6 +1213,9 @@ static const struct k32_ent g_k32[] = {
     { "CloseHandle", k32_CloseHandle },
     { "GetFileSize", k32_GetFileSize },
     { "SetFilePointer", k32_SetFilePointer },
+    { "LoadLibraryA", k32_LoadLibraryA },
+    { "GetProcAddress", k32_GetProcAddress },
+    { "FreeLibrary", k32_FreeLibrary },
 };
 
 static void *k32_lookup(const char *nm) {
@@ -961,77 +1432,13 @@ static int load_image(const unsigned char *f, int len, int force_shift) {
     }
 
     /* ---------- 四点半、导入表 ---------- */
-    g_image_base = (unsigned long long)actual;   /* GetModuleHandleA 就回这个 */
+    g_image_base = (unsigned long long)actual;   /* GetModuleHandleA(NULL) 就回这个 */
     g_heap_used = 0;
-    unsigned imp_rva = rd32(opt + 112 + 1 * 8);
-    unsigned imp_sz = rd32(opt + 112 + 1 * 8 + 4);
-    unsigned imp_cnt = 0;
-    if (imp_rva && imp_sz) {
-        int ok = 0;
-        unsigned doff = rva2off(imp_rva, &ok);
-        if (!ok) {
-            p("[mono] 导入目录找不到位置\n");
-            return 14;
+    {
+        int irc = mono_fix_imports(f, len, actual);
+        if (irc != 0) {
+            return irc;
         }
-        for (unsigned di = 0;; di++) {
-            const unsigned char *d = f + doff + di * 20;
-            if (doff + di * 20 + 20 > (unsigned)len) {
-                p("[mono] 导入描述符越界\n");
-                return 14;
-            }
-            unsigned ilt_rva = rd32(d), name_rva = rd32(d + 12), iat_rva = rd32(d + 16);
-            if (!ilt_rva && !name_rva && !iat_rva) {
-                break;
-            }
-            if (!ilt_rva) {
-                ilt_rva = iat_rva;
-            }
-            int ok2 = 0;
-            unsigned noff = rva2off(name_rva, &ok2);
-            if (!ok2) {
-                p("[mono] DLL 名越界\n");
-                return 15;
-            }
-            p("[mono] 导入 "); p((const char *)(f + noff)); p("\n");
-            int ok3 = 0;
-            unsigned loff = rva2off(ilt_rva, &ok3);
-            if (!ok3) {
-                p("[mono] ILT 越界\n");
-                return 15;
-            }
-            unsigned slot = iat_rva ? iat_rva : ilt_rva;
-            for (unsigned k = 0;; k++) {
-                unsigned long long ent = rd64(f + loff + k * 8);
-                if (!ent) {
-                    break;
-                }
-                if (ent & 0x8000000000000000ull) {
-                    p("[mono] 按序号导入这一版不做\n");
-                    return 16;
-                }
-                int ok4 = 0;
-                unsigned hoff = rva2off((unsigned)ent, &ok4);
-                if (!ok4) {
-                    p("[mono] 导入名越界\n");
-                    return 15;
-                }
-                const char *nm = (const char *)(f + hoff + 2);   /* 跳过 2 字节 hint */
-                void *fn = k32_lookup(nm);
-                p("[mono]   "); p(nm); p(" -> ");
-                if (!fn) {
-                    p("没有对应的桩\n");
-                    return 17;
-                }
-                phex((unsigned long long)fn); p("\n");
-                *(unsigned long long *)(actual + slot + k * 8) = (unsigned long long)fn;
-                p("[mono]     IAT 槽 "); phex((unsigned long long)(actual + slot + k * 8));
-                p(" = "); phex((unsigned long long)fn); p("\n");
-                imp_cnt++;
-            }
-        }
-        p("[mono] 导入 "); pdec((long)imp_cnt); p(" 项，已全部写进 IAT\n");
-    } else {
-        p("[mono] 没有导入表（纯 QK 样本）\n");
     }
 
     /* ---------- 五、跳进去 ---------- */

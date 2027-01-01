@@ -179,9 +179,16 @@ $(USRDIR)/%.qe: $(USRDIR)/%.o boot/usr/usr.ld
 
 usr: $(USER_QES) $(UC_QES)
 
-$(QFS): usr tools/mkfs_qfs.py
+# MONO 的 DLL 样本由 tools/winpe/build.sh 产出，盘镜像要带上它才能被装载
+WINPE_DLL := tools/winpe/out/mykdll.dll
+
+$(WINPE_DLL): tools/winpe/mykdll.c tools/winpe/k32stub.c tools/winpe/build.sh
+	sh tools/winpe/build.sh
+
+$(QFS): usr tools/mkfs_qfs.py $(WINPE_DLL)
 	python3 tools/mkfs_qfs.py --out $(QFS) --size-mb 16 --dir $(USRDIR) \
-		--add readme.txt:tools/qfs-readme.txt --add big.txt:tools/qfs-big.txt $(foreach q,$(UC_QES),--add $(notdir $(q)):$(q))
+		--add readme.txt:tools/qfs-readme.txt --add big.txt:tools/qfs-big.txt \
+		--add mykdll.dll:$(WINPE_DLL) $(foreach q,$(UC_QES),--add $(notdir $(q)):$(q))
 
 qfs: $(QFS)
 

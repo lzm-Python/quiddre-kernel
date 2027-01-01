@@ -29,3 +29,6 @@ __declspec(dllexport) int HeapFree(void *h, unsigned f, void *p) { (void)h; (voi
 __declspec(dllexport) unsigned SetFilePointer(void *h, long lo, long *hi, unsigned m) {
     (void)h; (void)hi; (void)m; return (unsigned)lo;
 }
+__declspec(dllexport) void *LoadLibraryA(const char *n) { (void)n; return 0; }
+__declspec(dllexport) void *GetProcAddress(void *h, const char *n) { (void)h; (void)n; return 0; }
+__declspec(dllexport) int FreeLibrary(void *h) { (void)h; return 1; }
