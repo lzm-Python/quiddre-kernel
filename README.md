@@ -523,6 +523,25 @@ APIC/IOAPIC 接管中断（8259 退回备用）、内核堆自旋锁、dmesg 环
 
 代码以 MIT 许可证开源，见 `LICENSE`。
 
+## QK 0.3 撤一串帧（b163）：RtlUnwind 与链式续段
+
+b162 撤一帧，这版撤一串：从当前帧一路往外撤到指定边界，再把寄存器装回去跳进续点
+（真 Windows 的 `RtlUnwind` 也不返回）。读侧补了链式续段（`UNW_FLAG_CHAININFO`）、
+`SAVE_XMM128/FAR`、`PUSH_MACHFRAME`；新桩 `RtlUnwindCtx(ctx, frame, ip)` 撤完走一段
+汇编跳板恢复 `rax..r15` 与 `xmm6-15`、换 `rsp`、`jmp` 到 `target_ip`。
+
+样本 real9 搭真调用链：launcher 把栈切到自备假栈，逐层 `call` 三层，各层 push/sub
+自己的寄存器与栈，最里面那层把现场交出去。层2 的表拆成链头 + 续段，层3 存了个
+xmm6，另有一个假机器帧单独考解释器。
+
+两个坑：`CountOfCodes` 数的是**槽**不是码条（层3 五条码占六槽，写 5 会漏掉最后
+那条 `push rbp`，`Rip` 取到存旧 rbp 的格子变成栈地址）；`UNW_FLAG_CHAININFO` 是
+Flags 的第 2 位、即首字节 bit5，判断写在 `u[0] & 4` 上永远不成立。
+
+判据：`机器帧五样都从栈上取出来了（对）`、三轮撤帧 `0x14000501d → 0x14000400e →
+0x14000300e`、`撤了几轮 3`、`rbx/rsi/rdi = 0x0a0a…×3`、`xmm6 回来 0x1234567890abcdef`、
+`停在 launcher 帧底（对）`。自检 4/4，ISO 23740416。细节见 `docs/QK-0.3-撤一串帧.md`。
+
 ## QK 0.3 真展开（b162）：RtlVirtualUnwind 撤一帧
 
 b161 查出 `UNWIND_INFO` 只是数了数，这版逐条解释并执行展开码，`RtlVirtualUnwind`

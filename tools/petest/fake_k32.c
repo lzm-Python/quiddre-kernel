@@ -40,3 +40,7 @@ void *RtlVirtualUnwind(long t, unsigned long long b, unsigned long long pc, void
                        unsigned long long *c, void **h, unsigned long long *e, void *cp) {
     (void)t;(void)b;(void)pc;(void)fe;(void)c;(void)h;(void)e;(void)cp; return 0;
 }
+/* b163：撤一串帧 */
+void *RtlUnwindCtx(unsigned long long *c, unsigned long long f, unsigned long long i) {
+    (void)c;(void)f;(void)i; return 0;
+}

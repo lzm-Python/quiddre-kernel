@@ -701,36 +701,31 @@ static void *qk32_lookup_entry(unsigned long long pc, unsigned long long *ib, vo
 }
 static volatile unsigned long long g_fn_lfe __attribute__((used)) = (unsigned long long)&qk32_lookup_entry;
 
-/* RtlVirtualUnwind：把一帧按 UNWIND_CODE 反着拆掉。
+/* 展开一帧：按一张 UNWIND_INFO 把序言反着撤掉。
  *
- * 展开码在 UNWIND_INFO 里是按 CodeOffset 降序摆的，正好是序言的逆序——所以从
- * 数组头往前走就是在撤最后做的动作。每条码带 CodeOffset：ControlPc 相对函数
- * 起点的偏移小于它，说明那条序言指令还没执行，跳过。
+ * 展开码在 UNWIND_INFO 里按 CodeOffset 降序摆，正好是序言的逆序——从数组头
+ * 往前走就是在撤最后做的动作。每条码带 CodeOffset：ControlPc 相对函数起点的
+ * 偏移小于它，说明那条序言指令还没执行，跳过。
  *
- * 只管整数寄存器：PUSH_NONVOL / ALLOC_SMALL / ALLOC_LARGE / SET_FPREG / SAVE_NONVOL。
- * XMM 的 SAVE_XMM128 只按槽位数跳过（不改 xmm），PUSH_MACHFRAME 不处理。
- * 最后从 Rsp 取返回地址、把 Rip 摆好、Rsp 加 8——这一步是真 Windows 也这么干的。
+ * 认这些：PUSH_NONVOL / ALLOC_SMALL / ALLOC_LARGE / SET_FPREG / SAVE_NONVOL(_FAR) /
+ * SAVE_XMM128(_FAR) / PUSH_MACHFRAME。末尾若挂 UNW_FLAG_CHAININFO，就顺着链上那段
+ * RUNTIME_FUNCTION 接着撤——同一帧、两层码叠着用，递归到底。
  *
- * CONTEXT 的寄存器是连着的：Rax 在 0x78，之后每 8 字节一个
- * (rax,rcx,rdx,rbx,rsp,rbp,rsi,rdi,r8..r15)，Rip 在 0xf8。 */
-__attribute__((ms_abi)) static int qk32_vunwind(long htype, unsigned long long base, unsigned long long pc,
-                                               void *fnentry, unsigned long long *ctx,
-                                               void **hdata, unsigned long long *eframe, void *cptrs) {
-    (void)htype;
-    (void)cptrs;
-    if (hdata) *hdata = 0;
-    if (eframe) *eframe = 0;
-    if (!fnentry || !ctx) return 0;
-    unsigned *rf = (unsigned *)fnentry;
+ * spio 进出自如（递归各层一路带着走）；establisher frame 只由最外层那次填。
+ * CONTEXT 的寄存器是连着的：Rax 0x78，之后每 8 字节一个，Rip 在 0xf8，Xmm0 在 0x1a0。 */
+static int vunwind_one(unsigned long long base, unsigned long long pc, unsigned *rf,
+                       unsigned long long *ctx, unsigned long long *spio,
+                       unsigned long long *eframe, int depth)
+{
     unsigned begin = rf[0];
     unsigned char *u = (unsigned char *)(base + rf[2]);
-    unsigned ncode = u[2];
+    unsigned ncode = u[2];                 /* CountOfCodes：USHORT 的槽数，不是码条数 */
     unsigned frame_reg = u[3] & 0xf;
     unsigned frame_off = u[3] >> 4;
-    unsigned long long pcvpc = pc - base;
-    unsigned off = (unsigned)(pcvpc - begin);
+    unsigned off = (unsigned)(pc - base - begin);
+    unsigned long long sp = *spio;
+    int mach = 0;
 
-    unsigned long long sp = ctx[0x98 / 8];
     unsigned i = 0;
     while (i < ncode) {
         unsigned c = *(unsigned short *)(u + 4 + i * 2);
@@ -742,34 +737,151 @@ __attribute__((ms_abi)) static int qk32_vunwind(long htype, unsigned long long b
         else if (op == 4 || op == 8) slots = 2;
         else if (op == 5 || op == 9) slots = 3;
         if (off >= code_off) {
-            if (op == 0) {                     /* push 了某个非易失寄存器 */
+            if (op == 0) {                        /* push 了某个非易失寄存器 */
                 ctx[(0x78 + info * 8) / 8] = *(unsigned long long *)sp;
                 sp += 8;
-            } else if (op == 2) {              /* sub rsp, 小量 */
+            } else if (op == 2) {                 /* sub rsp, 小量：信息*8+8 */
                 sp += (unsigned long long)(info * 8 + 8);
-            } else if (op == 1) {              /* sub rsp, 大量 */
+            } else if (op == 1) {                 /* sub rsp, 大量 */
                 unsigned long long sz;
                 if (info == 0)
                     sz = (unsigned long long)(*(unsigned short *)(u + 4 + (i + 1) * 2)) * 8;
                 else
                     sz = *(unsigned *)(u + 4 + (i + 1) * 2);
                 sp += sz;
-            } else if (op == 3) {              /* mov rsp, 帧寄存器 - 偏移 */
+            } else if (op == 3) {                 /* mov rsp, 帧寄存器 - 偏移 */
                 sp = ctx[(0x78 + frame_reg * 8) / 8] - (unsigned long long)frame_off * 16;
-            } else if (op == 4) {              /* 保存的非易失寄存器 */
-                unsigned long long so =
-                    (unsigned long long)(*(unsigned short *)(u + 4 + (i + 1) * 2)) * 8;
+            } else if (op == 4 || op == 5) {      /* 保存的非易失寄存器（近/远偏移） */
+                unsigned long long so;
+                if (op == 4)
+                    so = (unsigned long long)(*(unsigned short *)(u + 4 + (i + 1) * 2)) * 8;
+                else
+                    so = (unsigned long long)(*(unsigned short *)(u + 4 + (i + 1) * 2))
+                       | ((unsigned long long)(*(unsigned short *)(u + 4 + (i + 2) * 2)) << 16);
                 ctx[(0x78 + info * 8) / 8] = *(unsigned long long *)(sp + so);
+            } else if (op == 8 || op == 9) {      /* 保存的 xmm（近/远偏移，偏移以 16 字节计） */
+                unsigned long long so;
+                if (op == 8)
+                    so = (unsigned long long)(*(unsigned short *)(u + 4 + (i + 1) * 2)) * 16;
+                else
+                    so = ((unsigned long long)(*(unsigned short *)(u + 4 + (i + 1) * 2))
+                        | ((unsigned long long)(*(unsigned short *)(u + 4 + (i + 2) * 2)) << 16)) * 16;
+                unsigned char *dst = (unsigned char *)ctx + 0x1a0 + info * 16;
+                unsigned char *src = (unsigned char *)(sp + so);
+                for (int k = 0; k < 16; k++) dst[k] = src[k];
+            } else if (op == 10) {                /* 机器帧：Rip/Cs/EFlags/Rsp/Ss 都在栈上 */
+                if (info) sp += 8;                /* 前面多一个错误码 */
+                ctx[0xf8 / 8] = *(unsigned long long *)sp;          /* Rip */
+                ctx[0x98 / 8] = *(unsigned long long *)(sp + 24);   /* Rsp */
+                *(unsigned *)((unsigned char *)ctx + 0x44) = *(unsigned *)(sp + 16);  /* EFlags */
+                *(unsigned short *)((unsigned char *)ctx + 0x38) = *(unsigned short *)(sp + 8);
+                *(unsigned short *)((unsigned char *)ctx + 0x42) = *(unsigned short *)(sp + 32);
+                sp += 40;
+                mach = 1;
             }
         }
         i += slots;
     }
 
+    if (mach) {                                   /* 机器帧自带完整的 Rip/Rsp，别再取返回地址 */
+        *spio = sp;
+        if (depth == 0 && eframe) *eframe = sp;
+        return 1;
+    }
+
+    if ((u[0] >> 3) & 4) {                        /* UNW_FLAG_CHAININFO：后面还挂着一段 */
+        unsigned char *p = u + 4 + ncode * 2;   /* ncode 是槽数，链头紧跟着它 */
+        p = (unsigned char *)(((unsigned long long)p + 3) & ~3ull);
+        *spio = sp;
+        return vunwind_one(base, pc, (unsigned *)p, ctx, spio, eframe, depth + 1);
+    }
+
     unsigned long long ret = *(unsigned long long *)sp;
     ctx[0xf8 / 8] = ret;
     ctx[0x98 / 8] = sp + 8;
-    if (eframe) *eframe = sp + 8;
+    *spio = sp + 8;
+    if (depth == 0 && eframe) *eframe = sp + 8;
     return 1;
+}
+
+/* RtlVirtualUnwind：外面看到的那个。查表交进来的 RUNTIME_FUNCTION 出一帧。 */
+__attribute__((ms_abi)) static int qk32_vunwind(long htype, unsigned long long base, unsigned long long pc,
+                                               void *fnentry, unsigned long long *ctx,
+                                               void **hdata, unsigned long long *eframe, void *cptrs) {
+    (void)htype;
+    (void)cptrs;
+    if (hdata) *hdata = 0;
+    if (eframe) *eframe = 0;
+    if (!fnentry || !ctx) return 0;
+    unsigned long long sp = ctx[0x98 / 8];
+    /* Rsp 由 vunwind_one 自己写（机器帧那条路写的是帧里的值，不是 sp+8），
+     * 这里不能再覆盖回去。 */
+    return vunwind_one(base, pc, (unsigned *)fnentry, ctx, &sp, eframe, 0);
+}
+
+/* 撤完帧之后把 CONTEXT 装回寄存器、跳到 TargetIp——真 Windows 的 RtlUnwind 也是
+ * 不返回的，它借着撤干净的栈直接跳进 cleanup。所以这里只能自己写跳板：
+ * r11 当源指针，通用寄存器逐个装，再换 rsp，最后 jmp Rip。
+ * xmm0-5 在 Win64 里是易失的、不用管；xmm6-15 非易失，得装回去。 */
+__asm__(
+".section .qkrsm,\"ax\",@progbits\n"
+".globl qk32_resume\n"
+"qk32_resume:\n"
+"  mov %rdi, %r11\n"
+"  mov 0x78(%r11), %rax\n"
+"  mov 0x80(%r11), %rcx\n"
+"  mov 0x88(%r11), %rdx\n"
+"  mov 0x90(%r11), %rbx\n"
+"  mov 0xa0(%r11), %rbp\n"
+"  mov 0xa8(%r11), %rsi\n"
+"  mov 0xb0(%r11), %rdi\n"
+"  mov 0xb8(%r11), %r8\n"
+"  mov 0xc0(%r11), %r9\n"
+"  mov 0xc8(%r11), %r10\n"
+"  mov 0xd8(%r11), %r12\n"
+"  mov 0xe0(%r11), %r13\n"
+"  mov 0xe8(%r11), %r14\n"
+"  mov 0xf0(%r11), %r15\n"
+"  movdqu 0x200(%r11), %xmm6\n"
+"  movdqu 0x210(%r11), %xmm7\n"
+"  movdqu 0x220(%r11), %xmm8\n"
+"  movdqu 0x230(%r11), %xmm9\n"
+"  movdqu 0x240(%r11), %xmm10\n"
+"  movdqu 0x250(%r11), %xmm11\n"
+"  movdqu 0x260(%r11), %xmm12\n"
+"  movdqu 0x270(%r11), %xmm13\n"
+"  movdqu 0x280(%r11), %xmm14\n"
+"  movdqu 0x290(%r11), %xmm15\n"
+"  mov 0x98(%r11), %rsp\n"
+"  jmp *0xf8(%r11)\n"
+".text\n"
+);
+extern void qk32_resume(unsigned long long *ctx) __attribute__((noreturn));
+
+/* QK 版 RtlUnwind：真 Windows 从 TEB 里拿当前上下文，我们没有线程库，改成把
+ * CONTEXT 显式交进来。从 ctx 的 Rip 一路往里撤，撤到 sp 碰到 target_frame 为止，
+ * 然后 Rip 换成 target_ip，装回去跳过去。
+ * 撤了几轮写进 ContextFlags 那个格子（0x30），方便样本核对。 */
+__attribute__((ms_abi, noreturn)) static void qk32_unwind_ctx(unsigned long long *ctx,
+                                                              unsigned long long target_frame,
+                                                              unsigned long long target_ip)
+{
+    unsigned steps = 0;
+    while (steps < 64) {
+        unsigned long long sp = ctx[0x98 / 8];
+        if (sp >= target_frame) break;
+        unsigned long long pc = ctx[0xf8 / 8];
+        unsigned *rf = (unsigned *)qk32_lookup_entry(pc, 0, 0);
+        if (!rf) break;
+        unsigned long long ef = 0;
+        if (!vunwind_one(g_img, pc, rf, ctx, &sp, &ef, 0)) break;
+        ctx[0x98 / 8] = sp;
+        steps++;
+    }
+    ctx[0x30 / 8] = steps;
+    ctx[0xf8 / 8] = target_ip;
+    ctx[0x98 / 8] = target_frame;
+    qk32_resume(ctx);
 }
 
 
@@ -1088,6 +1200,7 @@ static const struct qk32_sym g_qk32[] = {
     {"GetEnvironmentVariableA", "mono:env", (unsigned long long)&pe_getenv, 0, QK32_CALL},
     {"RtlLookupFunctionEntry", "mono:unwind", (unsigned long long)&pe_lookup, 0, QK32_CALL},
     {"RtlVirtualUnwind", "mono:unwind", (unsigned long long)&qk32_vunwind, 0, QK32_CALL},
+    {"RtlUnwindCtx", "mono:unwind", (unsigned long long)&qk32_unwind_ctx, 0, QK32_CALL},
 };
 
 #define NQK32 ((int)(sizeof(g_qk32) / sizeof(g_qk32[0])))
@@ -1826,6 +1939,22 @@ int main(void) {
         if (r10 != 0) {
             p("[mono] 第十轮失败，码 ");
             pdec(r10);
+            p("\n");
+        }
+    }
+
+    /* 第十二轮：撤一串帧。真三层调用链（栈切在样本自备的假栈上），
+     * RtlUnwindCtx 一路往外撤到 launcher 帧底、装回寄存器再跳进续点；
+     * 层2 的表拆成链头 + 续段，层3 存了一个 xmm6，另有一个机器帧。 */
+    p("[mono] === 第十二轮：撤一串帧（RtlUnwind） ===\n");
+    {
+        int r12 = run_from_disk("real9.exe");
+        p("[mono] 第十二轮返回 ");
+        pdec(r12);
+        p("（不返回说明它一路撤到底、跳进了续点）\n");
+        if (r12 != 0) {
+            p("[mono] 第十二轮失败，码 ");
+            pdec(r12);
             p("\n");
         }
     }
