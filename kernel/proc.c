@@ -1695,16 +1695,30 @@ void syscall_dispatch(struct regs *r) {
         r->rax = (uint64_t)(int64_t)evt_post(tid, kind, x, y);
         return;
     }
-    case 92: { /* evt_get(uva, max)：画布程序读自己收到的点击，一条 3 个 int */
+    case 92: { /* evt_get(uva)：画布程序读自己收到的点击/松开/拖动。
+                 1.9.9：不要走 user_mem_out —— 它内部用 read_cr3()，那是"眼下这个
+                 CPU 上跑的页表"，跟这个任务自己的 sched_cr3() 不是一回事；第一个
+                 事件碰巧落对页，第二个就写到别处去了。这里显式用任务的 pml4。 */
         int me = (int)sched_current();
         int out[3];
         if (evt_get(me, out) != 1) {
-            r->rax = 0;
-            return;
+            out[0] = 0;
+            out[1] = 0;
+            out[2] = 0;
         }
-        if (user_mem_out(r->rdi, out, sizeof(out)) != 0) {
-            r->rax = (uint64_t)(int64_t)-12;
-            return;
+        uint64_t pml4 = sched_cr3(me);
+        if (!pml4) {
+            pml4 = read_cr3();
+        }
+        if (uva_check(pml4, r->rdi, sizeof(out), 1) == 0) {
+            const unsigned char *sp = (const unsigned char *)out;
+            for (uint64_t i = 0; i < sizeof(out); i++) {
+                uint64_t pa = vmm_user_phys_at(pml4, r->rdi + i);
+                if (pa == 0) {
+                    break;
+                }
+                *(unsigned char *)(pa + hhdm_offset()) = sp[i];
+            }
         }
         r->rax = 1;
         return;

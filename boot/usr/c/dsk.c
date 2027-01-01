@@ -5776,6 +5776,9 @@ static int g_svmin[SV_POSN];    /* 收进任务栏的画布 tid+1，0 表示空�
 static int g_svmin_w[SV_POSN];  /* 跟着胶囊一起记尺寸，收起后也知道它多大 */
 static int g_svmin_h[SV_POSN];
 static int g_svmin_hover = -1;  /* 鼠标停在第几个胶囊上 */
+static int g_sv_down_tid;   /* 按下时投给了哪块画布（0 = 没投） */
+static int g_sv_down_ox;    /* 那块卡片当时的屏幕原点，移动/松开折局部坐标要用 */
+static int g_sv_down_oy;
 static char g_svlist[256];
 
 static int sv_is_min(int tid) {
@@ -6516,6 +6519,10 @@ static void ctx_pick(int i) {
 static void handle_click(int x, int y) {
     int dy0 = DOCK_Y();
 
+    /* 1.9.9：这里**不能**清 g_sv_down_tid。鼠标抖动会多送一次按下边缘，
+       那一下就进了这里，把「按下时投给了哪块画布」抹掉，松手于是投不出去。
+       只有点中画布内容区才重新记（下面 c->tid 那段），别的按下不动它。 */
+
     /* 0. 任务栏上方的画布胶囊：右端 × 直接关掉任务，其余部位点一下就放回桌面 */
     {
         int cx = sv_hit_chip_close(x, y);
@@ -6577,6 +6584,9 @@ static void handle_click(int x, int y) {
             }
             if (x >= c->x && x < c->x + c->w && y >= c->y && y < c->y + c->h) {
                 sys_evt_post(c->tid, 1, x - c->x, y - c->y);
+                g_sv_down_tid = c->tid;
+                g_sv_down_ox = c->x;
+                g_sv_down_oy = c->y;
                 return;
             }
         }
@@ -7499,8 +7509,10 @@ int main(void) {
             }
             only_cursor = 0;
         }
-        int press_edge = 0, right_edge = 0;
+        int press_edge = 0, right_edge = 0, release_edge = 0;
         int epx = cx, epy = cy;
+        int rpx = cx, rpy = cy;
+        static int mv_last_x = -1, mv_last_y = -1;
         if (mfd >= 0) {
             for (;;) {
                 int n = (int)sys_read(mfd, rec, sizeof(rec));
@@ -7543,6 +7555,24 @@ int main(void) {
                         right_edge = 1;
                         epx = ptx;
                         epy = pty;
+                    }
+                    /* 1.9.9：左键抬起，若按下时落在画布内容区，投 kind 2 松手 */
+                    if (!(nb & 1) && (cbtn & 1)) {
+                        release_edge = 1;
+                        rpx = ptx;
+                        rpy = pty;
+                    }
+                    /* 1.9.9：按住左键在画布里划，投 kind 3 拖动（挪了才投） */
+                    if ((nb & 1) && g_sv_down_tid > 0 &&
+                        (ptx != mv_last_x || pty != mv_last_y)) {
+                        sys_evt_post(g_sv_down_tid, 3, ptx - g_sv_down_ox,
+                                     pty - g_sv_down_oy);
+                        mv_last_x = ptx;
+                        mv_last_y = pty;
+                    }
+                    if (!(nb & 1)) {
+                        mv_last_x = -1;
+                        mv_last_y = -1;
                     }
                     cx = ptx;
                     cy = pty;
@@ -7590,6 +7620,13 @@ int main(void) {
                 handle_right(epx, epy);
                 changed = 1;
             }
+        }
+        if (release_edge) {
+            if (g_sv_down_tid > 0) {
+                sys_evt_post(g_sv_down_tid, 2, rpx - g_sv_down_ox, rpy - g_sv_down_oy);
+                g_sv_down_tid = 0;
+            }
+            only_cursor = 0;
         }
         if (press_edge || right_edge) {
             only_cursor = 0;
@@ -7773,6 +7810,12 @@ int main(void) {
                     gcx1 = W;
                     gcy1 = H;
                 }
+            }
+            /* 1.9.9：桌面上一块画布在的时候，别走「只重画光标两小块」的省劲。
+               画布里的像素是程序自己写进那块缓冲的，dsk 不知道它脏了；
+               只有整屏重绘才把新画的东西贴上屏。 */
+            if (only_cursor && g_sv_n > 0) {
+                only_cursor = 0;
             }
             unsigned long long rt0 = sys_clock();
             render();
