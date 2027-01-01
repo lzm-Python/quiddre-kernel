@@ -27,6 +27,7 @@ __declspec(dllimport) void *GetModuleHandleA(const char *name);
 /* 静态导入：这条一来，装载器就必须在跑之前把 mykdll.dll 装进来 */
 __declspec(dllimport) int dll_add(int a, int b);
 __declspec(dllimport) int dll_hello(void);
+__declspec(dllimport) int MessageBoxA(void *hwnd, const char *text, const char *caption, unsigned type);
 
 /* 这两个指针故意不用 const：编译器只能从 .data 里读，于是必须留一条 DIR64，
  * 加载器不改它就是野指针。另放一个函数指针，逼 .data 里同时出现代码地址。 */
@@ -223,6 +224,12 @@ int start(void) {
 
     wstr(out, "  命令行：");
     wstr(out, GetCommandLineA());
+    wstr(out, "\n");
+
+    wstr(out, "  MessageBoxA 返回 ");
+    wnum(out, (unsigned)MessageBoxA(0,
+        "MONO on QK 0.3: this dialog is drawn by 32-bit pixels, not text mode.",
+        "MONO / user32 #1", 0));
     wstr(out, "\n");
 
     wstr(out, "  kernel32 十三个导入全走 IAT，另加 mykdll.dll 的两个导出\n");

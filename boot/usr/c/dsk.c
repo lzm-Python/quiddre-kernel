@@ -5966,6 +5966,7 @@ static int pd_bounds(int *bx0, int *by0, int *bx1, int *by1) {
 #define SV_MAXH 400
 static unsigned g_sv_px[SV_MAXW * SV_MAXH]; /* 1.0 MB */
 static int g_sv_tid = -1;                   /* 上一帧贴的是谁的画布 */
+static int g_sv_force;                      /* 画布清单变了，这一帧强制整屏 */
 static int g_sv_rows;
 
 static void blit_surface_px(const unsigned *px, int w, int h, int dx, int dy) {
@@ -6000,6 +6001,9 @@ static void draw_surfaces(void) {
     if (w <= 0 || h <= 0 || w > SV_MAXW || h > SV_MAXH) {
         return;
     }
+    if (g_sv_tid != info[0]) {
+        printf("[dsk] 画布浮层 tid=%d %dx%d\n", info[0], w, h);
+    }
     g_sv_tid = info[0];
     g_sv_rows = rows;
     int pad = 10;
@@ -6013,6 +6017,14 @@ static void draw_surfaces(void) {
     if (by < 56) {
         by = 56;
     }
+    /* b166：这里原来被上一段绘制留下的裁剪区（顶栏那条 0..48）挡死，
+       卡片整块被 clip 掉，屏幕上一直看不见。贴之前先把裁剪放开，
+       贴完把调用者原来的裁剪区还原回去。 */
+    int sx0 = gcx0, sy0 = gcy0, sx1 = gcx1, sy1 = gcy1;
+    gcx0 = 0;
+    gcy0 = 0;
+    gcx1 = W;
+    gcy1 = H;
     round_fill(bx - pad, by - bar - pad, w + pad * 2, h + bar + pad * 2, 14, 0xF4F7FB);
     round_fill(bx - pad, by - bar - pad, w + pad * 2, bar, 14, 0xE6EEF7);
     round_stroke(bx - pad, by - bar - pad, w + pad * 2, h + bar + pad * 2, 14, 0xC6D4E3, 1);
@@ -6031,9 +6043,18 @@ static void draw_surfaces(void) {
     draw_text(tx, ty, sz2, 0x30414F);
     /* 画布本体：程序画的像素原样贴，不跟桌面主题混 */
     blit_surface_px(g_sv_px, w, rows, bx, by);
+    gcx0 = sx0;
+    gcy0 = sy0;
+    gcx1 = sx1;
+    gcy1 = sy1;
 }
 
 static void render(void) {
+    /* b166：本帧要刷的矩形在进 render 时就定了，但中间画顶栏/停靠栏会把
+       gcx/gcy 改成各自的小区域且不还原，blit 又拿 gcx/gcy 当"这一帧搬哪块"。
+       结果最后画的元素（画布浮层、Dock、候选条）进了 cv 却搬不上屏。
+       这里进函数先记下本帧矩形，画完 blit 之前还原回去。 */
+    int fx0 = gcx0, fy0 = gcy0, fx1 = gcx1, fy1 = gcy1;
     if (g_cur_force >= 0 && --g_cur_hold <= 0) {
         g_cur_force = -1;
     }
@@ -6090,6 +6111,10 @@ static void render(void) {
         draw_ime(ix, H - TASKBAR - 48, ix + iw, iw);
     }
     draw_cursor();
+    gcx0 = fx0;
+    gcy0 = fy0;
+    gcx1 = fx1;
+    gcy1 = fy1;
     blit();
 }
 
@@ -7315,6 +7340,44 @@ int main(void) {
             only_cursor = 0;
         }
 
+        /* b166：别的 .qe 开画布时（比如 MONO 弹 MessageBox），桌面这边
+           一点输入事件都没有，主循环就一直 idle，卡片等不到一帧。
+           这里按 150ms 的节奏探一下画布清单（88 号，回的是几百字节文本），
+           清单变了就整屏重画一次。开销只在 idle 时的这点 syscall。 */
+        {
+            static unsigned long long sv_next_ms;
+            unsigned long long sv_now = sys_clock() / 1000000ull;
+            if (sv_now >= sv_next_ms) {
+                static char sv_prev[64];
+                static int sv_have;
+                char svb[64];
+                sv_next_ms = sv_now + 150;
+                svb[0] = 0;
+                long sl = sys_surface_list(svb, (int)sizeof(svb));
+                if (sl > 0 && sl < (long)sizeof(svb)) {
+                    svb[sl] = 0;
+                } else if (sl <= 0) {
+                    svb[0] = 0;
+                }
+                int same = sv_have;
+                for (int k = 0; k < (int)sizeof(svb); k++) {
+                    if (svb[k] != sv_prev[k]) {
+                        same = 0;
+                        break;
+                    }
+                }
+                if (!same) {
+                    for (int k = 0; k < (int)sizeof(svb); k++) {
+                        sv_prev[k] = svb[k];
+                    }
+                    sv_have = 1;
+                    changed = 1;
+                    g_sv_force = 1;   /* 画布浮层进出必须整屏，pd 区可能被裁 */
+                    only_cursor = 0;
+                }
+            }
+        }
+
         /* 时间走字 */
         unsigned long now = sys_clock() / 1000000000ull;
         if (now != last_clock) {
@@ -7353,7 +7416,11 @@ int main(void) {
                 pd_rect(ox0 - 20, oy0 - 22, ox0 + 42, oy0 + 42);
             }
             int bx0 = 0, by0 = 0, bx1 = 0, by1 = 0;
-            int pd_ok = pd_bounds(&bx0, &by0, &bx1, &by1);
+            int pd_ok = g_sv_force ? 0 : pd_bounds(&bx0, &by0, &bx1, &by1);
+            if (g_sv_force) {
+                g_sv_force = 0;
+                only_cursor = 0;
+            }
             if (pd_ok) {
                 /* b122：这里以前有个致命的覆盖——pd_bounds 好不容易算出局部
                    区域，下面那句"没走光标路径就整屏"又把它盖回全屏，于是

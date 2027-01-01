@@ -1629,21 +1629,27 @@ void syscall_dispatch(struct regs *r) {
             r->rax = (uint64_t)(int64_t)-13;
             return;
         }
-        (void)r->rdi;   /* 早期草案想让 ring3 指定 tid；现在 87 号只管「第一块活着的画布」 */
-        int cap = (int)r->rdx;
+        /* b166：这里原来有三个真错——cap 取的是 rdx（其实那是 info 指针）、
+           uva 取的是 rsi（其实那是 cap）、算出来的 info 只留在内核栈上没抄回
+           用户态。结果 dsk 每帧拿到的 rows 是负的，画布浮层从来没显示过。 */
+        uint64_t uva = r->rdi;
+        int cap = (int)r->rsi;
+        uint64_t uinfo = r->rdx;
         if (cap <= 0 || cap > (4 << 20)) {
             r->rax = (uint64_t)(int64_t)-9;
             return;
         }
         int info[4];
-        int n = surface_grab(me, r->rsi, cap, info);
+        int n = surface_grab(me, uva, cap, info);
         if (n < 0) {
             r->rax = (uint64_t)(int64_t)n;
             return;
         }
-        uint64_t packed = ((uint64_t)(info[2] & 0xFFFF) << 32) | ((uint64_t)(info[1] & 0xFFFF) << 16) |
-                          (uint64_t)(n & 0xFFFF);
-        r->rax = packed;
+        if (uinfo && user_mem_out(uinfo, info, (uint32_t)sizeof(info)) != 0) {
+            r->rax = (uint64_t)(int64_t)-12;
+            return;
+        }
+        r->rax = (uint64_t)(int64_t)n;   /* 返回抄到的行数，几何走 info */
         return;
     }
     case 88: { /* surface_list(uva, max)：一行一个 "tid w h"，给桌面列画布 */

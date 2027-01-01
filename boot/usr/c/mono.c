@@ -19,6 +19,7 @@
  * "转发导出"还没做。
  */
 #include "libc.h"
+#include "font8x16.h"
 
 extern const unsigned char g_pe_sample[];
 extern const int g_pe_sample_len;
@@ -966,6 +967,171 @@ long qk_k32_close_handle(long h) {
     return 0;
 }
 
+
+/* ---------------- user32 第一步：MessageBoxA（b166） ----------------
+ * 屏幕归 dsk.qe，MONO 不能直接画帧缓冲。走内核给 ring3 的"画布"：
+ * sys_surface(w,h) 把一块像素内存映射到 0x7000000，我们往里面写像素；
+ * dsk 那侧已经有一条现成的"画布浮层"通道（sys 87 surface_grab），
+ * 会把活着的画布整块抄出来贴成桌面上的卡片。所以一个控制台 PE 调
+ * MessageBoxA，用户是真的能在桌面上看到一扇窗。
+ *
+ * 这一版只画、不接鼠标：没有输入通道（dsk 独占 kbdsvc/moused），
+ * 所以停几秒就回 IDOK。消息循环留给下一步。
+ */
+#define MONO_SURF_VA 0x7000000u
+#define MONO_SURF_W 420
+#define MONO_SURF_H 220
+
+static unsigned *g_surf;
+static int g_surf_ok;
+
+static int mono_surface(int w, int h) {
+    if (g_surf_ok) {
+        return 0;
+    }
+    long r = sys_surface(w, h);
+    if (r != 0) {
+        p("[mono] 要画布失败，码 "); pdec(r); p("\n");
+        return (int)r;
+    }
+    g_surf = (unsigned *)MONO_SURF_VA;
+    g_surf_ok = 1;
+    return 0;
+}
+
+static unsigned *surf_row(int y) {
+    return g_surf + (unsigned long)(unsigned)MONO_SURF_W * (unsigned)y;
+}
+
+static void sfill(int x, int y, int w, int h, unsigned c) {
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > MONO_SURF_W) { w = MONO_SURF_W - x; }
+    if (y + h > MONO_SURF_H) { h = MONO_SURF_H - y; }
+    if (w <= 0 || h <= 0) {
+        return;
+    }
+    for (int j = 0; j < h; j++) {
+        unsigned *row = surf_row(y + j);
+        for (int i = 0; i < w; i++) {
+            row[x + i] = c;
+        }
+    }
+}
+
+static void sborder(int x, int y, int w, int h, unsigned c) {
+    sfill(x, y, w, 1, c);
+    sfill(x, y + h - 1, w, 1, c);
+    sfill(x, y, 1, h, c);
+    sfill(x + w - 1, y, 1, h, c);
+}
+
+/* 只画 ASCII：字模是 dsk 用的同一套 8x16，中文等以后接 cjk16 */
+static void stext(int x, int y, const char *s, unsigned fg) {
+    for (int k = 0; s[k] && x + FONT_W <= MONO_SURF_W; k++, x += FONT_W) {
+        unsigned cp = (unsigned char)s[k];
+        if (cp < FONT_FIRST || cp > FONT_LAST) {
+            cp = '?';
+        }
+        const unsigned char *g = font8x16[cp - FONT_FIRST];
+        for (int j = 0; j < FONT_H; j++) {
+            if (y + j < 0 || y + j >= MONO_SURF_H) {
+                continue;
+            }
+            unsigned *row = surf_row(y + j);
+            unsigned char bits = g[j];
+            for (int i = 0; i < FONT_W; i++) {
+                if (bits & (0x80 >> i)) {
+                    int xx = x + i;
+                    if (xx >= 0 && xx < MONO_SURF_W) {
+                        row[xx] = fg;
+                    }
+                }
+            }
+        }
+    }
+}
+
+static int stext_len(const char *s) {
+    int n = 0;
+    while (s && s[n]) {
+        n++;
+    }
+    return n;
+}
+
+/* 画一扇 Win32 味道的模态框：标题条 + 正文（自动折行）+ OK 按钮 */
+static void mono_draw_msgbox(const char *text, const char *caption) {
+    const unsigned bg = 0xF5F6F8, bar = 0x2F6FE0, ink = 0x1F2430, line = 0xD8DCE6;
+    const unsigned btn = 0xDCE6F8;
+    sfill(0, 0, MONO_SURF_W, MONO_SURF_H, bg);
+    sfill(0, 0, MONO_SURF_W, 30, bar);
+    stext(12, 7, caption ? caption : "MONO", 0xFFFFFF);
+    /* 右上角一个"关闭点"，纯装饰 */
+    sfill(MONO_SURF_W - 22, 11, 8, 8, 0xFFFFFF);
+    sfill(0, 30, MONO_SURF_W, 1, line);
+    sborder(0, 0, MONO_SURF_W, MONO_SURF_H, line);
+
+    int per = (MONO_SURF_W - 32) / FONT_W;      /* 一行能放几个字符 */
+    if (per < 8) {
+        per = 8;
+    }
+    int x = 16, y = 46;
+    int n = stext_len(text);
+    char buf[128];
+    for (int i = 0; i < n && y + FONT_H < MONO_SURF_H - 60;) {
+        int m = 0;
+        int last_space = -1;
+        while (i < n && m < per && m < (int)sizeof(buf) - 1) {
+            char c = text[i];
+            if (c == '\n') {
+                i++;
+                break;
+            }
+            buf[m++] = c;
+            if (c == ' ') {
+                last_space = m - 1;
+            }
+            i++;
+        }
+        if (i < n && m >= per && last_space > 0) {   /* 尽量在空格处折 */
+            i -= (m - last_space - 1);
+            m = last_space + 1;
+        }
+        buf[m] = 0;
+        stext(x, y, buf, ink);
+        y += FONT_H + 4;
+    }
+
+    int bw = 90, bh = 30;
+    int bx = MONO_SURF_W - bw - 18, by = MONO_SURF_H - bh - 16;
+    sfill(bx, by, bw, bh, btn);
+    sborder(bx, by, bw, bh, bar);
+    stext(bx + (bw - 2 * FONT_W) / 2, by + 7, "OK", bar);
+    sfill(MONO_SURF_W - 1, 0, 1, MONO_SURF_H, line);
+}
+
+static int mono_msgbox(const char *text, const char *caption) {
+    if (mono_surface(MONO_SURF_W, MONO_SURF_H) != 0) {
+        return 0;
+    }
+    mono_draw_msgbox(text, caption);
+    p("[mono] MessageBox 画到画布 0x7000000，正文 ");
+    pdec((long)stext_len(text));
+    p(" 字节，桌面会把它贴成卡片\n");
+    /* 这一版还没接输入：dsk 独占 kbd/mouse，MONO 拿不到点击。
+       先按 6 秒超时当"没人点确定"，点按通路留到下一步。 */
+    sys_sleep(6000);
+    p("[mono] MessageBox 超时（没人点确定），回 IDOK\n");
+    return 1;             /* IDOK */
+}
+
+long qk_k32_message_box(long hwnd, long text, long caption, long type) {
+    (void)hwnd; (void)type;
+    return (long)mono_msgbox((const char *)(unsigned long)text,
+                             (const char *)(unsigned long)caption);
+}
+
 void k32_GetStdHandle(void);
 void k32_WriteFile(void);
 void k32_ExitProcess(void);
@@ -986,6 +1152,7 @@ void k32_SetFilePointer(void);
 void k32_LoadLibraryA(void);
 void k32_GetProcAddress(void);
 void k32_FreeLibrary(void);
+void k32_MessageBoxA(void);
 
 __asm__(
 ".text\n"
@@ -1155,6 +1322,17 @@ __asm__(
 "call qk_k32_set_file_pointer\n\t"
 "K32_LEAVE\n"
 
+".globl k32_MessageBoxA\n"
+".type k32_MessageBoxA,@function\n"
+"k32_MessageBoxA:\n\t"
+"K32_ENTER\n\t"
+"movq %rcx, %rdi\n\t"
+"movq %rdx, %rsi\n\t"
+"movq %r8, %rdx\n\t"
+"movq %r9, %rcx\n\t"
+"call qk_k32_message_box\n\t"
+"K32_LEAVE\n"
+
 ".globl k32_LoadLibraryA\n"
 ".type k32_LoadLibraryA,@function\n"
 "k32_LoadLibraryA:\n\t"
@@ -1216,6 +1394,7 @@ static const struct k32_ent g_k32[] = {
     { "LoadLibraryA", k32_LoadLibraryA },
     { "GetProcAddress", k32_GetProcAddress },
     { "FreeLibrary", k32_FreeLibrary },
+    { "MessageBoxA", k32_MessageBoxA },
 };
 
 static void *k32_lookup(const char *nm) {

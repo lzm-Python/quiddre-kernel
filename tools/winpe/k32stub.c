@@ -32,3 +32,6 @@ __declspec(dllexport) unsigned SetFilePointer(void *h, long lo, long *hi, unsign
 __declspec(dllexport) void *LoadLibraryA(const char *n) { (void)n; return 0; }
 __declspec(dllexport) void *GetProcAddress(void *h, const char *n) { (void)h; (void)n; return 0; }
 __declspec(dllexport) int FreeLibrary(void *h) { (void)h; return 1; }
+__declspec(dllexport) int MessageBoxA(void *w, const char *t, const char *c, unsigned ty) {
+    (void)w; (void)t; (void)c; (void)ty; return 1;
+}
