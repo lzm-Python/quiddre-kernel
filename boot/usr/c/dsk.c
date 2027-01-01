@@ -5765,6 +5765,7 @@ struct svcard {
 };
 
 static unsigned *g_sv_px[SV_MAX]; /* 每块 2 MiB，用 mmap 现要：放 BSS 里 6 MiB 太占进程映像 */
+static int g_sv_shared[SV_MAX];   /* 这块缓冲已经换成谁的画布（tid+1，0 = 还没换） */
 static int sv_px_fail;
 static struct svcard g_sv[SV_MAX];
 static int g_sv_n;
@@ -5834,7 +5835,7 @@ static void sv_min_gc(const int *seen, int nseen) {
     }
 }
 
-static unsigned *sv_buf(int i) {
+static unsigned *sv_buf(int i, int tid) {
     if (i < 0 || i >= SV_MAX) {
         return 0;
     }
@@ -5846,7 +5847,36 @@ static unsigned *sv_buf(int i) {
         }
         g_sv_px[i] = (unsigned *)p;
     }
+    /* 1.9.9：这块缓冲别当拷贝用了，直接换成那块画布的物理页（93 号），
+       这样我写进去的像素画布程序自己也看得见 —— 事件就这么送过去 */
+    if (g_sv_px[i] && tid >= 0 && g_sv_shared[i] != tid + 1) {
+        long n = sys_surface_share(tid, (unsigned long)g_sv_px[i]);
+        if (n > 0) {
+            g_sv_shared[i] = tid + 1;
+        }
+    }
     return g_sv_px[i];
+}
+
+/* 事件投递：91 号那条 syscall 通道在真机上只有第一次灵，所以同时往画布的
+ * 最后一个像素写一份（编码 kind<<22 | x<<11 | y，x/y 都 < 2048），
+ * 画布程序自己读那个像素，完全不走内核回写。 */
+static void sv_post(int tid, int kind, int x, int y) {
+    sys_evt_post(tid, kind, x, y);
+    if (x < 0 || y < 0 || x > 2047 || y > 2047) {
+        return;
+    }
+    for (int i = 0; i < g_sv_n; i++) {
+        if (g_sv[i].tid != tid || g_sv_shared[i] != tid + 1 || !g_sv_px[i]) {
+            continue;
+        }
+        int cells = g_sv[i].w * g_sv[i].h;
+        if (cells <= 0 || cells > SV_BUF) {
+            continue;
+        }
+        g_sv_px[i][cells - 1] = (unsigned)((kind << 22) | ((x & 0x7FF) << 11) | (y & 0x7FF));
+        break;
+    }
 }
 
 static void blit_surface_px(const unsigned *px, int w, int h, int dx, int dy) {
@@ -6032,7 +6062,7 @@ static void draw_one_surface(int idx) {
         }
     }
     /* 画布本体：程序画的像素原样贴，不跟桌面主题混 */
-    unsigned *buf = sv_buf(idx);
+    unsigned *buf = sv_buf(idx, g_sv[idx].tid);
     if (c->rows > 0 && buf) {
         blit_surface_px(buf, c->w, c->rows, c->x, c->y);
     }
@@ -6087,8 +6117,12 @@ static void draw_surfaces(void) {
      * 位置先算，抓完再画，拖动的卡片当帧就能到位 */
     if (g_svdrag >= 0 || (g_sv_tick++ & 1) == 0) {
         for (int i = 0; i < used; i++) {
-            unsigned *buf = sv_buf(i);
+            unsigned *buf = sv_buf(i, g_sv[i].tid);
             if (!buf) {
+                continue;
+            }
+            if (g_sv_shared[i] == g_sv[i].tid + 1) {
+                g_sv[i].rows = g_sv[i].h; /* 共享映射，像素就在手边，不用再拷 */
                 continue;
             }
             unsigned long long r = (unsigned long long)sys_surface_grab(g_sv[i].tid, buf, (int)(SV_BUF * 4u));
@@ -6583,7 +6617,7 @@ static void handle_click(int x, int y) {
                 continue;
             }
             if (x >= c->x && x < c->x + c->w && y >= c->y && y < c->y + c->h) {
-                sys_evt_post(c->tid, 1, x - c->x, y - c->y);
+                sv_post(c->tid, 1, x - c->x, y - c->y);
                 g_sv_down_tid = c->tid;
                 g_sv_down_ox = c->x;
                 g_sv_down_oy = c->y;
@@ -7565,7 +7599,7 @@ int main(void) {
                     /* 1.9.9：按住左键在画布里划，投 kind 3 拖动（挪了才投） */
                     if ((nb & 1) && g_sv_down_tid > 0 &&
                         (ptx != mv_last_x || pty != mv_last_y)) {
-                        sys_evt_post(g_sv_down_tid, 3, ptx - g_sv_down_ox,
+                        sv_post(g_sv_down_tid, 3, ptx - g_sv_down_ox,
                                      pty - g_sv_down_oy);
                         mv_last_x = ptx;
                         mv_last_y = pty;
@@ -7623,7 +7657,7 @@ int main(void) {
         }
         if (release_edge) {
             if (g_sv_down_tid > 0) {
-                sys_evt_post(g_sv_down_tid, 2, rpx - g_sv_down_ox, rpy - g_sv_down_oy);
+                sv_post(g_sv_down_tid, 2, rpx - g_sv_down_ox, rpy - g_sv_down_oy);
                 g_sv_down_tid = 0;
             }
             only_cursor = 0;

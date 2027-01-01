@@ -1700,6 +1700,17 @@ void syscall_dispatch(struct regs *r) {
         r->rax = (uint64_t)(int64_t)evt_post(tid, kind, x, y);
         return;
     }
+    case 93: { /* surface_share(tid, uva)：把画布的物理页共享映射进我这儿
+                  （不再是拷一份），dsk 就能直接往画布上写事件 */
+        int me = (int)sched_current();
+        if (screen_owner() != me && !cap_admin_allowed(me)) {
+            r->rax = (uint64_t)(int64_t)-13;
+            return;
+        }
+        int n = surface_share((int)(int64_t)r->rdi, r->rsi);
+        r->rax = (uint64_t)(int64_t)n;
+        return;
+    }
     case 92: { /* evt_get(uva)：画布程序读自己收到的点击/松开/拖动。
                  照抄 35 号（时间）那条已经验证能写进用户内存的路子：
                  user_mem_out 直接拷，不自己逐字节拼物理地址。 */

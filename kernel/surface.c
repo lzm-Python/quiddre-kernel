@@ -66,6 +66,32 @@ int surface_create(int tid, int w, int h) {
     return 0;
 }
 
+
+/* 1.9.9：把某块画布的物理页「共享」映射进调用者的地址空间（不是拷一份）。
+ * 有了它，dsk 就能直接读画布、也能直接往画布上写东西 —— 事件写在画布的
+ * 最后一个像素里，.qe 自己读，完全绕开 syscall 回写那条不靠谱的通道。
+ * uva 必须页对齐；返回映射了多少页，<0 是错。 */
+int surface_share(int tid, uint64_t uva) {
+    if (tid < 0 || tid >= SCHED_TASKS || !g_surf[tid].used) {
+        return -1;
+    }
+    if (uva & 0xFFF) {
+        return -2;
+    }
+    if (uva >= 0x0000800000000000ull) {
+        return -3;
+    }
+    struct surface *s = &g_surf[tid];
+    uint64_t pml4 = sched_cr3((int)sched_current()); /* 调用者（dsk）的地址空间 */
+    if (!pml4) {
+        return -4;
+    }
+    for (int i = 0; i < s->pages; i++) {
+        vmm_map_user_at(pml4, uva + (uint64_t)i * 4096, s->phys[i]);
+    }
+    return s->pages;
+}
+
 uint32_t *surface_row(int tid, int y, int *w_out) {
     if (tid < 0 || tid >= SCHED_TASKS || !g_surf[tid].used) {
         return 0;
