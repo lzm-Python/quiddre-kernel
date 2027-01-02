@@ -7504,6 +7504,27 @@ int main(void) {
                     g_sv_force = 1;   /* 画布浮层进出必须整屏，pd 区可能被裁 */
                     only_cursor = 0;
                 }
+                /* b169：画布里的内容会自己变（窗口重画、按钮按下态），桌面这边
+                   没人动鼠标就一帧都不重绘，屏幕上永远是老像素。有画布时每两拍
+                   （约 300ms）把卡片那块列进脏区，逼一次局部重绘。 */
+                if (g_cd_n > 0) {
+                    static int tick;
+                    if (++tick >= 2) {
+                        tick = 0;
+                        int ux0 = W, uy0 = H, ux1 = 0, uy1 = 0;
+                        for (int i = 0; i < g_cd_n; i++) {
+                            int a = g_cd_x[i] - 12, b = g_cd_y[i] - 44;
+                            int c = g_cd_x[i] + g_cd_w[i] + 12, d = g_cd_y[i] + g_cd_h[i] + 12;
+                            if (a < ux0) ux0 = a;
+                            if (b < uy0) uy0 = b;
+                            if (c > ux1) ux1 = c;
+                            if (d > uy1) uy1 = d;
+                        }
+                        pd_rect(ux0, uy0, ux1, uy1);
+                        changed = 1;
+                        only_cursor = 0;
+                    }
+                }
             }
         }
 

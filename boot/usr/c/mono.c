@@ -25,7 +25,9 @@ extern const unsigned char g_pe_sample[];
 extern const int g_pe_sample_len;
 /* 真 PE：tools/winpe/hello.c 用 clang+lld-link 编出来的，4 段、带 .reloc */
 extern const unsigned char g_win_pe[];
+extern const unsigned char g_win2_pe[];
 extern const int g_win_pe_len;
+extern const int g_win2_pe_len;   /* b169：window.exe */
 
 static unsigned rd16(const unsigned char *p) { return (unsigned)p[0] | ((unsigned)p[1] << 8); }
 static unsigned rd32(const unsigned char *p) {
@@ -509,7 +511,9 @@ static int mono_fix_imports(const unsigned char *f, int len, unsigned long long 
             p("[mono] ILT 越界\n");
             return 15;
         }
-        int is_k32 = name_eq(dllname, "kernel32.dll");
+        /* b169：user32.dll / gdi32.dll 的导入也走同一张桩表（名字不重） */
+        int is_k32 = name_eq(dllname, "kernel32.dll") || name_eq(dllname, "user32.dll") ||
+                     name_eq(dllname, "gdi32.dll");
         int mi = -1;
         if (!is_k32) {
             mi = mono_load_dll(dllname);
@@ -979,8 +983,8 @@ long qk_k32_close_handle(long h) {
  * 所以停几秒就回 IDOK。消息循环留给下一步。
  */
 #define MONO_SURF_VA 0x7000000u
-#define MONO_SURF_W 420
-#define MONO_SURF_H 220
+/* b169：画布尺寸不再固定——窗口程序要自己定窗口多大 */
+static int g_sw = 420, g_sh = 220;
 
 static unsigned *g_surf;
 static int g_surf_ok;
@@ -997,18 +1001,20 @@ static int mono_surface(int w, int h) {
     }
     g_surf = (unsigned *)MONO_SURF_VA;
     g_surf_ok = 1;
+    g_sw = w;
+    g_sh = h;
     return 0;
 }
 
 static unsigned *surf_row(int y) {
-    return g_surf + (unsigned long)(unsigned)MONO_SURF_W * (unsigned)y;
+    return g_surf + (unsigned long)(unsigned)g_sw * (unsigned)y;
 }
 
 static void sfill(int x, int y, int w, int h, unsigned c) {
     if (x < 0) { w += x; x = 0; }
     if (y < 0) { h += y; y = 0; }
-    if (x + w > MONO_SURF_W) { w = MONO_SURF_W - x; }
-    if (y + h > MONO_SURF_H) { h = MONO_SURF_H - y; }
+    if (x + w > g_sw) { w = g_sw - x; }
+    if (y + h > g_sh) { h = g_sh - y; }
     if (w <= 0 || h <= 0) {
         return;
     }
@@ -1029,14 +1035,14 @@ static void sborder(int x, int y, int w, int h, unsigned c) {
 
 /* 只画 ASCII：字模是 dsk 用的同一套 8x16，中文等以后接 cjk16 */
 static void stext(int x, int y, const char *s, unsigned fg) {
-    for (int k = 0; s[k] && x + FONT_W <= MONO_SURF_W; k++, x += FONT_W) {
+    for (int k = 0; s[k] && x + FONT_W <= g_sw; k++, x += FONT_W) {
         unsigned cp = (unsigned char)s[k];
         if (cp < FONT_FIRST || cp > FONT_LAST) {
             cp = '?';
         }
         const unsigned char *g = font8x16[cp - FONT_FIRST];
         for (int j = 0; j < FONT_H; j++) {
-            if (y + j < 0 || y + j >= MONO_SURF_H) {
+            if (y + j < 0 || y + j >= g_sh) {
                 continue;
             }
             unsigned *row = surf_row(y + j);
@@ -1044,7 +1050,7 @@ static void stext(int x, int y, const char *s, unsigned fg) {
             for (int i = 0; i < FONT_W; i++) {
                 if (bits & (0x80 >> i)) {
                     int xx = x + i;
-                    if (xx >= 0 && xx < MONO_SURF_W) {
+                    if (xx >= 0 && xx < g_sw) {
                         row[xx] = fg;
                     }
                 }
@@ -1065,22 +1071,22 @@ static int stext_len(const char *s) {
 static void mono_draw_msgbox(const char *text, const char *caption) {
     const unsigned bg = 0xF5F6F8, bar = 0x2F6FE0, ink = 0x1F2430, line = 0xD8DCE6;
     const unsigned btn = 0xDCE6F8;
-    sfill(0, 0, MONO_SURF_W, MONO_SURF_H, bg);
-    sfill(0, 0, MONO_SURF_W, 30, bar);
+    sfill(0, 0, g_sw, g_sh, bg);
+    sfill(0, 0, g_sw, 30, bar);
     stext(12, 7, caption ? caption : "MONO", 0xFFFFFF);
     /* 右上角一个"关闭点"，纯装饰 */
-    sfill(MONO_SURF_W - 22, 11, 8, 8, 0xFFFFFF);
-    sfill(0, 30, MONO_SURF_W, 1, line);
-    sborder(0, 0, MONO_SURF_W, MONO_SURF_H, line);
+    sfill(g_sw - 22, 11, 8, 8, 0xFFFFFF);
+    sfill(0, 30, g_sw, 1, line);
+    sborder(0, 0, g_sw, g_sh, line);
 
-    int per = (MONO_SURF_W - 32) / FONT_W;      /* 一行能放几个字符 */
+    int per = (g_sw - 32) / FONT_W;      /* 一行能放几个字符 */
     if (per < 8) {
         per = 8;
     }
     int x = 16, y = 46;
     int n = stext_len(text);
     char buf[128];
-    for (int i = 0; i < n && y + FONT_H < MONO_SURF_H - 60;) {
+    for (int i = 0; i < n && y + FONT_H < g_sh - 60;) {
         int m = 0;
         int last_space = -1;
         while (i < n && m < per && m < (int)sizeof(buf) - 1) {
@@ -1105,7 +1111,7 @@ static void mono_draw_msgbox(const char *text, const char *caption) {
     }
 
     int bw = 90, bh = 30;
-    int bx = MONO_SURF_W - bw - 18, by = MONO_SURF_H - bh - 16;
+    int bx = g_sw - bw - 18, by = g_sh - bh - 16;
     g_btn_x = bx;
     g_btn_y = by;
     g_btn_w = bw;
@@ -1113,11 +1119,11 @@ static void mono_draw_msgbox(const char *text, const char *caption) {
     sfill(bx, by, bw, bh, btn);
     sborder(bx, by, bw, bh, bar);
     stext(bx + (bw - 2 * FONT_W) / 2, by + 7, "OK", bar);
-    sfill(MONO_SURF_W - 1, 0, 1, MONO_SURF_H, line);
+    sfill(g_sw - 1, 0, 1, g_sh, line);
 }
 
 static int mono_msgbox(const char *text, const char *caption) {
-    if (mono_surface(MONO_SURF_W, MONO_SURF_H) != 0) {
+    if (mono_surface(g_sw, g_sh) != 0) {
         return 0;
     }
     mono_draw_msgbox(text, caption);
@@ -1169,6 +1175,404 @@ long qk_k32_message_box(long hwnd, long text, long caption, long type) {
                              (const char *)(unsigned long)caption);
 }
 
+
+/* ---------------- user32 第二步：真窗口 + 消息循环（b169） ----------------
+ * b166 的 MessageBoxA 是个同步模态框：画完就卡在那儿等一个点击。真程序要的是
+ * 「自己开窗、自己画、自己处理消息」。这一版把这条链补上：
+ *   RegisterClassA -> CreateWindowExA -> ShowWindow -> GetMessageA 循环
+ *   -> DispatchMessageA -> 回调 PE 的 WndProc(WM_PAINT / WM_LBUTTONDOWN / WM_CLOSE)
+ *
+ * 约定（写清楚，别指望和真 Windows 一样）：
+ *   - 一个进程一扇窗。内核的 sys_surface 是按任务给一块、固定映射在 0x7000000，
+ *     多窗口要等内核改成按窗口分配，这一版不做。
+ *   - 画布最上面 26 行是 MONO 画的标题条，客户区从第 26 行开始；
+ *     投给程序的 lParam 已经是客户区坐标。
+ *   - WndProc 是 PE 里的 MS x64 函数，回调要经 mono_call_win64 换 ABI。
+ */
+#define WIN_CAP   26
+#define WIN_TITLE 40
+
+static int g_win_on;                 /* 本进程有没有自己的窗口 */
+static int g_win_hwnd;
+static int g_win_w = 420, g_win_h = 260;
+static char g_win_title[WIN_TITLE];
+static void *g_win_proc;             /* PE 的 WndProc，RegisterClassA 给 */
+static int g_win_dirty, g_win_quit, g_win_quit_code, g_win_paints, g_win_clicks;
+static unsigned g_txt_color = 0x1F2430;   /* 当前的文字色，SetTextColor 改 */
+static unsigned g_bk_color = 0xFFFFFF;    /* 文字背景色（SetBkColor 改），默认白 */
+static int g_bk_mode = 2;                 /* 2=OPAQUE（Win32 默认），1=TRANSPARENT */
+
+long mono_call_win64(void *fn, long a, long b, long c, long d);   /* asm 蹦床 */
+
+static void win_chrome(void) {
+    const unsigned bar = 0x2F6FE0, line = 0xD8DCE6;
+    sfill(0, 0, g_win_w, g_win_h, 0xF5F6F8);
+    sfill(0, 0, g_win_w, WIN_CAP, bar);
+    stext(10, 5, g_win_title[0] ? g_win_title : "MONO window", 0xFFFFFF);
+    sfill(g_win_w - 22, 8, 12, 12, 0xFFFFFF);      /* 关闭盒：白底 */
+    sfill(g_win_w - 19, 11, 6, 6, bar);
+    sborder(0, 0, g_win_w, g_win_h, line);
+    sfill(0, WIN_CAP, g_win_w, 1, line);
+    /* 客户区先刷白，真正的像素由程序的 WM_PAINT 往上画 */
+    sfill(1, WIN_CAP + 1, g_win_w - 2, g_win_h - WIN_CAP - 2, 0xFFFFFF);
+}
+
+static void win_paint(void) {
+    win_chrome();
+    g_win_paints++;
+    if (g_win_proc) {
+        mono_call_win64(g_win_proc, (long)g_win_hwnd, 0x000F /*WM_PAINT*/, 0, 0);
+    }
+}
+
+static void msg_put(long mp, long hwnd, unsigned msg, long wp, long lp) {
+    if (!mp) {
+        return;
+    }
+    unsigned *w = (unsigned *)(unsigned long)mp;
+    *(unsigned long long *)(w + 0) = (unsigned long long)hwnd;
+    *(unsigned *)(w + 2) = msg;
+    *(unsigned long long *)(w + 4) = (unsigned long long)wp;
+    *(unsigned long long *)(w + 6) = (unsigned long long)lp;
+    *(unsigned *)(w + 8) = 0;
+}
+
+/* 取一条消息：先看窗口事件，再看待重画，最后看退出标志。有就给 1，退出给 0。 */
+static int win_next(long mp) {
+    for (;;) {
+        if (g_win_quit) {
+            msg_put(mp, 0, 0x0012 /*WM_QUIT*/, (long)g_win_quit_code, 0);
+            return 0;
+        }
+        int ev[12];
+        long n = sys_surface_events(ev, 4);
+        for (int i = 0; i < n; i++) {
+            int ex = ev[i * 3 + 0], ey = ev[i * 3 + 1], ek = ev[i * 3 + 2];
+            p("[mono] 窗口事件 kind=");
+            pdec(ek);
+            p(" 画布坐标 ");
+            pdec(ex);
+            p(",");
+            pdec(ey);
+            p("\n");
+            if (ek != 1) {
+                continue;
+            }
+            if (ey < WIN_CAP) {                     /* 标题条：只认关闭盒 */
+                if (ex >= g_win_w - 22 && ex < g_win_w - 4) {
+                    p("[mono] 点到关闭盒，投 WM_CLOSE\n");
+                    msg_put(mp, (long)g_win_hwnd, 0x0010 /*WM_CLOSE*/, 0, 0);
+                    return 1;
+                }
+                continue;
+            }
+            g_win_clicks++;
+            p("[mono] 客户区点击 ");
+            pdec(ex);
+            p(",");
+            pdec(ey - WIN_CAP);
+            p("\n");
+            msg_put(mp, (long)g_win_hwnd, 0x0201 /*WM_LBUTTONDOWN*/, 1,
+                    (long)(((unsigned)(ey - WIN_CAP) << 16) | (unsigned)ex));
+            return 1;
+        }
+        if (g_win_dirty) {
+            g_win_dirty = 0;
+            msg_put(mp, (long)g_win_hwnd, 0x000F /*WM_PAINT*/, 0, 0);
+            return 1;
+        }
+        sys_sleep(5);
+    }
+}
+
+/* ---- 导出去给 PE 的 user32 / gdi32 函数（名字都在 k32_lookup 表里） ---- */
+
+long qk_user_register_class(long wc) {
+    /* WNDCLASSA 在 x64 上的布局：UINT style; 填充 4 字节; WNDPROC lpfnWndProc（偏移 8） */
+    if (wc) {
+        g_win_proc = *(void **)(unsigned long)(wc + 8);
+    }
+    p("[mono] RegisterClassA -> WndProc ");
+    phex((unsigned long long)(unsigned long)g_win_proc);
+    p("\n");
+    return 1;
+}
+
+long qk_user_create_window(long ex, long cls, long title, long style, long w, long h) {
+    (void)ex; (void)cls; (void)style;
+    if (g_win_on) {
+        return g_win_hwnd;
+    }
+    if (w < 120 || h < 80 || w > 1024 || h > 1024) {
+        w = 420;
+        h = 260;
+    }
+    if (mono_surface((int)w, (int)h) != 0) {
+        return 0;
+    }
+    g_win_w = (int)w;
+    g_win_h = (int)h;
+    g_win_title[0] = 0;
+    if (title) {
+        const char *t = (const char *)(unsigned long)title;
+        for (int i = 0; t[i] && i < WIN_TITLE - 1; i++) {
+            g_win_title[i] = t[i];
+            g_win_title[i + 1] = 0;
+        }
+    }
+    g_win_on = 1;
+    g_win_hwnd = 1;
+    p("[mono] CreateWindowExA -> ");
+    pdec(g_win_w);
+    p("x");
+    pdec(g_win_h);
+    p("，标题 ");
+    p(g_win_title);
+    p("\n");
+    if (g_win_proc) {
+        mono_call_win64(g_win_proc, (long)g_win_hwnd, 0x0001 /*WM_CREATE*/, 0, 0);
+    }
+    return g_win_hwnd;
+}
+
+long qk_user_show_window(long hwnd, long cmd) {
+    (void)cmd;
+    if (hwnd != g_win_hwnd) {
+        return 0;
+    }
+    win_paint();
+    return 1;
+}
+
+long qk_user_update_window(long hwnd) {
+    if (hwnd != g_win_hwnd) {
+        return 0;
+    }
+    win_paint();
+    return 1;
+}
+
+long qk_user_get_message(long mp, long hwnd, long min, long max) {
+    (void)hwnd; (void)min; (void)max;
+    return win_next(mp);
+}
+
+long qk_user_peek_message(long mp, long hwnd, long min, long max, long remove) {
+    (void)hwnd; (void)min; (void)max; (void)remove;
+    int saved = g_win_quit;
+    if (g_win_quit) {
+        msg_put(mp, 0, 0x0012, (long)g_win_quit_code, 0);
+        return 0;
+    }
+    /* 非阻塞版：探一下事件与脏标志，有就填一条走人 */
+    int ev[12];
+    long n = sys_surface_events(ev, 4);
+    if (n > 0) {
+        int ex = ev[0], ey = ev[1], ek = ev[2];
+        if (ek == 1 && ey >= WIN_CAP) {
+            msg_put(mp, (long)g_win_hwnd, 0x0201, 1,
+                    (long)(((unsigned)(ey - WIN_CAP) << 16) | (unsigned)ex));
+            return 1;
+        }
+    }
+    if (g_win_dirty) {
+        g_win_dirty = 0;
+        msg_put(mp, (long)g_win_hwnd, 0x000F, 0, 0);
+        return 1;
+    }
+    (void)saved;
+    return 0;
+}
+
+long qk_user_translate_message(long mp) {
+    (void)mp;
+    return 0;
+}
+
+long qk_user_dispatch_message(long mp) {
+    if (!mp) {
+        return 0;
+    }
+    unsigned *w = (unsigned *)(unsigned long)mp;
+    long hwnd = (long)*(unsigned long long *)(w + 0);
+    unsigned msg = *(unsigned *)(w + 2);
+    long wp = (long)*(unsigned long long *)(w + 4);
+    long lp = (long)*(unsigned long long *)(w + 6);
+    if (!g_win_proc) {
+        return 0;
+    }
+    if (msg == 0x000F) {
+        p("[mono] Dispatch WM_PAINT \n");
+    }
+    if (msg == 0x0201 || msg == 0x0010) {
+        p("[mono] Dispatch ");
+        p(msg == 0x0201 ? "WM_LBUTTONDOWN" : "WM_CLOSE");
+        p(" 给 WndProc，lParam=");
+        pdec(lp);
+        p("\n");
+    }
+    long rr = mono_call_win64(g_win_proc, hwnd, (long)msg, wp, lp);
+    if (msg == 0x0201 || msg == 0x0010) {
+        p("[mono] WndProc 返回 ");
+        pdec(rr);
+        p("\n");
+    }
+    return rr;
+}
+
+long qk_user_def_window_proc(long hwnd, long msg, long wp, long lp) {
+    (void)hwnd; (void)wp; (void)lp;
+    if (msg == 0x0010 /*WM_CLOSE*/) {
+        g_win_quit = 1;
+        g_win_quit_code = 0;
+    }
+    return 0;
+}
+
+long qk_user_post_quit(long code) {
+    g_win_quit = 1;
+    g_win_quit_code = (int)code;
+    return 0;
+}
+
+long qk_user_destroy_window(long hwnd) {
+    (void)hwnd;
+    g_win_quit = 1;
+    return 1;
+}
+
+long qk_user_invalidate_rect(long hwnd, long rect, long erase) {
+    (void)hwnd; (void)rect; (void)erase;
+    g_win_dirty = 1;
+    return 1;
+}
+
+long qk_user_get_client_rect(long hwnd, long rect) {
+    (void)hwnd;
+    if (!rect) {
+        return 0;
+    }
+    int *r = (int *)(unsigned long)rect;
+    r[0] = 0;
+    r[1] = 0;
+    r[2] = g_win_w;
+    r[3] = g_win_h - WIN_CAP;
+    return 1;
+}
+
+/* GDI：够画字和色块就行。DC 用手柄 1 表示"当前窗口的客户区"。 */
+long qk_gdi_get_dc(long hwnd) {
+    (void)hwnd;
+    return 1;
+}
+
+long qk_gdi_release_dc(long hwnd, long dc) {
+    (void)hwnd; (void)dc;
+    return 1;
+}
+
+long qk_gdi_begin_paint(long hwnd, long ps) {
+    (void)hwnd; (void)ps;
+    return 1;
+}
+
+long qk_gdi_end_paint(long hwnd, long ps) {
+    (void)hwnd; (void)ps;
+    return 1;
+}
+
+long qk_gdi_set_text_color(long dc, long color) {
+    (void)dc;
+    long old = (long)g_txt_color;
+    g_txt_color = (unsigned)color & 0xFFFFFFu;
+    return old;
+}
+
+long qk_gdi_set_bk_mode(long dc, long mode) {
+    (void)dc;
+    long old = g_bk_mode;
+    g_bk_mode = (int)mode;
+    return old;
+}
+
+long qk_gdi_set_bk_color(long dc, long color) {
+    (void)dc;
+    long old = (long)g_bk_color;
+    g_bk_color = (unsigned)color & 0xFFFFFFu;
+    return old;
+}
+
+long qk_gdi_text_out(long dc, long x, long y, long str, long n) {
+    (void)dc;
+    const char *t = (const char *)(unsigned long)str;
+    int cnt = (int)n;
+    int yy = (int)y + WIN_CAP;
+    /* Win32 的 BkMode 默认是 OPAQUE：每个字格先刷成背景色再点字。
+       少了这一步，同一位置重画「clicks: 0 -> clicks: 1」会把旧字形留在
+       底下一层，屏幕上看着像没刷新（b169 就踩了这个）。 */
+    int opaque = (g_bk_mode != 1);
+    for (int k = 0; k < cnt && t[k]; k++) {
+        int xx = (int)x + k * FONT_W;
+        unsigned cp = (unsigned char)t[k];
+        if (opaque) {
+            for (int j = 0; j < FONT_H; j++) {
+                int sy = yy + j;
+                if (sy < WIN_CAP || sy >= g_sh) {
+                    continue;
+                }
+                unsigned *row = surf_row(sy);
+                for (int i = 0; i < FONT_W; i++) {
+                    int sx = xx + i;
+                    if (sx >= 0 && sx < g_sw) {
+                        row[sx] = g_bk_color;
+                    }
+                }
+            }
+        }
+        if (cp < FONT_FIRST || cp > FONT_LAST) {
+            cp = '?';
+        }
+        const unsigned char *g = font8x16[cp - FONT_FIRST];
+        for (int j = 0; j < FONT_H; j++) {
+            int sy = yy + j;
+            if (sy < WIN_CAP || sy >= g_sh) {
+                continue;
+            }
+            unsigned *row = surf_row(sy);
+            unsigned char bits = g[j];
+            for (int i = 0; i < FONT_W; i++) {
+                if (bits & (0x80 >> i)) {
+                    int sx = xx + i;
+                    if (sx >= 0 && sx < g_sw) {
+                        row[sx] = g_txt_color;
+                    }
+                }
+            }
+        }
+    }
+    return 1;
+}
+
+long qk_gdi_create_solid_brush(long color) {
+    return (long)((unsigned)color & 0xFFFFFFu) | 0x01000000L;
+}
+
+long qk_gdi_delete_object(long obj) {
+    (void)obj;
+    return 1;
+}
+
+long qk_gdi_fill_rect(long dc, long rect, long brush) {
+    (void)dc;
+    if (!rect) {
+        return 0;
+    }
+    const int *r = (const int *)(unsigned long)rect;
+    unsigned c = (unsigned)brush & 0xFFFFFFu;
+    sfill(r[0], r[1] + WIN_CAP, r[2] - r[0], r[3] - r[1], c);
+    return 1;
+}
+
 void k32_GetStdHandle(void);
 void k32_WriteFile(void);
 void k32_ExitProcess(void);
@@ -1190,6 +1594,30 @@ void k32_LoadLibraryA(void);
 void k32_GetProcAddress(void);
 void k32_FreeLibrary(void);
 void k32_MessageBoxA(void);
+/* b169：user32 / gdi32 的桩 */
+void k32_RegisterClassA(void);
+void k32_CreateWindowExA(void);
+void k32_ShowWindow(void);
+void k32_UpdateWindow(void);
+void k32_GetMessageA(void);
+void k32_PeekMessageA(void);
+void k32_TranslateMessage(void);
+void k32_DispatchMessageA(void);
+void k32_DefWindowProcA(void);
+void k32_PostQuitMessage(void);
+void k32_DestroyWindow(void);
+void k32_InvalidateRect(void);
+void k32_GetClientRect(void);
+void k32_GetDC(void);
+void k32_ReleaseDC(void);
+void k32_BeginPaint(void);
+void k32_EndPaint(void);
+void k32_TextOutA(void);
+void k32_SetTextColor(void);
+void k32_SetBkMode(void);
+void k32_CreateSolidBrush(void);
+void k32_DeleteObject(void);
+void k32_FillRect(void);
 
 __asm__(
 ".text\n"
@@ -1395,6 +1823,250 @@ __asm__(
 "call qk_k32_free_library\n\t"
 "K32_LEAVE\n"
 
+".globl mono_call_win64\n"
+".type mono_call_win64,@function\n"
+/* SysV 进、MS x64 出：mono_call_win64(fn, a, b, c, d) ->
+      fn 在 rdi，参数在 rsi/rdx/rcx/r8；PE 侧要 rcx/rdx/r8/r9。
+   中间借 r10/r11/rbx/rbp 倒手，再留 32 字节影子空间并保证 16 对齐。 */
+"mono_call_win64:\n\t"
+"pushq %rbx\n\t"
+"pushq %rbp\n\t"
+"movq %rsi, %r10\n\t"
+"movq %rdx, %r11\n\t"
+"movq %rcx, %rbx\n\t"
+"movq %r8, %rbp\n\t"
+"movq %rdi, %rax\n\t"
+"movq %r10, %rcx\n\t"
+"movq %r11, %rdx\n\t"
+"movq %rbx, %r8\n\t"
+"movq %rbp, %r9\n\t"
+"subq $40, %rsp\n\t"
+"call *%rax\n\t"
+"addq $40, %rsp\n\t"
+"popq %rbp\n\t"
+"popq %rbx\n\t"
+"ret\n"
+
+".globl k32_RegisterClassA\n"
+".type k32_RegisterClassA,@function\n"
+"k32_RegisterClassA:\n\t"
+"K32_ENTER\n\t"
+"movq %rcx, %rdi\n\t"
+"call qk_user_register_class\n\t"
+"K32_LEAVE\n"
+
+".globl k32_CreateWindowExA\n"
+".type k32_CreateWindowExA,@function\n"
+/* Win64 前四个在 rcx/rdx/r8/r9，第 5 个起在栈上——但调用方先留 32 字节影子空间，
+   所以第 5 个参数在「返回地址 + 32」处。反汇编窗口程序看到的是
+   movl $460, 0x30(%rsp) / movl $300, 0x38(%rsp)，即进桩后 x=40、y=48、w=56、h=64；
+   K32_ENTER 再压 24 字节，于是 w 在 80(%rsp)、h 在 88(%rsp)。
+   （前两版分别按 32/40 和 48/56 取，都是错的，窗口一直是默认的 420x260。） */
+"k32_CreateWindowExA:\n\t"
+"K32_ENTER\n\t"
+"movq %rcx, %rdi\n\t"
+"movq %rdx, %rsi\n\t"
+"movq %r8, %rdx\n\t"
+"movq %r9, %rcx\n\t"
+"movq 80(%rsp), %r8\n\t"
+"movq 88(%rsp), %r9\n\t"
+"call qk_user_create_window\n\t"
+"K32_LEAVE\n"
+
+".globl k32_ShowWindow\n"
+".type k32_ShowWindow,@function\n"
+"k32_ShowWindow:\n\t"
+"K32_ENTER\n\t"
+"movq %rcx, %rdi\n\t"
+"movq %rdx, %rsi\n\t"
+"call qk_user_show_window\n\t"
+"K32_LEAVE\n"
+
+".globl k32_UpdateWindow\n"
+".type k32_UpdateWindow,@function\n"
+"k32_UpdateWindow:\n\t"
+"K32_ENTER\n\t"
+"movq %rcx, %rdi\n\t"
+"call qk_user_update_window\n\t"
+"K32_LEAVE\n"
+
+".globl k32_GetMessageA\n"
+".type k32_GetMessageA,@function\n"
+"k32_GetMessageA:\n\t"
+"K32_ENTER\n\t"
+"movq %rcx, %rdi\n\t"
+"movq %rdx, %rsi\n\t"
+"movq %r8, %rdx\n\t"
+"movq %r9, %rcx\n\t"
+"call qk_user_get_message\n\t"
+"K32_LEAVE\n"
+
+".globl k32_PeekMessageA\n"
+".type k32_PeekMessageA,@function\n"
+"k32_PeekMessageA:\n\t"
+"K32_ENTER\n\t"
+"movq %rcx, %rdi\n\t"
+"movq %rdx, %rsi\n\t"
+"movq %r8, %rdx\n\t"
+"movq %r9, %rcx\n\t"
+"movq 64(%rsp), %r8\n\t"
+"call qk_user_peek_message\n\t"
+"K32_LEAVE\n"
+
+".globl k32_TranslateMessage\n"
+".type k32_TranslateMessage,@function\n"
+"k32_TranslateMessage:\n\t"
+"K32_ENTER\n\t"
+"movq %rcx, %rdi\n\t"
+"call qk_user_translate_message\n\t"
+"K32_LEAVE\n"
+
+".globl k32_DispatchMessageA\n"
+".type k32_DispatchMessageA,@function\n"
+"k32_DispatchMessageA:\n\t"
+"K32_ENTER\n\t"
+"movq %rcx, %rdi\n\t"
+"call qk_user_dispatch_message\n\t"
+"K32_LEAVE\n"
+
+".globl k32_DefWindowProcA\n"
+".type k32_DefWindowProcA,@function\n"
+"k32_DefWindowProcA:\n\t"
+"K32_ENTER\n\t"
+"movq %rcx, %rdi\n\t"
+"movq %rdx, %rsi\n\t"
+"movq %r8, %rdx\n\t"
+"movq %r9, %rcx\n\t"
+"call qk_user_def_window_proc\n\t"
+"K32_LEAVE\n"
+
+".globl k32_PostQuitMessage\n"
+".type k32_PostQuitMessage,@function\n"
+"k32_PostQuitMessage:\n\t"
+"K32_ENTER\n\t"
+"movq %rcx, %rdi\n\t"
+"call qk_user_post_quit\n\t"
+"K32_LEAVE\n"
+
+".globl k32_DestroyWindow\n"
+".type k32_DestroyWindow,@function\n"
+"k32_DestroyWindow:\n\t"
+"K32_ENTER\n\t"
+"movq %rcx, %rdi\n\t"
+"call qk_user_destroy_window\n\t"
+"K32_LEAVE\n"
+
+".globl k32_InvalidateRect\n"
+".type k32_InvalidateRect,@function\n"
+"k32_InvalidateRect:\n\t"
+"K32_ENTER\n\t"
+"movq %rcx, %rdi\n\t"
+"movq %rdx, %rsi\n\t"
+"movq %r8, %rdx\n\t"
+"call qk_user_invalidate_rect\n\t"
+"K32_LEAVE\n"
+
+".globl k32_GetClientRect\n"
+".type k32_GetClientRect,@function\n"
+"k32_GetClientRect:\n\t"
+"K32_ENTER\n\t"
+"movq %rcx, %rdi\n\t"
+"movq %rdx, %rsi\n\t"
+"call qk_user_get_client_rect\n\t"
+"K32_LEAVE\n"
+
+".globl k32_GetDC\n"
+".type k32_GetDC,@function\n"
+"k32_GetDC:\n\t"
+"K32_ENTER\n\t"
+"movq %rcx, %rdi\n\t"
+"call qk_gdi_get_dc\n\t"
+"K32_LEAVE\n"
+
+".globl k32_ReleaseDC\n"
+".type k32_ReleaseDC,@function\n"
+"k32_ReleaseDC:\n\t"
+"K32_ENTER\n\t"
+"movq %rcx, %rdi\n\t"
+"movq %rdx, %rsi\n\t"
+"call qk_gdi_release_dc\n\t"
+"K32_LEAVE\n"
+
+".globl k32_BeginPaint\n"
+".type k32_BeginPaint,@function\n"
+"k32_BeginPaint:\n\t"
+"K32_ENTER\n\t"
+"movq %rcx, %rdi\n\t"
+"movq %rdx, %rsi\n\t"
+"call qk_gdi_begin_paint\n\t"
+"K32_LEAVE\n"
+
+".globl k32_EndPaint\n"
+".type k32_EndPaint,@function\n"
+"k32_EndPaint:\n\t"
+"K32_ENTER\n\t"
+"movq %rcx, %rdi\n\t"
+"movq %rdx, %rsi\n\t"
+"call qk_gdi_end_paint\n\t"
+"K32_LEAVE\n"
+
+".globl k32_SetTextColor\n"
+".type k32_SetTextColor,@function\n"
+"k32_SetTextColor:\n\t"
+"K32_ENTER\n\t"
+"movq %rcx, %rdi\n\t"
+"movq %rdx, %rsi\n\t"
+"call qk_gdi_set_text_color\n\t"
+"K32_LEAVE\n"
+
+".globl k32_SetBkMode\n"
+".type k32_SetBkMode,@function\n"
+"k32_SetBkMode:\n\t"
+"K32_ENTER\n\t"
+"movq %rcx, %rdi\n\t"
+"movq %rdx, %rsi\n\t"
+"call qk_gdi_set_bk_mode\n\t"
+"K32_LEAVE\n"
+
+".globl k32_TextOutA\n"
+".type k32_TextOutA,@function\n"
+"k32_TextOutA:\n\t"
+/* 五参：hdc,x,y,str 在寄存器，len 在栈上（影子空间之后，压 24 后是 64(%rsp)） */
+"K32_ENTER\n\t"
+"movq %rcx, %rdi\n\t"
+"movq %rdx, %rsi\n\t"
+"movq %r8, %rdx\n\t"
+"movq %r9, %rcx\n\t"
+"movq 64(%rsp), %r8\n\t"
+"call qk_gdi_text_out\n\t"
+"K32_LEAVE\n"
+
+".globl k32_CreateSolidBrush\n"
+".type k32_CreateSolidBrush,@function\n"
+"k32_CreateSolidBrush:\n\t"
+"K32_ENTER\n\t"
+"movq %rcx, %rdi\n\t"
+"call qk_gdi_create_solid_brush\n\t"
+"K32_LEAVE\n"
+
+".globl k32_DeleteObject\n"
+".type k32_DeleteObject,@function\n"
+"k32_DeleteObject:\n\t"
+"K32_ENTER\n\t"
+"movq %rcx, %rdi\n\t"
+"call qk_gdi_delete_object\n\t"
+"K32_LEAVE\n"
+
+".globl k32_FillRect\n"
+".type k32_FillRect,@function\n"
+"k32_FillRect:\n\t"
+"K32_ENTER\n\t"
+"movq %rcx, %rdi\n\t"
+"movq %rdx, %rsi\n\t"
+"movq %r8, %rdx\n\t"
+"call qk_gdi_fill_rect\n\t"
+"K32_LEAVE\n"
+
 ".globl k32_GetFileSize\n"
 ".type k32_GetFileSize,@function\n"
 "k32_GetFileSize:\n\t"
@@ -1432,6 +2104,30 @@ static const struct k32_ent g_k32[] = {
     { "GetProcAddress", k32_GetProcAddress },
     { "FreeLibrary", k32_FreeLibrary },
     { "MessageBoxA", k32_MessageBoxA },
+    /* b169：给 window.exe 用的 user32 / gdi32 极小集 */
+    { "RegisterClassA", k32_RegisterClassA },
+    { "CreateWindowExA", k32_CreateWindowExA },
+    { "ShowWindow", k32_ShowWindow },
+    { "UpdateWindow", k32_UpdateWindow },
+    { "GetMessageA", k32_GetMessageA },
+    { "PeekMessageA", k32_PeekMessageA },
+    { "TranslateMessage", k32_TranslateMessage },
+    { "DispatchMessageA", k32_DispatchMessageA },
+    { "DefWindowProcA", k32_DefWindowProcA },
+    { "PostQuitMessage", k32_PostQuitMessage },
+    { "DestroyWindow", k32_DestroyWindow },
+    { "InvalidateRect", k32_InvalidateRect },
+    { "GetClientRect", k32_GetClientRect },
+    { "GetDC", k32_GetDC },
+    { "ReleaseDC", k32_ReleaseDC },
+    { "BeginPaint", k32_BeginPaint },
+    { "EndPaint", k32_EndPaint },
+    { "TextOutA", k32_TextOutA },
+    { "SetTextColor", k32_SetTextColor },
+    { "SetBkMode", k32_SetBkMode },
+    { "CreateSolidBrush", k32_CreateSolidBrush },
+    { "DeleteObject", k32_DeleteObject },
+    { "FillRect", k32_FillRect },
 };
 
 static void *k32_lookup(const char *nm) {
@@ -1684,6 +2380,26 @@ int main(int argc, char **argv) {
         p("[mono] 命令行 ");
         p(g_cmdline);
         p("\n");
+    }
+
+    /* b169：run mono.qe win —— 跑真窗口样本（自己开窗 + 消息循环）。
+       注意：桌面终端的 run 把参数交给内核的 args 通道（27 号），不是 argv，
+       所以这里读 sys_args 而不是 argv[1]。 */
+    char setargs[64];
+    setargs[0] = 0;
+    sys_args(setargs, (int)sizeof(setargs));
+    if (setargs[0]) {
+        p("[mono] 参数「"); p(setargs); p("」\n");
+    }
+    if (setargs[0] == 'w' && setargs[1] == 'i' && setargs[2] == 'n') {
+        p("[mono] === 窗口模式：装载 window.exe ===\n");
+        int rw = load_image(g_win2_pe, g_win2_pe_len, 1);
+        if (rw) {
+            p("[mono] window.exe 失败，码 "); pdec((long)rw); p("\n");
+            return rw;
+        }
+        p("[mono] window.exe 跑完，消息循环退出\n");
+        return 0;
     }
 
     p("[mono] === 第一轮：不占位，首选基址应当拿得到 ===\n");
