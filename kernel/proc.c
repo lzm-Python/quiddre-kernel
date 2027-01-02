@@ -141,6 +141,10 @@ void proc_exit(int code) {
     kprintf("[user] %s exit(%d)\n", sched_name(sched_current()), code);
     devow_release_task(sched_current()); /* 驱动进程走了，设备回到自由池 */
     kfile_close_all(sched_current()); /* 句柄、管道引用都在这里还掉 */
+    /* b168：画布跟着任务一起还。原来只在 vmm_destroy_space 里回收页，
+       g_surf[tid].used 一直挂着，tid 被下一个任务复用时 surface_create
+       直接回 -4（"一个任务一块"），第二个 MONO 就弹不出窗。 */
+    surface_drop(sched_current());
     mm_drop(sched_current());
     sched_exit_code_set(code);
     if (sched_on()) {
@@ -1619,11 +1623,12 @@ void syscall_dispatch(struct regs *r) {
         r->rax = 0;
         return;
     }
-    case 87: { /* surface_grab(tid, uva, cap)：桌面把一块画布的像素抄出来
+    case 87: { /* surface_grab(tid, uva, cap, info)：桌面把一块画布的像素抄出来
                  QK 0.3 屏幕归 ring3 的 dsk.qe，内核不再合成；dsk 要显示 .qe 的画布
                  只能走这里。权限只给屏幕属主（dsk）和 admin，别人拿 -13。
-                 tid < 0 表示第一块活着的画布。
-                 返回 (h<<32)|(w<<16)|行数；0 表示没有画布，负数表示错。 */
+                 b168：第一个参数是 tid——桌面要同屏摆多块画布，得能点名抄；
+                 tid < 0 表示第一块活着的画布（旧行为）。
+                 返回行数；info 收 {tid,w,h,拷贝行数}。 */
         int me = (int)sched_current();
         if (screen_owner() != me && !cap_admin_allowed(me)) {
             r->rax = (uint64_t)(int64_t)-13;
@@ -1632,15 +1637,16 @@ void syscall_dispatch(struct regs *r) {
         /* b166：这里原来有三个真错——cap 取的是 rdx（其实那是 info 指针）、
            uva 取的是 rsi（其实那是 cap）、算出来的 info 只留在内核栈上没抄回
            用户态。结果 dsk 每帧拿到的 rows 是负的，画布浮层从来没显示过。 */
-        uint64_t uva = r->rdi;
-        int cap = (int)r->rsi;
-        uint64_t uinfo = r->rdx;
+        int want = (int)r->rdi;
+        uint64_t uva = r->rsi;
+        int cap = (int)r->rdx;
+        uint64_t uinfo = r->r10;
         if (cap <= 0 || cap > (4 << 20)) {
             r->rax = (uint64_t)(int64_t)-9;
             return;
         }
         int info[4];
-        int n = surface_grab(me, uva, cap, info);
+        int n = surface_grab(me, want, uva, cap, info);
         if (n < 0) {
             r->rax = (uint64_t)(int64_t)n;
             return;

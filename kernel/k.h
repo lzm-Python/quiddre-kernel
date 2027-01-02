@@ -272,7 +272,7 @@ int surface_create(int tid, int w, int h);
 uint32_t *surface_row(int tid, int y, int *w_out);
 int surface_size(int tid, int *w, int *h);
 int surface_first(void);
-int surface_grab(int caller, uint64_t uva, int cap, int *info);
+int surface_grab(int caller, int want, uint64_t uva, int cap, int *info);
 int surface_list(int caller, char *buf, int max);
 int surface_event_post(int tid, int x, int y, int kind);
 int surface_event_fetch(int tid, int *buf, int max);

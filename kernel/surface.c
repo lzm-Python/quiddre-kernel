@@ -153,12 +153,20 @@ int surface_first(void) {
  * 只能由内核代抄（不共享映射，免得对方退出后留悬空页）。
  * uva/cap 是调用者的缓冲，cap 是字节数；info 收 {tid,w,h,拷贝行数} 四个 int。
  * 返回拷贝到的行数，0 表示成功但一行都没抄，负数表示错。 */
-int surface_grab(int caller, uint64_t uva, int cap, int *info) {
+int surface_grab(int caller, int want, uint64_t uva, int cap, int *info) {
     info[0] = -1;
     info[1] = 0;
     info[2] = 0;
     info[3] = 0;
-    int tid = surface_first();
+    /* b168：want < 0 还是"第一块活着的画布"，want >= 0 就按 tid 点名抄。
+       桌面要同屏摆好几块画布，必须能指定是谁的；点名的任务已经退了也当没画布，
+       免得把死进程留下的残留像素一直贴在屏上。 */
+    int tid = want;
+    if (tid < 0) {
+        tid = surface_first();
+    } else if (tid >= SCHED_TASKS || !g_surf[tid].used || sched_state(tid) == 0) {
+        tid = -1;
+    }
     if (tid < 0) {
         return 0;
     }

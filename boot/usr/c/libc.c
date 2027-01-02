@@ -61,7 +61,8 @@ long sys_mouse_feed(const void *buf, int len) { return sc6(84, (long)buf, len, 0
 
 long sys_https(const char *url, void *buf, int cap) { return sc6(46, (long)url, (long)buf, (long)cap); }
 long sys_surface(int w, int h) { return sc6(15, w, h, 0); }
-long sys_surface_grab(void *uva, int cap, void *info) { return sc6(87, (long)uva, cap, (long)info); }
+/* b168：87 号变成四参，第一个是画布属主的 tid（-1 表示第一块） */
+long sys_surface_grab(int tid, void *uva, int cap, void *info) { return sc4(87, tid, (long)uva, cap, (long)info); }
 long sys_surface_list(void *uva, int max) { return sc6(88, (long)uva, max, 0); }
 long sys_surface_event(int tid, int x, int y, int kind) {
     return sc4(90, tid, (x & 0xFFFF) | ((y & 0xFFFF) << 16), kind, 0);

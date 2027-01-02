@@ -25,7 +25,7 @@ long sys_net_ring_wait(int ms);
 void sys_sleep(int ms);
 unsigned long sys_uptime(void);
 long sys_surface(int w, int h);
-long sys_surface_grab(void *uva, int cap, void *info);
+long sys_surface_grab(int tid, void *uva, int cap, void *info);
 long sys_surface_list(void *uva, int max);
 long sys_surface_event(int tid, int x, int y, int kind);
 long sys_surface_events(int *buf, int max);

@@ -5964,14 +5964,20 @@ static int pd_bounds(int *bx0, int *by0, int *bx1, int *by1) {
  * 让屏幕属主把别人的画布整块抄出来，这里再贴成浮在桌面的卡片。 */
 #define SV_MAXW 640
 #define SV_MAXH 400
-static unsigned g_sv_px[SV_MAXW * SV_MAXH]; /* 1.0 MB */
-static int g_sv_tid = -1;                   /* 上一帧贴的是谁的画布 */
-static int g_sv_force;                      /* 画布清单变了，这一帧强制整屏 */
-static int g_sv_bx, g_sv_by, g_sv_w, g_sv_h; /* 卡片在逻辑坐标里的位置，命中测试用 */
-/* b167 测试开关 QK_AUTOCLICK=x,y：画布一出现就朝这个逻辑坐标点一次，
-   走的是和真鼠标完全一样的 press_edge 路径，用来回归点击→画布事件这条链。 */
-static int g_ac_x = -1, g_ac_y = -1, g_ac_wait, g_ac_done;
-static int g_sv_rows;
+#define SV_MAXCARD 4
+/* b168：从"只贴第一块画布"改成"同屏摆多块"。一块画布的像素抄进同一块缓冲，
+   贴完立刻下一块，所以只留一份 1 MB 静态数组，不按卡片数乘上去。 */
+static unsigned g_sv_px[SV_MAXW * SV_MAXH];
+static int g_cd_n;                                 /* 本帧摆了几块卡片 */
+static int g_cd_tid[SV_MAXCARD];
+static int g_cd_x[SV_MAXCARD], g_cd_y[SV_MAXCARD];
+static int g_cd_w[SV_MAXCARD], g_cd_h[SV_MAXCARD];
+static int g_sv_log[SV_MAXCARD];                   /* 上一帧在屏的 tid，只用来打日志 */
+static int g_sv_force;                             /* 画布清单变了，这一帧强制整屏 */
+/* b167/b168 测试开关 QK_AUTOCLICK=x,y[,x,y...]：画布出现后按顺序朝这些逻辑
+   坐标各点一次，走的是和真鼠标完全一样的 press_edge 路径。 */
+static int g_ac_pt[4][2];
+static int g_ac_n, g_ac_i, g_ac_wait, g_ac_started;
 
 static void blit_surface_px(const unsigned *px, int w, int h, int dx, int dy) {
     for (int j = 0; j < h; j++) {
@@ -5991,68 +5997,136 @@ static void blit_surface_px(const unsigned *px, int w, int h, int dx, int dy) {
     }
 }
 
+/* 点在不在某块卡片里；在就回它的属主和画布内坐标 */
+static int sv_hit(int px, int py, int *tid, int *ox, int *oy) {
+    for (int i = 0; i < g_cd_n; i++) {
+        if (px >= g_cd_x[i] && px < g_cd_x[i] + g_cd_w[i] &&
+            py >= g_cd_y[i] && py < g_cd_y[i] + g_cd_h[i]) {
+            if (tid) {
+                *tid = g_cd_tid[i];
+            }
+            if (ox) {
+                *ox = px - g_cd_x[i];
+            }
+            if (oy) {
+                *oy = py - g_cd_y[i];
+            }
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int sv_is_new_tid(int tid) {
+    int seen = 0;
+    for (int i = 0; i < SV_MAXCARD; i++) {
+        if (g_sv_log[i] == tid) {
+            seen = 1;
+            break;
+        }
+    }
+    return !seen;
+}
+
 static void draw_surfaces(void) {
-    int info[4];
-    info[0] = -1;
-    int rows = (int)sys_surface_grab(g_sv_px, (int)sizeof(g_sv_px), info);
-    if (info[0] < 0 || rows <= 0) {
-        g_sv_tid = -1;
-        g_sv_rows = 0;
-        g_sv_w = 0;
-        g_sv_h = 0;
-        return;
+    char lb[256];
+    lb[0] = 0;
+    long ln = sys_surface_list(lb, (int)sizeof(lb));
+    if (ln > 0 && ln < (long)sizeof(lb)) {
+        lb[ln] = 0;
+    } else if (ln <= 0) {
+        lb[0] = 0;
     }
-    int w = info[1];
-    int h = info[2];
-    if (w <= 0 || h <= 0 || w > SV_MAXW || h > SV_MAXH) {
-        return;
-    }
-    if (g_sv_tid != info[0]) {
-        printf("[dsk] 画布浮层 tid=%d %dx%d\n", info[0], w, h);
-    }
-    g_sv_tid = info[0];
-    g_sv_rows = rows;
-    int pad = 10;
-    int bar = 30;
-    /* 摆位：桌面左侧一块空地，避开终端默认位置（右）和中间的核心轨道 */
-    int bx = 64;
-    int by = 96;
-    if (by + h + bar + pad > H - TASKBAR - 12) {
-        by = H - TASKBAR - 12 - h - bar - pad;
-    }
-    if (by < 56) {
-        by = 56;
-    }
-    /* b166：这里原来被上一段绘制留下的裁剪区（顶栏那条 0..48）挡死，
-       卡片整块被 clip 掉，屏幕上一直看不见。贴之前先把裁剪放开，
-       贴完把调用者原来的裁剪区还原回去。 */
+
+    /* b166：卡片原来被上一段绘制留下的裁剪区（顶栏那条 0..48）整块裁掉。
+       贴之前把裁剪放开，贴完还原调用者原来的裁剪区。 */
     int sx0 = gcx0, sy0 = gcy0, sx1 = gcx1, sy1 = gcy1;
     gcx0 = 0;
     gcy0 = 0;
     gcx1 = W;
     gcy1 = H;
-    round_fill(bx - pad, by - bar - pad, w + pad * 2, h + bar + pad * 2, 14, 0xF4F7FB);
-    round_fill(bx - pad, by - bar - pad, w + pad * 2, bar, 14, 0xE6EEF7);
-    round_stroke(bx - pad, by - bar - pad, w + pad * 2, h + bar + pad * 2, 14, 0xC6D4E3, 1);
-    char num[16];
-    char sz[16];
-    utoa10((unsigned)info[0], num);
-    utoa10((unsigned)w, sz);
-    int ty = by - bar - pad + 7;
-    int tx = draw_text(bx, ty, "画布 任务 ", 0x30414F);
-    tx = draw_text(tx, ty, num, 0x30414F);
-    tx = draw_text(tx, ty, "  ", 0x30414F);
-    tx = draw_text(tx, ty, sz, 0x30414F);
-    tx = draw_text(tx, ty, "x", 0x30414F);
-    char sz2[16];
-    utoa10((unsigned)h, sz2);
-    draw_text(tx, ty, sz2, 0x30414F);
-    /* 画布本体：程序画的像素原样贴，不跟桌面主题混 */
-    blit_surface_px(g_sv_px, w, rows, bx, by);
-    g_sv_bx = bx;
-    g_sv_by = by;
-    g_sv_w = w;
-    g_sv_h = h;
+
+    int cnt = 0;
+    int p = 0;
+    int colx[2] = { 64, 520 };
+    int col = 0;
+    int cy = 96;
+    while (lb[p] && cnt < SV_MAXCARD) {
+        int tid = 0, w = 0, h = 0;
+        while (lb[p] >= '0' && lb[p] <= '9') { tid = tid * 10 + (lb[p] - '0'); p++; }
+        while (lb[p] == ' ') { p++; }
+        while (lb[p] >= '0' && lb[p] <= '9') { w = w * 10 + (lb[p] - '0'); p++; }
+        while (lb[p] == ' ') { p++; }
+        while (lb[p] >= '0' && lb[p] <= '9') { h = h * 10 + (lb[p] - '0'); p++; }
+        while (lb[p] && lb[p] != '\n') { p++; }
+        if (lb[p] == '\n') { p++; }
+        if (w <= 0 || h <= 0) {
+            continue;
+        }
+        int info[4];
+        info[0] = -1;
+        int rows = (int)sys_surface_grab(tid, g_sv_px, (int)sizeof(g_sv_px), info);
+        if (info[0] < 0 || rows <= 0) {
+            continue;   /* 这块画布刚没了，跳过 */
+        }
+        int cw = info[1] > 0 ? info[1] : w;
+        int chh = info[2] > 0 ? info[2] : h;
+
+        int pad = 10;
+        int bar = 30;
+        /* 摆位：左列从上往下排，排到底换右列；两列都满了就不再摆（先到先得） */
+        int need = chh + bar + pad * 2 + 18;
+        while (col < 2 && cy + need > H - TASKBAR - 12) {
+            col++;
+            cy = 96;
+        }
+        if (col > 1) {
+            break;
+        }
+        int bx = colx[col];
+        int by = cy;
+        cy += need;
+
+        round_fill(bx - pad, by - bar - pad, cw + pad * 2, chh + bar + pad * 2, 14, 0xF4F7FB);
+        round_fill(bx - pad, by - bar - pad, cw + pad * 2, bar, 14, 0xE6EEF7);
+        round_stroke(bx - pad, by - bar - pad, cw + pad * 2, chh + bar + pad * 2, 14, 0xC6D4E3, 1);
+        char num[16];
+        char sz[16];
+        char sz2[16];
+        utoa10((unsigned)info[0], num);
+        utoa10((unsigned)cw, sz);
+        utoa10((unsigned)chh, sz2);
+        int ty = by - bar - pad + 7;
+        int tx = draw_text(bx, ty, "画布 任务 ", 0x30414F);
+        tx = draw_text(tx, ty, num, 0x30414F);
+        tx = draw_text(tx, ty, "  ", 0x30414F);
+        tx = draw_text(tx, ty, sz, 0x30414F);
+        tx = draw_text(tx, ty, "x", 0x30414F);
+        draw_text(tx, ty, sz2, 0x30414F);
+        /* 画布本体：程序画的像素原样贴，不跟桌面主题混 */
+        blit_surface_px(g_sv_px, cw, rows < chh ? rows : chh, bx, by);
+
+        if (sv_is_new_tid(info[0])) {
+            printf("[dsk] 画布浮层 tid=%d %dx%d 摆到 %d,%d\n", info[0], cw, chh, bx, by);
+        }
+        g_cd_tid[cnt] = info[0];
+        g_cd_x[cnt] = bx;
+        g_cd_y[cnt] = by;
+        g_cd_w[cnt] = cw;
+        g_cd_h[cnt] = chh;
+        cnt++;
+    }
+    if (cnt < g_cd_n) {
+        g_cd_n = cnt;   /* 卡片变少，点击表跟着缩 */
+    }
+    for (int i = 0; i < cnt; i++) {
+        g_sv_log[i] = g_cd_tid[i];
+    }
+    for (int i = cnt; i < SV_MAXCARD; i++) {
+        g_sv_log[i] = -1;
+    }
+    g_cd_n = cnt;
+
     gcx0 = sx0;
     gcy0 = sy0;
     gcx1 = sx1;
@@ -6764,18 +6838,21 @@ int main(void) {
     {
         const char *ac = getenv("QK_AUTOCLICK");
         if (ac && ac[0]) {
-            int v[2] = { 0, 0 };
             int vi = 0;
-            for (int i = 0; ac[i] && vi < 2; i++) {
+            for (int i = 0; ac[i] && vi < 8; i++) {
                 if (ac[i] >= '0' && ac[i] <= '9') {
-                    v[vi] = v[vi] * 10 + (ac[i] - '0');
+                    g_ac_pt[vi / 2][vi % 2] = g_ac_pt[vi / 2][vi % 2] * 10 + (ac[i] - '0');
                 } else if (ac[i] == ',') {
                     vi++;
                 }
             }
-            g_ac_x = v[0];
-            g_ac_y = v[1];
-            printf("[dsk] 自动点击坐标 %d,%d\n", g_ac_x, g_ac_y);
+            g_ac_n = (vi + 2) / 2;          /* 逗号个数换算成点数 */
+            if (g_ac_n > 4) {
+                g_ac_n = 4;
+            }
+            for (int i = 0; i < g_ac_n; i++) {
+                printf("[dsk] 自动点击坐标 %d,%d\n", g_ac_pt[i][0], g_ac_pt[i][1]);
+            }
         }
     }
     if (getenv("QK_SELFTEST")) {
@@ -7242,17 +7319,26 @@ int main(void) {
             }
         }
 
-        if (g_ac_x >= 0 && !g_ac_done && g_sv_tid >= 0) {
-            if (++g_ac_wait >= 12) {   /* 等桌面把卡片贴稳了再点 */
-                g_ac_done = 1;
+        /* b168：脚本化点击，一次可以排好几个点（多画布时按顺序各点一块）。
+           第一个点等 12 个循环把卡片贴稳，后面每个点之间留 20 个循环，
+           让上一个任务的返回日志先落串口。 */
+        if (g_ac_n > 0 && g_ac_i < g_ac_n && g_cd_n > 0) {
+            /* 多个点时先等卡片数凑够（多画布回归要两块同时在屏），
+               第一个点落下之后就不再等，免得某块点完退掉把后面的点卡住。 */
+            int need = g_ac_started ? 1 : (g_ac_n <= 1 ? 1 : g_ac_n);
+            if (g_cd_n >= need && ++g_ac_wait >= (g_ac_i == 0 ? 12 : 20)) {
+                g_ac_started = 1;
+                g_ac_wait = 0;
                 press_edge = 1;
-                epx = g_ac_x;
-                epy = g_ac_y;
+                epx = g_ac_pt[g_ac_i][0];
+                epy = g_ac_pt[g_ac_i][1];
                 printf("[dsk] 自动点击 %d,%d（测试开关 QK_AUTOCLICK）\n", epx, epy);
+                g_ac_i++;
             }
         }
 
         if (press_edge) {
+            int ctid = -1, cox = 0, coy = 0;
             int afd = app_focus_in();
             int aw = app_focus();
             if (afd >= 0 && app_hit(aw, epx, epy)) {
@@ -7267,11 +7353,11 @@ int main(void) {
                 if (sys_write(afd, mb, 6) == 6) {
                     changed = 1;
                 }
-            } else if (g_sv_tid >= 0 && epx >= g_sv_bx && epx < g_sv_bx + g_sv_w &&
-                       epy >= g_sv_by && epy < g_sv_by + g_sv_h) {
-                /* b167：点在别人的画布上，这一次按下转给画布属主（MONO 的
-                   MessageBoxA 就靠这个收「点确定」），桌面不再当成点图标。 */
-                sys_surface_event(g_sv_tid, epx - g_sv_bx, epy - g_sv_by, 1);
+            } else if (sv_hit(epx, epy, &ctid, &cox, &coy)) {
+                /* b167/b168：点在别人的画布上，这一次按下转给那块画布的属主
+                   （MONO 的 MessageBoxA 就靠这个收「点确定」），桌面不再当成点图标。
+                   多块画布时按命中表找，谁在上面谁收。 */
+                sys_surface_event(ctid, cox, coy, 1);
                 changed = 1;
             } else {
                 handle_click(epx, epy);
